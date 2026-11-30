@@ -26,10 +26,11 @@ type Config struct {
 	MaxInputBytes         int64            `yaml:"max_input_bytes"`
 	RetryMax              int              `yaml:"retry_max"`
 	ModelsCacheTTLSeconds int              `yaml:"models_cache_ttl_seconds"`
-	UserAgent             string           `yaml:"user_agent"`        // 逃生口：个别网关对 UA 取值校验严格时覆盖默认 brain/<version>
-	Draw                  DrawConfig       `yaml:"draw,omitempty"`    // 图像生成段（M11），可选；缺省时 draw 报 exit 7 给修复指引
-	Decide                DecideConfig     `yaml:"decide,omitempty"`  // 决策段（M12），可选；缺省时 decide 报 exit 7 给修复指引
-	Aliases               map[string]Alias `yaml:"aliases,omitempty"` // 别名 → fallback 链 + 场景标注（DESIGN.md 2.3）
+	UserAgent             string           `yaml:"user_agent"`                      // 逃生口：个别网关对 UA 取值校验严格时覆盖默认 brain/<version>
+	RequireFinishReason   *bool            `yaml:"require_finish_reason,omitempty"` // 流终止判定（DESIGN.md 第 0 节）：nil=严格；显式 false 为逃生口
+	Draw                  DrawConfig       `yaml:"draw,omitempty"`                  // 图像生成段（M11），可选；缺省时 draw 报 exit 7 给修复指引
+	Decide                DecideConfig     `yaml:"decide,omitempty"`                // 决策段（M12），可选；缺省时 decide 报 exit 7 给修复指引
+	Aliases               map[string]Alias `yaml:"aliases,omitempty"`               // 别名 → fallback 链 + 场景标注（DESIGN.md 2.3）
 }
 
 // DecideConfig 是 config.yaml 的 decide 段（DESIGN.md 第 0 节「决策模型 decide」行）：
@@ -58,6 +59,13 @@ func Default() Config {
 		RetryMax:              2,
 		ModelsCacheTTLSeconds: 86400,
 	}
+}
+
+// StrictCompletion 报告是否要求流以非空 finish_reason 收尾：缺省（nil）为严格，
+// 只有用户显式写 require_finish_reason: false 才放行不完整流（无环境变量覆盖——这是
+// 网关的固有属性，用户应明示声明，不该被一次性环境变量悄悄关掉）。
+func (c Config) StrictCompletion() bool {
+	return c.RequireFinishReason == nil || *c.RequireFinishReason
 }
 
 // Alias 是 config.yaml aliases 段中的一个别名条目：真实模型 fallback 链 + 场景标注（DESIGN.md 2.3）。

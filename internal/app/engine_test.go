@@ -295,3 +295,40 @@ func TestEngine503ModelOverloadedStillRetries(t *testing.T) {
 		t.Fatalf("503 overloaded 应重试同一模型: err=%v calls=%d", err, calls.Load())
 	}
 }
+
+// 截断流同 5xx 处置：同模型退避重试，耗尽后换模型；链上全截断则按原错误收场。
+func TestEngineIncompleteStreamRetriesThenFailsOver(t *testing.T) {
+	var pCalls, sCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if decodeModel(t, r) == "p" {
+			pCalls.Add(1)
+			fmtSSE(w, `{"choices":[{"delta":{"content":"半截"},"finish_reason":null}]}`)
+			fmtSSE(w, "data: [DONE]\n\n")
+			return
+		}
+		sCalls.Add(1)
+		sseOK(w)
+	}))
+	defer srv.Close()
+
+	e := &AskEngine{Client: gateway.New(srv.URL, "k", 5*time.Second), Stderr: &strings.Builder{}, RetryMax: 2}
+	res, used, err := e.Ask(context.Background(), []string{"p", "s"},
+		func(m string) gateway.ChatRequest { return gateway.ChatRequest{Model: m} }, nil)
+	if err != nil || used != "s" || res.Content != "OK" {
+		t.Fatalf("err=%v used=%q res=%+v", err, used, res)
+	}
+	if pCalls.Load() != 3 || sCalls.Load() != 1 {
+		t.Fatalf("p 应 3 次（首次+2 重试）、s 应 1 次，实际 p=%d s=%d", pCalls.Load(), sCalls.Load())
+	}
+
+	all := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmtSSE(w, `{"choices":[{"delta":{"content":"半截"},"finish_reason":null}]}`)
+	}))
+	defer all.Close()
+	e = &AskEngine{Client: gateway.New(all.URL, "k", 5*time.Second), Stderr: &strings.Builder{}, RetryMax: 0}
+	if _, _, err = e.Ask(context.Background(), []string{"p"}, func(m string) gateway.ChatRequest { return gateway.ChatRequest{Model: m} }, nil); err == nil {
+		t.Fatal("全链截断应返回错误")
+	}
+}

@@ -89,10 +89,12 @@ func runInit(cmd *cobra.Command, _ []string, initOpts *initOptions) error {
 	oldAliases := map[string]config.Alias{}
 	var oldDraw config.DrawConfig
 	var oldDecide config.DecideConfig
+	var oldRequireFinish *bool
 	if old, _, err := config.Load(); err == nil {
 		oldAliases = old.Aliases
 		oldDraw = old.Draw
 		oldDecide = old.Decide
+		oldRequireFinish = old.RequireFinishReason
 	}
 	if len(oldAliases) > 0 {
 		fmt.Fprintf(stdout, "%s\n", i18n.Tf("将保留原有别名 %d 个（brain config edit 可修改）", "keeping %d existing alias(es) (edit via brain config edit)", len(oldAliases)))
@@ -102,6 +104,7 @@ func runInit(cmd *cobra.Command, _ []string, initOpts *initOptions) error {
 	cfg.Aliases = oldAliases
 	cfg.Draw = oldDraw
 	cfg.Decide = oldDecide
+	cfg.RequireFinishReason = oldRequireFinish // 显式声明的网关属性（require_finish_reason: false）同样不随重建丢失
 
 	baseURL := initOpts.baseURL
 	if baseURL == "" {

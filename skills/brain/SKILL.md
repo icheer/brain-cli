@@ -133,6 +133,7 @@ brain draw --json "..." | jq -r '.saved_path'                 # 元数据（usag
 - **退出码优先读**：0 成功；1 用法错误；2 认证失败（检查 api_key，勿重试）；3 限流耗尽（稍后再试）；4 超时（可换 fast 模型重试）；5 上游错误（stderr 里「相近的可用模型」提示可直接换模型重试）；6 输入超限（拆分后重试）；7 配置缺失（先修复）
 - stdout 只有模型正文（可直接采信/落盘）；耗时/心跳/警告/转移提示全在 stderr
 - `finish_reason=length` 且正文为空 = 思维链耗尽了输出预算：换 reason 别名里更短的模型、`-e low` 降推理深度重试，或改小问题粒度
+- **exit 5 且 `error.type=incomplete`**：回答被截断（流有正文却没有 `finish_reason`——脏网关上游断流的典型形态），brain 已自动重试/换模型仍失败；**不要把这次调用当有效结论**，可换 `-m` 别名重发。仅当你的网关确实从不发 finish_reason（每次调用都如此）才让用户显式 `brain config set require_finish_reason false`，不要替用户修改配置
 - **compare 是并发原语**：同题并行发给 N 个模型，费用与输入×腿数；≥1 腿成功即 exit 0，失败腿在 stderr 与 `responses[]` 中明示；compare 语境下别名展开为整组且**无故障转移**（静默转移会摧毁「谁回答了什么」）；裁决由你做，brain 不内建裁判——对比原文后自己下结论，节流比 ask 更严（一次任务 ≤2 次）
 - **council 是串行原语**：拓扑/量级护栏/失败语义见上方「council 速览」；节流比 compare 更严（一次任务 ≤1 次），发起前先算席位×轮次
 - **council 模板语言跟随材料**：议事/指令模板按你传入的上下文 + `-s` 的汉字占比自动选语言（>2% → 中文，否则英文），与 stderr 的 locale 检测无关

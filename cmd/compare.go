@@ -364,6 +364,7 @@ func runCompare(cmd *cobra.Command, args []string, compareOpts *compareOptions) 
 		engineStderr = io.Discard
 	}
 	client := gateway.New(cfg.BaseURL, cfg.APIKey, budget)
+	client.AllowIncomplete = !cfg.StrictCompletion()
 	legs = make([]compareLeg, len(models))
 	startAll := time.Now()
 	var wg sync.WaitGroup

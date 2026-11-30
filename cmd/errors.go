@@ -46,6 +46,10 @@ func errorTypeInfo(err error) (typ string, retryable bool) {
 			return "invalid_request", false
 		}
 	}
+	var ie *gateway.IncompleteStreamError
+	if errors.As(err, &ie) {
+		return "incomplete", true
+	}
 	var te *gateway.TimeoutError
 	if errors.As(err, &te) {
 		return "timeout", true

@@ -49,6 +49,11 @@ func (e *AskEngine) Ask(ctx context.Context, chain []string,
 		for attempt := 0; ; attempt++ {
 			res, err := e.Client.ChatCompletionStream(ctx, build(model), onDelta)
 			if err == nil {
+				if res.Incomplete {
+					fmt.Fprintf(e.Stderr, "brain: %s %s\n", i18n.T("警告:", "warning:"), i18n.T(
+						"流没有 finish_reason 就结束了，回答可能被截断（require_finish_reason: false 已放行）",
+						"stream ended without finish_reason; the answer may be truncated (allowed by require_finish_reason: false)"))
+				}
 				return res, model, nil
 			}
 			lastErr = err
@@ -106,6 +111,10 @@ func actionFor(ctx context.Context, err error) errAction {
 		default: // 其余 4xx 视为模型/请求相关，换模型尝试
 			return actionNextModel
 		}
+	}
+	var ie *gateway.IncompleteStreamError
+	if errors.As(err, &ie) {
+		return actionRetrySame // 截断同 5xx：上游偶发断流，同模型退避重试，耗尽后换模型
 	}
 	var te *gateway.TimeoutError
 	if errors.As(err, &te) {

@@ -28,9 +28,10 @@
 | 工程骨架 | Go module `github.com/icheer/brain-cli`；CLI 框架 cobra；YAML 用 yaml.v3；第三方依赖仅此二者 |
 | 技能分发体积 | 技能目录不内置二进制（Go+TLS 实测下限 ~6.4MB，≤1MiB 不可达）；携带 install.sh 从 Release 按需下载 + SHA256 校验；Release 统一 `-s -w` 剥离 + 全平台 tar.gz |
 | 流内错误事件 | 真实网关（one-api 系）会以 HTTP 200 + `data:{"error":{code}}` 回错；按其 code 转成 StatusError 参与分类（404/model_not_found → 立即换模型） |
+| 流终止判定（2026-11-30，issue #1） | 流的**唯一完整性信号是非空 `finish_reason`**；`[DONE]` 与 usage 都不是——one-api/new-api 在上游断流后仍会体面收尾（one-api 补发 `[DONE]`；new-api 另因 `include_usage` 合成 usage 块），传输层毫无异常。收到正文/思维链却无 finish_reason → `IncompleteStreamError`，按上游错误处置：exit 5、`error.type=incomplete`（retryable）、非流模式丢弃半截正文、同模型退避重试耗尽后换模型、`--stream` 已输出则保留半截不重试（铁律不变）；ask/compare/council/ping 同一条路径。**逃生口只有显式配置** `require_finish_reason: false`（缺省即严格；无环境变量覆盖——网关固有属性须明示声明，`brain init` 重建保留）：放行为 exit 0 + stderr 警告。`stop` 空正文、`finish_reason=length`、缺 usage 语义均不变 |
 | 空正文语义 | 正文为空仍 exit 0 + stderr 警告（含 finish_reason 与思维链长度提示）；思维链只在 `--json` 的 thinking 字段提供 |
 | reasoning_effort | opt-in 纯透传：`-e/--reasoning-effort` 设置才携带该字段；不设时字段缺席、各模型用自身默认；不校验枚举；不做厂商方言翻译（网关职责——实测网关已译 Anthropic 方言） |
-| `--json` 错误结构 | error 对象扩展 `type`（auth/model_not_found/rate_limited/timeout/upstream/network/invalid_request/config_missing/input_too_large/usage/interrupted）、`retryable`、`upstream_status`、`attempted_models`；纯增量，code/message 语义不变 |
+| `--json` 错误结构 | error 对象扩展 `type`（auth/model_not_found/rate_limited/timeout/upstream/incomplete/network/invalid_request/config_missing/input_too_large/usage/interrupted；`incomplete` 为 2026-11-30 纯增量，见「流终止判定」行）、`retryable`、`upstream_status`、`attempted_models`；纯增量，code/message 语义不变 |
 | 界面语言 | 中英双语（zh/en）：`BRAIN_LANG` > `LC_ALL`/`LC_MESSAGES`/`LANG`（zh* → 中文，其他已设值 → 英文）> 时区偏移兜底（UTC+8 → 中文，否则英文；+8 区内无夏令时，按偏移判断免维护时区名清单）；语言随环境每次动态读取；stdout 模型正文永不翻译；Agent 分支以退出码与 --json 字段为准，不依赖 stderr 文案语言 |
 | 多模型编排 | `brain compare`：同一问题**并行独立采样** ≥2 个模型，原文按分隔头拼接（`--json` 为 `responses[]`），裁决与合成留给宿主（宿主自身是模型，不内建 judge）；别名在 compare 语境下是**模型组快捷方式**——`-m reason` 展开为该链全部模型（与 ask 的链首位+容灾语义不同，帮助文案写明）；每腿为具体模型**不做故障转移**（静默转移摧毁「谁回答了什么」的透明性），同模型重试仍允许；部分失败语义同 `ping -m`：≥1 腿成功 exit 0、失败腿 stderr+`--json` 明示，全失败按最可行动码（2>3>4>5）；`--blind` 输出匿名 `Model_A/B/…`（真名映射走 stderr，防宿主裁决的品牌偏见） |
 | 串行辩论（council） | `brain council -m … [-r 轮次，默认 2]`：2-N 个异构模型围绕固定上下文多轮讨论，裁决留宿主（同 compare 不内建裁判）。**混合拓扑**（M9，2026-10-26）：第 1 轮并行盲评（席位互不可见，消灭首轮锚定，复用 compare 并发）+ 第 2..R 轮串行交锋，发言顺序 `--order snake（默认）|rotate|fixed`（2026-10-30 增：snake=偶数轮反转，末位红利与下一轮开轮义务同席结清，R=2 时首列席位收尾、奇数 N 时中间席位恒居中；rotate=每轮起始席位前移一位，无人连续发言，位置随轮摊平；fixed=恒解析序作固定基准）；发言记录以 `<speech seat="…" round="…">` 标签递增拼接、缺席自闭合（`status="absent"`），发言内容嵌入前保留字转义（防模型复读标签伪造/破坏他席记录，2026-11-11），**动态指令永远置于消息末尾**（严格前缀追加，命中网关 prompt caching）；每次发言告知席位与轮次，末轮为收尾指令（最终立场/观点变化/残余分歧）；`-r 1` 即单轮并行盲评（等价 compare）。**透镜=上下文**：席位-透镜表由调用方写进固定上下文（`-s` 追加在议事规则后），不做 persona 语法（`#` 等符号与真实模型 ID 撞车、短词语法表达力不足）；「虚拟伟人智囊团」提示词评审吸收三要素（透镜≠扮演、张力工程、末轮引向共识），协调员/整合者不搬；`-m` 去重（model_name=席位唯一 ID，同模型不占两席——同权重分饰两角=左右互搏）。失败语义：单元素链同模型重试、**无跨模型故障转移**（席位中途换人=跨轮身份造假）；重试仍败记缺席退出，有效席位 <2 提前终止但已积累发言照常输出（exit 0，沉没成本保护）；全失败按最可行动码（复用 compare 排序）；SIGINT dump 已积累发言 + exit 130。`--timeout` 为单次发言预算（墙钟 ≈ R×timeout，总调用 = N×R）；**模板语言跟随内容**：议事/指令模板与透镜表同入上下文，语言取自材料而非系统 locale——调用方上下文 + `-s` 的汉字占比 >2% 即中文模板，否则英文（stderr 提示仍走 i18n 检测链，两者互不相干）；stdout 按 `===== model: X \| round r =====` 时间序拼接，`--json`：status（completed/partial/interrupted/failed）/usage 合计/transcript[]（每次发言含 content/thinking/finish_reason/usage/latency/error）；`--blind` 匿名辩论（议事提示词、发言记录与输出中席位统一替换为 `Model_A/B/…`，真名映射走 stderr，同时消除辩手互评与宿主裁决的品牌偏见）；`-s` 误写别名未含真实席位名时 stderr 告警；`[PASS]` 提前共识退出见第 8 节缓办项 |
@@ -74,6 +75,7 @@ default_model: fast          # 对应 aliases 段中的别名
 timeout_seconds: 300          # 兼容长推理模型
 max_input_bytes: 1048576      # 输入保护上限（1 MiB）
 retry_max: 2                  # 自动重试次数上限
+require_finish_reason: true  # 流须以 finish_reason 收尾，否则 exit 5（见第 0 节「流终止判定」）；仅网关从不发时显式 false
 models_cache_ttl_seconds: 86400
 user_agent: ""                # 逃生口：个别网关校验 UA 取值时覆盖默认 brain/<version>；不伪装浏览器 UA
 # aliases 段见 2.3（可选）
@@ -143,7 +145,7 @@ aliases:
 | 2 | 认证失败（401/403，提示检查 api_key） |
 | 3 | 限流且重试耗尽（429） |
 | 4 | 超时 |
-| 5 | 上游/网络错误（含重试耗尽的 5xx） |
+| 5 | 上游/网络错误（含重试耗尽的 5xx、流无 finish_reason 即结束的截断） |
 | 6 | 输入超限 |
 | 7 | 配置缺失（无 key / 无 base_url，stderr 给出修复命令） |
 | 130 | 被中断（SIGINT），区别于超时 |

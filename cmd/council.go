@@ -555,6 +555,7 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 
 	budget := time.Duration(cfg.TimeoutSeconds) * time.Second
 	client := gateway.New(cfg.BaseURL, cfg.APIKey, budget)
+	client.AllowIncomplete = !cfg.StrictCompletion()
 	engineStderr := io.Writer(stderr)
 	if councilOpts.quiet || councilOpts.blind {
 		engineStderr = io.Discard

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -416,5 +417,123 @@ func TestAskDataTagDeclaration(t *testing.T) {
 	msgs, _ = (*body)["messages"].([]any)
 	if m0, _ := msgs[0].(map[string]any); m0["role"] == "system" {
 		t.Fatalf("单管道裸发无标签块，不应注入声明 system: %v", m0)
+	}
+}
+
+// truncatedGateway 发一个增量后以合法 HTTP 分帧收尾（one-api/new-api 上游断流后的真实形态：
+// 中转站补 [DONE] 干净关闭），可选是否带 [DONE] 与合成 usage。
+func truncatedGateway(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// issue #1：有正文但无 finish_reason 的流默认按上游错误处理——exit 5、error.type=incomplete、
+// 正文丢弃、计入重试；纯文本模式同样 exit 5。
+func TestAskIncompleteStreamStrictByDefault(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: "+`{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}`+"\n\n"+
+			"data: "+`{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`+"\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	setupConfig(t, srv.URL+"/v1")
+	// 别名链 fast=[m-a, m-b]：两腿都截断 → 同模型重试耗尽后换模型，仍截断则 exit 5
+	code, out, errStr := runBrain("ask", "--json", "-m", "fast", "q")
+	if code != 5 {
+		t.Fatalf("code=%d stderr=%s", code, errStr)
+	}
+	var payload struct {
+		Content      string `json:"content"`
+		FinishReason string `json:"finish_reason"`
+		Error        struct {
+			Type      string   `json:"type"`
+			Retryable bool     `json:"retryable"`
+			Attempted []string `json:"attempted_models"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("--json 应恒为单对象: %v (%q)", err, out)
+	}
+	if payload.Content != "" || payload.FinishReason != "" || payload.Error.Type != "incomplete" || !payload.Error.Retryable {
+		t.Fatalf("载荷不符: %s", out)
+	}
+	if len(payload.Error.Attempted) != 2 { // retry_max: 0：m-a 截断后换链上后备 m-b，同样截断
+		t.Fatalf("截断应触发故障转移，attempted_models=%v", payload.Error.Attempted)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("应发 2 次物理请求（m-a、m-b 各一次），实际 %d", calls.Load())
+	}
+	if !strings.Contains(errStr, "require_finish_reason") {
+		t.Fatalf("报错应给出逃生口: %q", errStr)
+	}
+
+	// 纯文本：不得把半截正文当成功输出
+	code, out, _ = runBrain("ask", "-m", "m-a", "q")
+	if code != 5 || out != "" || calls.Load() != 3 {
+		t.Fatalf("纯文本应 exit 5、stdout 为空且不重复发请求，得到 code=%d out=%q calls=%d", code, out, calls.Load())
+	}
+
+	// --stream：半截已输出，保留并不再重试（第 0 节铁律），exit 5
+	code, out, errStr = runBrain("ask", "-m", "m-a", "--stream", "q")
+	if code != 5 || out != "partial" || calls.Load() != 4 || strings.Contains(errStr, "重试") {
+		t.Fatalf("--stream 应保留半截、不重试、exit 5: code=%d out=%q stderr=%q", code, out, errStr)
+	}
+}
+
+// 显式 require_finish_reason: false：回到放行语义（exit 0 + 半截正文 + stderr 警告）。
+func TestAskIncompleteStreamOptOut(t *testing.T) {
+	for _, withDone := range []bool{false, true} {
+		body := "data: " + `{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}` + "\n\n"
+		if withDone {
+			body += "data: [DONE]\n\n"
+		}
+		srv := truncatedGateway(t, body)
+		setupConfig(t, srv.URL+"/v1", "require_finish_reason: false\n")
+
+		code, out, errStr := runBrain("ask", "-m", "m-a", "q")
+		if code != 0 || out != "partial\n" || !strings.Contains(errStr, "finish_reason") {
+			t.Fatalf("done=%v: 应 exit 0 放行并告警，得到 code=%d out=%q stderr=%q", withDone, code, out, errStr)
+		}
+		var payload map[string]any
+		code, out, _ = runBrain("ask", "--json", "-m", "m-a", "q")
+		if code != 0 || json.Unmarshal([]byte(out), &payload) != nil || payload["content"] != "partial" || payload["finish_reason"] != "" || payload["error"] != nil {
+			t.Fatalf("done=%v: --json 应为成功对象，得到 code=%d %s", withDone, code, out)
+		}
+	}
+}
+
+// config set/get require_finish_reason：布尔校验、落盘后生效、非法值拒绝。
+func TestConfigRequireFinishReason(t *testing.T) {
+	srv := truncatedGateway(t, "data: "+`{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}`+"\n\n")
+	setupConfig(t, srv.URL+"/v1")
+
+	if code, out, _ := runBrain("config", "get", "require_finish_reason"); code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("缺省应为 true，得到 code=%d out=%q", code, out)
+	}
+	if code, _, errStr := runBrain("config", "set", "require_finish_reason", "maybe"); code != 1 || !strings.Contains(errStr, "true|false") {
+		t.Fatalf("非法值应 exit 1: code=%d stderr=%q", code, errStr)
+	}
+	if code, _, errStr := runBrain("config", "set", "require_finish_reason", "false"); code != 0 {
+		t.Fatalf("set false: code=%d stderr=%q", code, errStr)
+	}
+	if code, out, _ := runBrain("config", "get", "require_finish_reason"); code != 0 || strings.TrimSpace(out) != "false" {
+		t.Fatalf("get 应为 false，得到 code=%d out=%q", code, out)
+	}
+	if code, out, _ := runBrain("ask", "-m", "m-a", "q"); code != 0 || out != "partial\n" {
+		t.Fatalf("set 后应放行: code=%d out=%q", code, out)
+	}
+	if code, _, errStr := runBrain("config", "set", "require_finish_reason", "true"); code != 0 {
+		t.Fatalf("set true: code=%d stderr=%q", code, errStr)
+	}
+	if code, _, _ := runBrain("ask", "-m", "m-a", "q"); code != 5 {
+		t.Fatalf("改回 true 应恢复严格: code=%d", code)
 	}
 }

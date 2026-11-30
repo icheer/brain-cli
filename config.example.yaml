@@ -15,6 +15,8 @@ api_key: sk-your-key                        # 你的密钥
 default_model: fast                         # 对应下方别名，也可直接写模型 ID
 timeout_seconds: 300                        # 兼容长推理模型
 max_input_bytes: 1048576                    # 输入保护上限（1 MiB）
+require_finish_reason: true                       # 流必须以 finish_reason 收尾，否则按上游错误处理（exit 5 + 重试）；
+                                                # 仅当网关确实从不发 finish_reason 时显式设为 false
 retry_max: 2                                # 同一模型最大重试次数
 models_cache_ttl_seconds: 86400
 user_agent: ""                              # 逃生口：个别网关校验 UA 时覆盖默认 brain/<version>；不伪装浏览器 UA

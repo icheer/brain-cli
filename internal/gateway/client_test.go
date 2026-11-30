@@ -254,3 +254,65 @@ func TestOpenAIBaseJoin(t *testing.T) {
 		}
 	}
 }
+
+// 流终止判定（DESIGN.md 第 0 节「流终止判定」）：完整性信号只有非空 finish_reason。
+func TestStreamCompletionClassification(t *testing.T) {
+	content := `data: {"choices":[{"delta":{"content":"半截"},"finish_reason":null}]}` + "\n\n"
+	finish := "data: " + `{"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	usage := "data: " + `{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}` + "\n\n"
+	cases := []struct {
+		name, body string
+		wantErr    bool // 严格模式下应报 IncompleteStreamError
+		end        string
+	}{
+		{"干净EOF无finish", content, true, "eof"},
+		{"DONE无finish", content + "data: [DONE]\n\n", true, "done"},
+		{"new-api断流形态（合成usage+DONE）", content + usage + "data: [DONE]\n\n", true, "done"},
+		{"finish后EOF（无DONE）", content + finish, false, ""},
+		{"finish+usage+DONE", content + finish + usage + "data: [DONE]\n\n", false, ""},
+	}
+	for _, c := range cases {
+		for _, allow := range []bool{false, true} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, c.body)
+			}))
+			cl := New(srv.URL, "k", 5*time.Second)
+			cl.AllowIncomplete = allow
+			res, err := cl.ChatCompletionStream(context.Background(), ChatRequest{Model: "m"}, nil)
+			srv.Close()
+			switch {
+			case c.wantErr && !allow:
+				var ie *IncompleteStreamError
+				if !errors.As(err, &ie) || res != nil {
+					t.Fatalf("%s: 应得 IncompleteStreamError，得到 err=%v res=%+v", c.name, err, res)
+				}
+				if ie.End != c.end || ie.Chars != 2 {
+					t.Fatalf("%s: End/Chars 不符: %+v", c.name, ie)
+				}
+			case c.wantErr && allow:
+				if err != nil || res == nil || !res.Incomplete || res.Content != "半截" || res.FinishReason != "" {
+					t.Fatalf("%s（放行）: 应得带 Incomplete 标记的结果，得到 err=%v res=%+v", c.name, err, res)
+				}
+			default:
+				if err != nil || res == nil || res.Incomplete || res.FinishReason != "stop" {
+					t.Fatalf("%s: 应为完整结果，得到 err=%v res=%+v", c.name, err, res)
+				}
+			}
+		}
+	}
+}
+
+// 只有思维链、无正文的截断流同样不完整。
+func TestStreamThinkingOnlyTruncated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: "+`{"choices":[{"delta":{"reasoning_content":"想到一半"},"finish_reason":null}]}`+"\n\n")
+	}))
+	defer srv.Close()
+	res, err := New(srv.URL, "k", 5*time.Second).ChatCompletionStream(context.Background(), ChatRequest{Model: "m"}, nil)
+	var ie *IncompleteStreamError
+	if !errors.As(err, &ie) || res != nil {
+		t.Fatalf("应得 IncompleteStreamError，得到 err=%v res=%+v", err, res)
+	}
+}

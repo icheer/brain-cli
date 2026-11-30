@@ -116,6 +116,7 @@ func runPing(cmd *cobra.Command, _ []string, pingOpts *pingOptions) (retErr erro
 	payload.BaseURL = cfg.BaseURL
 
 	g := gateway.New(cfg.BaseURL, cfg.APIKey, time.Duration(pingOpts.timeout)*time.Second)
+	g.AllowIncomplete = !cfg.StrictCompletion()
 	models, err := g.ListModels(cmd.Context())
 	if err != nil {
 		payload.Connectivity = "fail"

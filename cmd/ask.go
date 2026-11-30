@@ -331,6 +331,7 @@ func runAsk(cmd *cobra.Command, args []string, askOpts *askOptions) (retErr erro
 		Stderr:   engineStderr,
 		RetryMax: cfg.RetryMax,
 	}
+	engine.Client.AllowIncomplete = !cfg.StrictCompletion()
 
 	// --stream：正文增量直写 stdout（人类交互），一旦写出即禁止重试/切换；
 	// --show-thinking 配合时思维链同步增量到 stderr。

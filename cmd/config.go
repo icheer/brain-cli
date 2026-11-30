@@ -19,7 +19,7 @@ import (
 // configKeys 允许 get/set/list 的键，与 config.Config 字段一一对应（draw 段为嵌套键）。
 var configKeys = []string{
 	"base_url", "api_key", "default_model",
-	"timeout_seconds", "max_input_bytes", "retry_max", "models_cache_ttl_seconds", "user_agent",
+	"timeout_seconds", "max_input_bytes", "retry_max", "models_cache_ttl_seconds", "user_agent", "require_finish_reason",
 	"draw.model", "draw.base_url", "draw.api_key", "draw.type",
 	"decide.model", "decide.base_url", "decide.api_key",
 }
@@ -240,6 +240,8 @@ func cfgValue(cfg config.Config, key string) (string, bool) {
 		return strconv.FormatInt(cfg.MaxInputBytes, 10), true
 	case "retry_max":
 		return strconv.Itoa(cfg.RetryMax), true
+	case "require_finish_reason":
+		return strconv.FormatBool(cfg.StrictCompletion()), true
 	case "models_cache_ttl_seconds":
 		return strconv.Itoa(cfg.ModelsCacheTTLSeconds), true
 	case "user_agent":
@@ -280,6 +282,12 @@ func cfgSetValue(cfg *config.Config, key, value string) error {
 		cfg.MaxInputBytes = n
 	case "retry_max":
 		return setPositiveInt(key, value, &cfg.RetryMax, 0)
+	case "require_finish_reason":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("%s", i18n.Tf("require_finish_reason 应为 true|false，得到 %q", "require_finish_reason must be true|false, got %q", value))
+		}
+		cfg.RequireFinishReason = &v
 	case "models_cache_ttl_seconds":
 		return setPositiveInt(key, value, &cfg.ModelsCacheTTLSeconds, 1)
 	case "user_agent":

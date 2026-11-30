@@ -68,6 +68,9 @@ type Client struct {
 	HTTP    *http.Client
 	BaseURL string // 形如 https://gw.example.com/v1
 	APIKey  string
+	// AllowIncomplete 为 true 时不把「有正文但无 finish_reason」的流判为失败
+	// （config.yaml 的 require_finish_reason: false；缺省 false = 严格）。
+	AllowIncomplete bool
 }
 
 // New 构造客户端；timeout 作为兜底（请求生命周期上限），
@@ -89,6 +92,20 @@ type StatusError struct {
 
 func (e *StatusError) Error() string {
 	return i18n.Tf("网关返回 HTTP %d: %s", "gateway returned HTTP %d: %s", e.Status, e.Body)
+}
+
+// IncompleteStreamError 流在收到正文/思维链后结束，却始终没有带非空 finish_reason 的终止块。
+// one-api / new-api 在上游断流后仍会体面收尾（补 [DONE]，new-api 还合成 usage 块），
+// 传输层因此毫无异常——只有缺 finish_reason 能识破（DESIGN.md 第 0 节「流终止判定」）。
+type IncompleteStreamError struct {
+	End   string // eof=连接直接结束；done=收到 [DONE]（中转站会补发，不构成完整性证据）
+	Chars int    // 中断前已收到的正文字符数
+}
+
+func (e *IncompleteStreamError) Error() string {
+	return i18n.Tf("流在没有 finish_reason 的情况下结束（%s，已收到 %d 字符）——回答可能被截断；网关确实不发 finish_reason 时可显式配置 brain config set require_finish_reason false",
+		"stream ended without finish_reason (%s, %d chars received) - the answer may be truncated; if your gateway never sends finish_reason, declare it explicitly: brain config set require_finish_reason false",
+		e.End, e.Chars)
 }
 
 // TimeoutError 传输层超时（区别于 SIGINT 中断，对应 exit 4）。

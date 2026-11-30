@@ -19,6 +19,7 @@ type ChatResult struct {
 	Content      string // 模型正文
 	Thinking     string // 推理模型的思维链（若有）
 	FinishReason string // stop / length / content_filter ...
+	Incomplete   bool   // 放行的不完整流（无 finish_reason，仅 AllowIncomplete 时可能出现）
 	Usage        *Usage // 网关回传则为非 nil
 }
 
@@ -70,6 +71,8 @@ type streamChunk struct {
 // ChatCompletionStream 发起 SSE 请求并累积完整结果。
 // 中途断流返回错误并丢弃已收内容——stdout 等完成才输出，不会污染，
 // 是否换模型重试由 AskEngine 决定（DESIGN.md 第 0 节 fallback 范围）。
+// 「断流」包含协议层：有正文却没有 finish_reason 终止块即是（IncompleteStreamError）；
+// Client.AllowIncomplete 时放行，并以 ChatResult.Incomplete 标出供上层告警。
 func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDelta DeltaHandler) (*ChatResult, error) {
 	req.Stream = true
 	req.StreamOptions = &StreamOptions{IncludeUsage: true}
@@ -116,6 +119,7 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 		thinkingBuf strings.Builder
 		nonSSEBuf   strings.Builder
 		sawSSEData  bool
+		sawDone     bool
 	)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -135,6 +139,7 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 		sawSSEData = true
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
+			sawDone = true
 			break
 		}
 		var ch streamChunk
@@ -189,6 +194,16 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 				i18n.T("响应片段", "response snippet"), OneLine(raw, 200))
 		}
 		return nil, fmt.Errorf("%s", i18n.T("流式响应没有任何内容（网关异常）", "stream produced no content (gateway misbehaving)"))
+	}
+	if res.FinishReason == "" {
+		end := "eof"
+		if sawDone {
+			end = "done"
+		}
+		if !c.AllowIncomplete {
+			return nil, &IncompleteStreamError{End: end, Chars: len([]rune(contentBuf.String() + thinkingBuf.String()))}
+		}
+		res.Incomplete = true
 	}
 	return &res, nil
 }
