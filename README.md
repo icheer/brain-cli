@@ -110,6 +110,41 @@ brain decide --json --noul "q=x?" "state" | jq -r '.answers.q.noul'
 # against well-typed wrong answers
 ```
 
+**Why decide when ask already exists?** They answer different kinds of questions:
+
+| | `ask` (System 2) | `decide` (System 1) |
+|---|---|---|
+| Output | prose; format held by prompting | typed answers + probabilities (yes/no, choice, score), zero prose |
+| Latency / cost | seconds, full chat price | sub-second, roughly 1/200th of chat pricing |
+| Fits | judgments that need reasoning, explanation, trade-offs | classification and scoring that need no reasoning: reading order, investigation routing, queue triage |
+| Parsing | host parses free text, which may not match expectations | plain `jq`; parsing cannot fail |
+
+**Why not call a classifier model's API yourself?** For a one-off, you can. `brain decide` removes the part that repeats on every task:
+
+- **The agent writes the questions per task**: no fixed taxonomy up front. After looking at samples the agent writes the `choice` candidates and `criteria` (or adds yes/no questions with `--noul`), checks the request shape with `--dry-run` at no cost, then runs it.
+- **state is assembled exactly like ask**: positional args, `-f`, piped stdin all work; multiple sources get XML tags automatically.
+- **Config, auth, retries, timeouts, exit codes and the `--json` envelope match the other primitives**: the calling conventions a host agent already has carry over, and no glue code is rewritten.
+
+**The gain is largest on batches.** Take intent classification over a ticket list of about 2,000 lines: one `decide` per ticket is sub-second and near-free; `ask` would mean 2,000 second-scale prose generations plus parsing.
+
+```bash
+# tickets.tsv, one ticket per line: ID<TAB>body; the agent writes intent.json after seeing samples
+brain decide --dry-run -Q @intent.json "any one ticket body"     # check the request shape at no cost
+while IFS=$'\t' read -r id text; do
+  printf '%s\t' "$id"
+  brain decide -q -Q @intent.json "$text" </dev/null | jq -r '.intent.choice'
+done < tickets.tsv
+# `</dev/null` is required: the loop's stdin is the file, and brain would read it as piped input into state
+# brain does no client-side batching — one call per item, looped by the host (or xargs -P in parallel, within gateway rate limits)
+```
+
+`intent.json` (a single question; add yes/no questions with `--noul`):
+
+```json
+{"intent":{"type":"choice","instructions":"what is this ticket mainly about",
+  "criteria":{"billing":"charges, refunds, invoices, pricing questions","bug":"errors or results that do not match expectations","howto":"asking how to operate or configure something"}}}
+```
+
 ```bash
 # Image generation (auto-saves to cwd; stdout = the saved path)
 brain config set draw.model gemini-3.1-flash-image   # once; draw.base_url/api_key optional (fall back to top-level)
@@ -141,7 +176,7 @@ Host agents ship their own subagent mechanism (e.g. Claude Code's Task tool): sa
 
 ## Status & roadmap
 
-**:rocket: v0.13.3 released** (M0–M13) — milestone details in [DESIGN.md](DESIGN.md) section 7 (in Chinese).
+**:rocket: v0.13.4 released** (M0–M13) — milestone details in [DESIGN.md](DESIGN.md) section 7 (in Chinese).
 
 | Milestone | Scope | Status |
 | --- | --- | --- |

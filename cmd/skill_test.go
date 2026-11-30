@@ -52,7 +52,7 @@ func TestSkillFrontmatterAndCommandDrift(t *testing.T) {
 	if strings.Contains(s, `$(dirname "$SKILL_DIR")`) {
 		t.Fatal("SKILL.md 不得包含指向父目录的 $(dirname \"$SKILL_DIR\") 错误路径")
 	}
-	for _, section := range []string{"## council 速览", "--blind", "brain update", "--uninstall"} {
+	for _, section := range []string{"## `council` Quick Reference", "--blind", "brain update", "--uninstall", "</dev/null", "require_finish_reason"} {
 		if !strings.Contains(s, section) {
 			t.Errorf("SKILL.md 缺少关键章节或用法标记 %q", section)
 		}

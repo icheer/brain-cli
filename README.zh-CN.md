@@ -105,6 +105,41 @@ brain decide --json --noul "q=x?" "state" | jq -r '.answers.q.noul'
 # 只做分类与打分（排序/分流），不做需要推理的判断；类型化不免疫「合法格式的错误答案」
 ```
 
+**既然有 ask，为什么还要 decide？** 两者回答的是不同性质的问题：
+
+| | `ask`（System 2） | `decide`（System 1） |
+|---|---|---|
+| 产出 | 一段散文，格式靠提示词约束 | 类型化答案 + 概率（是/否、单选、评分），零散文 |
+| 耗时 / 成本 | 秒级，chat 全价 | 亚秒级，约为 chat 价格的 1/200 |
+| 适合 | 需要推理、解释、权衡的判断 | 不需要推理的分类与打分：排阅读顺序、选调查入口、队列初分流 |
+| 输出解析 | 宿主解析自由文本，可能不合预期 | 直接 `jq` 取字段，不会解析失败 |
+
+**为什么不自己写几行代码调分类模型的 API？** 一次性调用确实可以直接调 API。`brain decide` 省掉的是每次任务重复的那部分：
+
+- **问题由 Agent 按任务现写**：不必预先定死一套分类体系。Agent 看过样本后当场写 `choice` 的候选项和 `criteria`（或用 `--noul` 追加是/否问题），用 `--dry-run` 零成本核对请求形状，然后直接跑。
+- **state 的装配与 `ask` 同款**：位置参数、`-f`、管道 stdin 都可用，多来源自动加 XML 区隔标签。
+- **配置、鉴权、重试、超时、退出码、`--json` 外壳与其他原语一致**：宿主 Agent 已有的调用习惯直接复用，胶水代码不用重写。
+
+**成批样本收益最明显。** 例如约 2000 行的工单列表要做意图分类：逐条调 `decide` 是亚秒级、近零成本，换成 `ask` 则是 2000 次秒级的散文生成加解析。
+
+```bash
+# tickets.tsv 每行：工单ID<TAB>工单正文；问题由 Agent 看过样本后写进 intent.json
+brain decide --dry-run -Q @intent.json "任取一条工单正文"       # 零成本核对请求形状
+while IFS=$'\t' read -r id text; do
+  printf '%s\t' "$id"
+  brain decide -q -Q @intent.json "$text" </dev/null | jq -r '.intent.choice'
+done < tickets.tsv
+# `</dev/null` 不能省：循环的 stdin 来自文件，brain 会把它当作管道输入读进 state
+# brain 不做客户端分批——每条样本一次调用，由宿主循环（或 xargs -P 并发，受网关限速约束）
+```
+
+`intent.json`（单个问题，也可用 `--noul` 追加是/否问题）：
+
+```json
+{"intent":{"type":"choice","instructions":"这条工单的主要意图是什么",
+  "criteria":{"billing":"扣费、退款、发票、价格疑问","bug":"功能报错或结果不符合预期","howto":"询问怎么操作或怎么配置"}}}
+```
+
 ```bash
 # 图像生成（自动落盘到当前目录；stdout = 保存路径）
 brain config set draw.model gemini-3.1-flash-image   # 一次性；draw.base_url/api_key 可选（缺省兜底顶层）
@@ -136,7 +171,7 @@ brain draw -m grok-imagine-image-2.0 --extra-body '{"aspect_ratio":"16:9"}' "...
 
 ## 状态与路线
 
-**:rocket: v0.13.3 已发布**（M0–M13）——里程碑与验收状态见 [DESIGN.md](DESIGN.md) 第 7 节。
+**:rocket: v0.13.4 已发布**（M0–M13）——里程碑与验收状态见 [DESIGN.md](DESIGN.md) 第 7 节。
 
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |

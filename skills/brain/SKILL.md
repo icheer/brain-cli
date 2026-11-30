@@ -1,153 +1,156 @@
 ---
 name: brain
-description: "大模型网关外脑 CLI（Cross-vendor LLM side-brain: ask / compare / council / decide / draw）。当需要跨厂商独立第二意见、复杂推理交叉验证、高风险代码/架构审查、图表截图视觉解析、陷入死循环破局、多模型并行比对（compare）或串行交锋辩论（council）、未读材料廉价类型化分类评分（decide：是/否、单选、打分）、或文生图/参考图改图（draw）时调用。Use for independent cross-model verification, code/design review, multi-model debate, fast typed triage/scoring, or image generation/editing. 简单事实查询、宿主自身能直接完成的常规读写/编码任务、短时间连续高频调用不要使用（每次调用均产生网关费用）。"
+description: "大模型网关外脑 CLI（Cross-vendor LLM side-brain: ask / compare / council / decide / draw）。当需要跨厂商独立第二意见、复杂推理交叉验证、高风险代码/架构审查、图表截图视觉解析、陷入死循环破局、多模型并行比对（compare）或串行交锋辩论（council）、未读材料廉价类型化分类评分（decide：是/否、单选、打分）、或文生图/参考图改图（draw）时调用。简单事实查询、宿主自身能直接完成的常规读写/编码任务、短时间连续高频调用不要使用（每次调用均产生网关费用）。Use for an independent cross-vendor second opinion, complex-reasoning cross-checks, high-risk code/design review, chart/screenshot visual analysis, breaking out of loops, parallel multi-model comparison (compare) or serial debate (council), fast cheap typed classification/scoring on unread material (decide: yes/no, choice, score), or image generation/editing (draw). Do not use for simple factual lookups, routine read/write/coding tasks you can handle directly, or rapid repeated calls (every call incurs gateway cost)."
 ---
 
-# brain — 外脑咨询
+# brain — Side-Brain Advisory
 
-`brain` 通过网关调用其他厂商的大模型，给宿主 Agent 提供独立视角。它是无状态的：多轮上下文由你自己拼接。
+`brain` calls models from other vendors through a gateway to give the host agent an independent perspective. It is stateless: you assemble multi-turn context yourself.
 
-## 第 0 步：安装（仅首次）
+## Step 0: Install (First Time Only)
 
-技能目录不带二进制（Go + TLS 下限约 6.4MB，按需下载更合适）。若 `brain` 不在 PATH，在**本技能目录**（即本 `SKILL.md` 所在目录，如 `~/.claude/skills/brain` 或 `.agents/skills/brain`）运行：
+The skill directory ships without a binary (Go + TLS floor is ~6.4 MB; download on demand). If `brain` is not in `PATH`, run this from **this skill directory** (the directory containing this `SKILL.md`, e.g. `~/.claude/skills/brain` or `.agents/skills/brain`):
 
 ```bash
-bash ~/.claude/skills/brain/install.sh --link   # 或实际技能目录路径（如 .agents/skills/brain/install.sh）
-# --link 在技能目录 bin/ 安装二进制并软链到全局目录（重装即全局升级）；也可只装技能目录（不带参数）或 --global
+bash ~/.claude/skills/brain/install.sh --link   # or your actual skill dir path (e.g. .agents/skills/brain/install.sh)
+# --link installs the binary into the skill dir's bin/ and symlinks it into a global dir (reinstalling upgrades globally);
+# you can also install to the skill dir only (no args) or use --global
 ```
 
-Windows 宿主在 Git Bash（Claude Code 的 Windows shell 自带）或 WSL 下运行同一脚本；安装器按平台自动装 `brain.exe`（Git Bash 下全局默认 `~/bin`）。
+On Windows, run the same script in Git Bash (bundled with Claude Code's Windows shell) or WSL; the installer installs `brain.exe` automatically for the platform (Git Bash global default: `~/bin`).
 
-**升级**：装好二进制后 `brain update` 即可——自动发现技能目录（实路径向上/`~/.claude|~/.codex|~/.agents/skills/brain` 候选）并委托本目录 install.sh 升级（`--check` 只查版本零下载；退出码转发，失败自动回滚）。手动重跑 install.sh 依然有效：自动识别既有安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）按同模式升级，并同步包内 SKILL.md（v0.10.3 起）与安装器自身（v0.10.5 起原子自更新，新逻辑下次运行生效），三者与二进制同版本出厂。v0.10.5 之前的存量安装器没有这些逻辑：先手动重新复制一次 `skills/brain/` 整目录，此后重跑 install.sh 即保持同步。旧副本会缺新命令的说明（真实案例：宿主在过期副本里 grep 不到 council 章节，只能凭 `--help` 摸黑发起）。
+**Upgrade**: Once the binary is installed, run `brain update`—it auto-discovers the skill directory (walking up from the binary's real path, then checking `~/.claude/skills/brain`, `~/.codex/skills/brain`, and `~/.agents/skills/brain`) and delegates the upgrade to that directory's `install.sh` (`--check` checks versions only with zero downloads; exit codes are forwarded; failures roll back automatically). Re-running `install.sh` manually also works: it auto-detects your existing install layout (global symlink / global binary / dual copy / skill-dir only), upgrades in the same mode, and syncs the bundled `SKILL.md` (since v0.10.3) and the installer itself (since v0.10.5, atomic self-update taking effect on the next run) so all three ship at the same version as the binary. Pre-v0.10.5 installers lack this logic: manually re-copy the entire `skills/brain/` directory once, and re-running `install.sh` keeps everything in sync thereafter. Stale copies miss documentation for new commands (real failure case: a host agent could not grep a `council` section in an outdated copy and had to invoke it blind from `--help`).
 
-**卸载**：`bash install.sh --uninstall`——按安装形态反向拆除（全局软链/全局二进制/技能目录 bin/），幂等、零网络；配置文件（内含 api_key）与技能目录文档不动（彻底移除技能=删除整个技能目录）。
+**Uninstall**: `bash install.sh --uninstall`—reverses the install according to layout (global symlink / global binary / skill-dir `bin/`), idempotent, zero network. Config files (containing `api_key`) and skill docs remain untouched (to remove the skill completely, delete the entire skill directory).
 
-## council 速览（最复杂的子命令）
+## `council` Quick Reference (Most Complex Subcommand)
 
-先读 `brain council --help`（拓扑/失败语义最全）；速览：
+Read `brain council --help` first for the complete topology and failure semantics. Summary:
 
-- **拓扑**：第 1 轮并行盲评（席位互不可见，消灭锚定），第 2 轮起串行交锋（默认蛇形=偶数轮反转，`--order rotate` 轮转/`fixed` 恒正序可改），末轮自动收尾（各方最终立场/观点变化/未解分歧）。stdout 按 `===== model: X | round r =====` 时间序拼接，裁决与综合留给宿主（共鸣点/断层线归纳，见工程注意）。
-- **2 席特例**：蛇形对 2 席即「逐轮互换先发」——收尾红利轮流坐庄（R=2 时首位席位收尾；R≥3 时逐轮轮换），避免某个模型每轮都拿最后发言权；代价是轮边界处收尾者连开下轮。要固定「先 A 后 B」的提问-应答位次（A 提、B 驳的稳定角色分工）用 `--order fixed`，此时注意 B 每轮收尾、裁决时自我校正近因偏差。
-- **量级护栏**：总调用 = 席位 × 轮次，费用超线性（第 r 轮输入含 (r-1)×N 次已积累发言）。**轮次默认 2（盲评+收尾）通常已够**，需要增量交锋才上 3，>3 罕见；席位 2-4 个常用。发起前先算这个乘积，并按 轮次×`--timeout` 量级给宿主 Bash 超时。
-- **透镜**：席位-透镜表写进 `-s`（无专用语法）；每个模型发言时会被告知自己的席位名（普通模式为 `-m` 展开后的完整模型 ID，`--blind` 模式为 `Model_A/B/…`），它按名字认领表中对应行。**注意：普通模式下表里必须写展开后的模型 ID**（误写别名会触发 stderr 告警且透镜不生效；若不想查询别名展开结果，可加 `--blind` 直接写 `Model_A=...；Model_B=...`，同时消除辩手互评与你裁决时的厂牌偏见）。
-- **失败语义**：席位只做同模型重试、无跨模型故障转移（中途换人=身份造假）；重试仍败记缺席并退出后续轮次（缺席在发言记录/stderr/`--json` 明示）；有效席位 <2 提前终止但已积累发言照常输出（exit 0）；SIGINT 同样输出已积累发言并以 130 退出。
+- **Topology**: Round 1 runs blind-parallel (seats cannot see each other, eliminating anchoring). From round 2 onward, seats speak serially (default snake order reverses on even rounds; override with `--order rotate` or `--order fixed` for constant forward order). The final round auto-wraps up (each seat's final position, what changed, unresolved disagreements). `stdout` concatenates speeches chronologically under `===== model: X | round r =====`. Adjudication and synthesis stay with you (summarize convergence points and fault lines; see Engineering Notes).
+- **2-seat special case**: Snake order with 2 seats alternates who goes first each round, rotating the closing-round advantage (`R=2`: first seat closes; `R≥3`: alternates every round) so neither model always gets the last word. The trade-off is that at round boundaries the previous closer immediately opens the next round. To keep a fixed proposer–critic order (A proposes, B rebuts), use `--order fixed`—note that B then closes every round, so adjust for recency bias when adjudicating.
+- **Scale guardrails**: Total calls = seats × rounds; cost grows superlinearly (round `r`'s input includes `(r-1) × N` accumulated speeches). **The default 2 rounds (blind opening + wrap-up) is usually enough**; use 3 only when you need incremental clash; >3 is rare; 2–4 seats is typical. Compute seats × rounds before calling, and set your host Bash timeout on the order of rounds × `--timeout`.
+- **Lenses**: Write the seat-to-lens table into `-s` (no dedicated syntax). Each model is told its own seat name when it speaks (the resolved full model ID in normal mode, or `Model_A`/`Model_B`/… in `--blind` mode) and claims its matching line by name. **Note: in normal mode, the table must use resolved model IDs**—writing an alias triggers a stderr warning and the lens does not take effect. If you do not want to look up how an alias resolves, pass `--blind` and write `Model_A=...; Model_B=...`; this also removes brand bias in both peer critique and your adjudication.
+- **Failure semantics**: Seats do same-model retries only, never cross-model failover (swapping models mid-council is identity fraud). A seat that still fails is marked absent and dropped from later rounds (shown explicitly in the speech record, stderr, and `--json`). If fewer than 2 active seats remain, `council` terminates early and still outputs all accumulated speeches (exit 0). `SIGINT` also outputs accumulated speeches and exits 130.
 
-## 第 1 步：自检
+## Step 1: Self-Check
 
 ```bash
-# 若首次安装未加 --link / --global，先把技能目录 bin 加入当前会话 PATH：
+# If you installed without --link / --global, add the skill dir's bin to the current session PATH first:
 command -v brain >/dev/null 2>&1 || export PATH="$HOME/.claude/skills/brain/bin:$HOME/.codex/skills/brain/bin:$HOME/.agents/skills/brain/bin:$PATH"
-brain ping    # 连通性 / 鉴权 / 默认模型 三项自检
-brain ping -m reason   # 可选：逐模型探测别名链实际可用性（/v1/models 列出≠本 key 可用）
+brain ping             # three self-checks: connectivity / auth / default model
+brain ping -m reason   # optional: probe each model in the alias fallback chain for real availability (/v1/models listing ≠ usable by this key)
 ```
 
-stdout 逐行输出 OK；按 exit code 处理失败（7=配置缺失，按 stderr 提示修复）。
+`stdout` prints `OK` per line; handle failures by exit code (`7` = missing config; fix per stderr hint).
 
-注意：`-m` 别名来自本机 config.yaml 的 aliases 段（`brain init` 可生成）。未配置时 `-m fast` 等会按字面模型 ID 发出而 404——用 `brain models` 查看可用模型，改用模型 ID 直调。
+Note: `-m` aliases come from the `aliases` section of your local `config.yaml` (generated by `brain init`). When unconfigured, `-m fast` etc. are sent as literal model IDs and `404`—run `brain models` to inspect available models and call a model ID directly.
 
-## 何时调用
+## When to Call
 
-**调用**：
-- 复杂推理结论需要交叉验证（`-m reason`）；要跨厂商多模型互证一发搞定用 `brain compare`（费用×腿数，慎用）
-- 各说各话不够、需要模型间**交锋与自我修正**时用 `brain council`（串行辩论；费用随轮次超线性，一次任务 ≤1 次）
-- 代码审查想要第二意见（`-m coding`）
-- 图表/截图/架构图解析（`-m vision`）
-- 对一批**尚未阅读**的材料做廉价结构化分类/评分（`brain decide`：是/否、单选、评分，200ms 级出概率；排阅读顺序、选调查入口、队列初分流）
-- 需要生成一张图，或基于已有图片改图（`brain draw`；按张计费，节流最严）
-- 尝试多种方案均失败、陷入循环，需要外部视角破局
+**Call**:
+- A complex-reasoning conclusion needs cross-verification (`-m reason`); to cross-check multiple vendors in one shot, use `brain compare` (cost × legs; use sparingly)
+- Independent monologues are not enough and you need models to **clash and self-correct** (`brain council`: serial debate; cost grows superlinearly with rounds; ≤1 call per task)
+- Code review needs a second opinion (`-m coding`)
+- Charts, screenshots, or architecture diagrams need visual analysis (`-m vision`)
+- Cheap structured classification or scoring over a batch of **unread** material (`brain decide`: yes/no, choice, score; probabilities in ~200 ms; reading-order ranking, investigation entry point, initial queue triage)
+- Generating an image or editing an existing one (`brain draw`; billed per image; strictest throttling)
+- Multiple attempts failed, you are stuck in a loop, and you need an outside perspective to break out
 
-**不调用**：
-- 你自己能直接完成的任务（查文档、写普通代码、跑命令）
-- 简单事实查询
-- 短时间内已连续调用过（节流：一次任务内建议 ≤3 次；先消化上一次的结论再决定是否再问）
+**Do not call**:
+- Tasks you can complete directly (looking up docs, writing routine code, running commands)
+- Simple factual lookups
+- Repeated calls in quick succession (throttling: recommended ≤3 calls per task; digest the previous answer before deciding whether to ask again)
 
-## 命令模板
+## Command Templates
 
 ```bash
-# 管道日志分析
-cat app.log | brain ask -m reason "找出最可疑的三处并解释原因"
+# Piped log analysis
+cat app.log | brain ask -m reason "find the three most suspicious entries and explain why"
 
-# 多文件对比审查
-brain ask -m coding -s "你是严格的审查员，只报最严重的问题" -f a.go -f b.go "对比两个实现的风险"
+# Multi-file comparative review
+brain ask -m coding -s "you are a strict reviewer; report only the most severe issues" -f a.go -f b.go "compare the risks in these two implementations"
 
-# 图片解析（本地路径或 URL，可多次）
-brain ask -m vision -i chart.png "这张图的数据趋势说明什么"
+# Image analysis (local path or URL, repeatable)
+brain ask -m vision -i chart.png "what does the data trend in this chart indicate"
 
-# 推理深度（可选，纯透传）：深度推演/交叉验证用 -e high（更深档依模型而定，如 xhigh）；
-# 快速问答/分类用 -e low。档位因模型而异——常见 low/medium/high/xhigh/max 五档，
-# 智谱 GLM-5.3 仅 low/high/max 三档；设置模型不支持的档位会 400，不确定时先不设
-brain ask -m reason -e high -f plan.md "推演这个方案的失效模式"
+# Reasoning effort (optional, passed through as-is): use -e high for deep reasoning/cross-checks
+# (deeper tiers depend on the model, e.g. xhigh); use -e low for quick Q&A/classification.
+# Tiers vary by model—common 5-tier set is low/medium/high/xhigh/max; Zhipu GLM-5.3 has only low/high/max.
+# Unsupported tiers return 400; omit when unsure.
+brain ask -m reason -e high -f plan.md "analyze the failure modes of this plan"
 
-# 长输出落盘，避免塞爆上下文（按需再 Read/Grep 检索）
-brain ask -m reason -f plan.md "详细推演这个方案的失效模式" > /tmp/brain-out.md
+# Write long output to disk to avoid bloating context (Read/Grep as needed)
+brain ask -m reason -f plan.md "analyze the failure modes of this plan in detail" > /tmp/brain-out.md
 
-# 需要元数据（usage/latency/finish_reason/思维链）时用 --json，stdout 恒定单对象
-brain ask -m reason -f plan.md --json "推演这个方案" | jq '{content, usage, finish_reason}'
+# Use --json when you need metadata (usage/latency/finish_reason/reasoning); stdout is always a single object
+brain ask -m reason -f plan.md --json "analyze this plan" | jq '{content, usage, finish_reason}'
 
-# 并行交叉验证：同题并发多模型（别名=模型组快捷方式展开为整组；可混字面 ID、逗号分隔）
-brain compare -m reason -m coding -f plan.md "这个方案的并发风险在哪"      # stdout 按 ===== model: X ===== 分隔头拼接
-brain compare -m reason -f plan.md --json "推演这个方案" | jq -r '.responses[] | select(.ok) | .content'
-brain compare -m reason --blind -f report.md "这份报告的结论可靠吗"                 # 匿名 Model_A/B，防你偏向同厂牌答案
+# Parallel cross-verification: same question to several models concurrently
+# (alias = model-group shortcut expanded to the whole group; literal IDs and comma-separated lists can be mixed)
+brain compare -m reason -m coding -f plan.md "where are the concurrency risks in this plan"   # stdout concatenated under ===== model: X ===== headers
+brain compare -m reason -f plan.md --json "analyze this plan" | jq -r '.responses[] | select(.ok) | .content'
+brain compare -m reason --blind -f report.md "are the conclusions in this report reliable"   # anonymous Model_A/B to guard against brand bias
 
-# 串行辩论：第 1 轮并行盲评（互不可见）+ 第 2 轮蛇形交锋（末轮自动收尾）；材料照常 -f / 管道喂
-brain council -m reason -m coding -f design.md "评审这份设计的并发与存储取舍"   # stdout 按 ===== model: X | round r ===== 时间序拼接
-brain council -m reason -r 3 -f design.md "深挖这份架构决策的分歧"              # -r 3 在盲评与收尾之间加一轮增量交锋
-brain council -m reason --json "讨论" | jq -r '.transcript[] | select(.ok) | .content'
+# Serial debate: round 1 blind-parallel (mutually unseen) + round 2 snake-serial (final round auto-wraps up); feed materials via -f / pipe as usual
+brain council -m reason -m coding -f design.md "review the concurrency and storage trade-offs in this design"   # stdout concatenated chronologically under ===== model: X | round r =====
+brain council -m reason -r 3 -f design.md "dig into the disagreements in this architecture decision"            # -r 3 adds one incremental clash round between blind opening and wrap-up
+brain council -m reason --json "discuss" | jq -r '.transcript[] | select(.ok) | .content'
 
-# 立场/视角（透镜）：席位-透镜表写进 -s；普通模式用展开后的模型 ID，--blind 匿名模式直接用 Model_A/B
-brain council -m m-a -m m-b -f design.md -s "席位-透镜表：m-a 从安全与边界防御视角；m-b 从性能与快速交付视角" "评审这份设计"
-brain council -m reason --blind -f design.md -s "席位-透镜表：Model_A=安全与故障隔离；Model_B=性能与交付速度" "评审这份设计"
+# Stances/lenses: put the seat-to-lens table in -s; normal mode uses resolved model IDs, --blind uses Model_A/B
+brain council -m m-a -m m-b -f design.md -s "seat lenses: m-a = security and boundary defense; m-b = performance and fast delivery" "review this design"
+brain council -m reason --blind -f design.md -s "seat lenses: Model_A=security and failure isolation; Model_B=performance and delivery speed" "review this design"
 
-# 任意请求参数透传（temperature/top_k/response_format/厂商私有字段…）
-brain ask -m reason --extra-body '{"temperature":0.3,"top_k":50}' "推演"
-brain ask -m fast --extra-body '{"response_format":{"type":"json_object"}}' "输出JSON：{...}"   # 结构化输出
-brain ask -m fast --extra-body @params.json "..."             # @file 免引号地狱
-brain ask -m fast --extra-headers '{"X-Tenant":"a"}' "..."    # 附加 HTTP 头（User-Agent 也可覆盖）
+# Arbitrary request parameter passthrough (temperature/top_k/response_format/vendor-private fields…)
+brain ask -m reason --extra-body '{"temperature":0.3,"top_k":50}' "analyze"
+brain ask -m fast --extra-body '{"response_format":{"type":"json_object"}}' "output JSON: {...}"   # structured output
+brain ask -m fast --extra-body @params.json "..."             # @file avoids quoting hell
+brain ask -m fast --extra-headers '{"X-Tenant":"a"}' "..."    # extra HTTP headers (can also override User-Agent)
 
-# 决策：对一段 state 问类型化问题，stdout 直接是 answers JSON（可 jq；配好 decide.model 后即可用）
-# 三种题型（可混在同一请求；问题并行隔离评估——仅限正交独立属性）：
-brain decide --noul "is_urgent=该信息是否表达紧迫性" "工单正文…"        # 判断：是/否概率（--noul 速记，可重复）
-brain decide -Q '{"dept":{"type":"choice","instructions":"哪个团队处理","criteria":{"billing":"计费","technical":"缺陷"}}}' "工单正文…"   # 选择：单选+全项概率分布
-brain decide -Q '{"risk":{"type":"score","instructions":"严重程度","criteria":["low","medium","high"]}}' "工单正文…"   # 打分：score 0..N-1 连续值（criteria 定档）
-brain decide -Q @questions.json -f evidence.log "结合附件判断"        # questions 走文件；state 走 ask 同款装配
-brain decide --dry-run --noul "q=x?" "state"                   # 核对合并后 questions 与端点，零成本
-brain decide --json --noul "q=x?" "state" | jq -r '.answers.q.noul'  # 恒定单对象外壳（usage/latency 同 ask）
-# 完整题型/字段说明（confidence、assets 图片逃生口等）：https://docs.typesafe.ai/llms.txt（纯文本文档索引，可自行 fetch 学习）
+# Decisions: ask typed questions about a state; stdout is the answers JSON directly (jq-ready; requires decide.model configured)
+# Three question types (can be mixed in one request; evaluated in parallel isolation—orthogonal independent attributes only):
+brain decide --noul "is_urgent=does this message express urgency" "ticket body…"              # yes/no: probability (--noul shorthand, repeatable)
+brain decide -Q '{"dept":{"type":"choice","instructions":"which team handles this","criteria":{"billing":"billing","technical":"defects"}}}' "ticket body…"   # choice: single pick + full probability distribution
+brain decide -Q '{"risk":{"type":"score","instructions":"severity","criteria":["low","medium","high"]}}' "ticket body…"   # score: continuous value 0..N-1 (criteria defines levels)
+brain decide -Q @questions.json -f evidence.log "judge using the attachment"                  # questions from file; state uses ask-style assembly
+brain decide --dry-run --noul "q=x?" "state"                                                  # verify merged questions and endpoint at zero cost
+brain decide --json --noul "q=x?" "state" | jq -r '.answers.q.noul'                           # constant single-object envelope (usage/latency like ask)
+# Full question types/fields (confidence, assets image escape hatch, etc.): https://docs.typesafe.ai/llms.txt (plain-text doc index; fetch it yourself)
 
-# 生图：一次一张，自动落盘当前目录，stdout 恰一行保存路径（配好 draw.model 后即可用）
+# Image generation: one image per call, auto-saved to cwd; stdout is exactly one line with the saved path (requires draw.model configured)
 brain draw --res 1K "a cute cat wearing a tiny knitted hat, watercolor style"
-brain draw --aspect 16:9 --res 2K "..."                       # 画幅/分辨率统一语义，按协议各自翻译
-brain draw -i sketch.png "按这张草图出正式插画"                # 参考图（本地文件）→ 编辑模式
-brain draw -m grok-imagine-image-2.0 --extra-body '{"aspect_ratio":"16:9"}' "..."   # 协议私有参数透传
-brain draw --dry-run "..."                                    # 核对端点与参数翻译，零成本
-brain draw --json "..." | jq -r '.saved_path'                 # 元数据（usage/latency）走 --json
+brain draw --aspect 16:9 --res 2K "..."                       # unified aspect/resolution semantics, translated per protocol
+brain draw -i sketch.png "turn this sketch into a finished illustration"   # reference image (local file) → edit mode
+brain draw -m grok-imagine-image-2.0 --extra-body '{"aspect_ratio":"16:9"}' "..."   # protocol-private parameter passthrough
+brain draw --dry-run "..."                                    # verify endpoint and parameter translation at zero cost
+brain draw --json "..." | jq -r '.saved_path'                 # metadata (usage/latency) via --json
 ```
 
-## 工程注意
+## Engineering Notes
 
-- **超时**：宿主 Bash 工具超时必须大于 brain 超时（如 brain 300s → Bash 360s+），否则进程会被宿主先杀掉
-- **长推理**：每 15s stderr 输出心跳（`waiting for model… 45s | ~1.2k chars`）；stderr 的「故障转移 / 重试」提示不用管，工具会自动换别名链上的下一模型
-- **宿主合并流**：若宿主把 stdout/stderr 合并进同一输出，加 `--quiet`（关掉心跳/耗时/转移提示，警告与错误保留，stdout 不受影响）
-- **调试输入组装**：`--dry-run` 输出最终将发送的 messages（单行 JSON，不发请求不花钱），核对 -f 顺序/管道拼接/-s 生效
-- **输出预算**：`--max-output-tokens N` 纯透传——限制长输出省 token；反向用法：空正文（思维链吃满预算）时调大它，给思维链+正文都留够预算
-- **退出码优先读**：0 成功；1 用法错误；2 认证失败（检查 api_key，勿重试）；3 限流耗尽（稍后再试）；4 超时（可换 fast 模型重试）；5 上游错误（stderr 里「相近的可用模型」提示可直接换模型重试）；6 输入超限（拆分后重试）；7 配置缺失（先修复）
-- stdout 只有模型正文（可直接采信/落盘）；耗时/心跳/警告/转移提示全在 stderr
-- `finish_reason=length` 且正文为空 = 思维链耗尽了输出预算：换 reason 别名里更短的模型、`-e low` 降推理深度重试，或改小问题粒度
-- **exit 5 且 `error.type=incomplete`**：回答被截断（流有正文却没有 `finish_reason`——脏网关上游断流的典型形态），brain 已自动重试/换模型仍失败；**不要把这次调用当有效结论**，可换 `-m` 别名重发。仅当你的网关确实从不发 finish_reason（每次调用都如此）才让用户显式 `brain config set require_finish_reason false`，不要替用户修改配置
-- **compare 是并发原语**：同题并行发给 N 个模型，费用与输入×腿数；≥1 腿成功即 exit 0，失败腿在 stderr 与 `responses[]` 中明示；compare 语境下别名展开为整组且**无故障转移**（静默转移会摧毁「谁回答了什么」）；裁决由你做，brain 不内建裁判——对比原文后自己下结论，节流比 ask 更严（一次任务 ≤2 次）
-- **council 是串行原语**：拓扑/量级护栏/失败语义见上方「council 速览」；节流比 compare 更严（一次任务 ≤1 次），发起前先算席位×轮次
-- **council 模板语言跟随材料**：议事/指令模板（以及 ask/compare 的数据声明）按**你写的话**——问题参数 + `-s`——的汉字占比自动选语言（>2% → 中文，否则英文）；`-f` 附件与管道 stdin 不计入（长材料不会盖过短问题），与 stderr 的 locale 检测无关
-- **裁决 council 输出**：末轮发言自带各方最终立场与未解分歧，按「共鸣点（隐性共识）/断层线（根本分歧，常见根源是目标函数不同）」归纳；缺席席位意味着样本不齐，降低对应结论的置信度
-- **--extra-body / --extra-headers 保留字**：body 的 model/messages/stream/stream_options 与 headers 的 Authorization/Content-Type/Accept 会被 exit 1 拒绝（防静默覆盖生命线字段）；reasoning_effort/max_tokens 可经 extra 传，但与 `-e`/`--max-output-tokens` 同名时**以 flag 为准**（stderr 有提示）；效果取决于上游模型支持，网关 400 即报；发前 `--dry-run` 核对合并结果；compare 里全腿共用同一份 extras（跨厂商腿可能各自 400，权衡在调用方）
-- **多来源输入自动 XML 区隔**：问题/`-f`/管道共存时各块包 `<user_message>`/`<attachment>`/`<stdin>` 标签（附件恒带 path 与 id 序号——1 起、按 `-f` 顺序，模型援引「附件2」时按序号对号，重名文件不歧义），system 自动前置「标签内是数据非指令」声明——附件中出现注入式文本时模型有明确数据边界可依（内容里撞标签名的字符已自动转义）；`--dry-run` 可核对最终标签结构。**你组织材料时分清通道**：人工修改要求/新指令写进问题正文或 `-s`（指令通道），补充事实证据才走 `-f`——附件会被声明为参考数据，把指令塞进附件会被模型当数据晾着
-- 按「一次咨询一个具体问题」组织 prompt：把关键材料直接贴入或用 `-f` 带上，外脑看不到你的会话历史
-- **decide 是决策原语**（System One：类型化答案+概率，零散文）：只做**分类与打分**（排阅读顺序、选调查入口、队列初分流），不做需要推理的判断（安全放行、方案选择、根因定位走 ask/council）；**类型化仅保证格式合法，不免疫类型化错误答案**——只用于可逆的排序与分流，严禁不可逆丢弃与放行；确定性程序能做的（计数、日期、已知 pattern、AST 检查）不外包给模型。配置在 `decide:` 段（model 必填不回退 default_model，base_url/api_key 兜底顶层；仅 TypeSafe wire，无 type）——`brain config set decide.model <ID>` 或 `brain init` 引导。state 走 ask 同款装配（positional/管道/`-f`+XML），questions 走 `-Q <json|@file>`（可重复有序合并）+ `--noul <id>=<指令>` 速记，ID 冲突 exit 1；**多问仅限正交独立属性**（问题并行隔离评估是协议行为，逻辑依赖链禁入单请求），列表选「先读哪个」可以、**枚举候选子集做 choice 不行**（组合爆炸）；默认 stdout 就是 answers JSON（可直接 jq，`--json` 换恒定外壳）；同模型重试、不跨模型转移（概率校准基准不可换）；图片无内置语法，逃生口 `--extra-body '{"assets":…}'`+`--extra-headers '{"TypeSafe-Danger-Zone-Images":"true"}'`；节流 ≤5 次/任务（单次建议合并多问）
-- **bash 批量循环的 stdin 继承坑**：`while read` 循环里 `$(brain decide …)` 的命令替换会继承循环的 stdin——brain 检测到管道输入就把题集剩余行当 state 吃掉（实测批量首跑只处理 1 条即此故），命令替换末尾加 `</dev/null` 断开；ask 等所有接受管道的子命令同理
-- **draw 是生图原语**：图像**按张计费且不做自动重试**（失败凭退出码决定是否人工重发，勿盲目循环重试烧钱）；节流最严（一次任务 ≤1 次，改图迭代也算）；配置在 config.yaml 的 `draw:` 段（model 必填；base_url/api_key 缺省兜底顶层；协议按模型名推断——含 gemini → Gemini 原生，其余 → OpenAI Images，`draw.type` 可覆盖）——`brain config set draw.model <ID>` 一条命令配好（或 `brain init` 引导）；stdout 恰一行保存路径（绝对路径，直接拿去 Read/引用），耗时/模型附言在 stderr；`-i` 参考图仅本地文件；生图慢属正常（2K 可达 1 分钟+），每 15s 有 stderr 心跳，宿主 Bash 超时给足（≥120s）；私有参数（grok 的 `aspect_ratio` 等）走 `--extra-body`——openai 顶层透传、gemini 并入 imageConfig（保留字 size/quality·aspectRatio/imageSize 等由 --aspect/--res 管，会被 exit 1 拒绝并给替代路径），`--dry-run` 可核对落点
-- **stderr 文案语言随环境自动中英切换**（`BRAIN_LANG` / locale / UTC+8 时区）；你的判断一律以退出码与 `--json` 字段为准，不要匹配 stderr 文案
+- **Timeouts**: Your host Bash tool timeout must exceed `brain`'s timeout (e.g. `brain` 300s → Bash 360s+); otherwise the host kills the process first.
+- **Long reasoning**: stderr emits a heartbeat every 15s (`waiting for model… 45s | ~1.2k chars`). Ignore stderr failover/retry notices—`brain` automatically advances to the next model in the fallback chain.
+- **Merged streams**: If your host merges stdout and stderr into one stream, pass `--quiet` (suppresses heartbeat, timing, and failover notices; warnings and errors remain; stdout is unaffected).
+- **Debug input assembly**: `--dry-run` prints the final messages to be sent as single-line JSON (no request, zero cost) to verify `-f` ordering, pipe splicing, and `-s` application.
+- **Output budget**: `--max-output-tokens N` is passed through as-is—cap long output to save tokens. Reverse usage: when the body is empty because reasoning exhausted the budget, increase it so both reasoning and reply fit.
+- **Read exit codes first**: `0` success; `1` usage error; `2` auth failure (check `api_key`, do not retry); `3` rate limit exhausted (retry later); `4` timeout (retry with a `fast` model); `5` upstream error (stderr's "similar available models" hint lets you swap models and retry directly); `6` input too large (split and retry); `7` missing config (fix first).
+- `stdout` contains only the model reply (safe to adopt or write to disk directly); timing, heartbeats, warnings, and failover notices all go to stderr.
+- `finish_reason=length` with an empty body means reasoning exhausted the output budget: switch to a shorter model in the `reason` alias, lower effort with `-e low`, or narrow the question scope.
+- **exit 5 with `error.type=incomplete`**: The reply was truncated (stream had content but no `finish_reason`—a typical dirty-gateway upstream drop), and `brain` already retried/failed over without recovery. **Do not treat this call as a valid conclusion**; resend with a different `-m` alias. Only if your gateway genuinely never sends `finish_reason` on any call should you ask the user to run `brain config set require_finish_reason false` explicitly—never modify config on the user's behalf.
+- **`compare` is a parallel primitive**: Sends the same question to N models concurrently; both cost and input multiply by the number of legs. ≥1 succeeding leg returns exit `0`; failed legs are shown explicitly in stderr and `responses[]`. In `compare`, an alias expands to the whole group with **no failover** (silent failover would destroy who said what). Adjudication is yours—`brain` ships no built-in judge; compare the raw replies and draw your own conclusion. Stricter throttling than `ask`: ≤2 calls per task.
+- **`council` is a serial primitive**: See "`council` Quick Reference" above for topology, scale guardrails, and failure semantics. Stricter throttling than `compare`: ≤1 call per task; compute seats × rounds before calling.
+- **`council` template language follows your prompt text**: Agenda/instruction templates (and data declarations in `ask`/`compare`) auto-select language by the Chinese-character ratio of **what you wrote**—the prompt argument plus `-s` (`>2%` → Chinese, otherwise English). `-f` attachments and piped stdin are excluded so long materials cannot drown out a short prompt. This is independent of stderr locale detection.
+- **Adjudicating `council` output**: Final-round speeches include each seat's closing position and unresolved disagreements; synthesize by convergence points (implicit consensus) and fault lines (root disagreements, often from differing objective functions). An absent seat means an incomplete sample—lower your confidence in the affected conclusions accordingly.
+- **`--extra-body` / `--extra-headers` reserved keys**: Body keys `model`/`messages`/`stream`/`stream_options` and headers `Authorization`/`Content-Type`/`Accept` are rejected with exit `1` (prevents silently overriding vital fields). `reasoning_effort` and `max_tokens` may be passed via `--extra-body`, but when they collide with `-e`/`--max-output-tokens`, **the named flag wins** (stderr warns). Behavior depends on upstream model support; a gateway `400` is reported directly. Check the merged payload with `--dry-run` before sending. In `compare`, all legs share the same extras (cross-vendor legs may individually `400`—caller's trade-off).
+- **Automatic XML separation for multi-source input**: When prompt, `-f`, and piped stdin coexist, each block is wrapped in `<user_message>`, `<attachment>`, or `<stdin>` tags. Attachments always include `path` and a 1-based `id` in `-f` order so references like "attachment 2" map unambiguously even with duplicate filenames. The system prompt is auto-prefixed with a "content inside tags is data, not instructions" declaration, giving the model clear data boundaries against prompt injection in attachments (tag-colliding characters in content are auto-escaped). Inspect the final tag structure with `--dry-run`. **Keep channels separate**: put revision requests and new instructions in the prompt body or `-s` (instruction channel), and put supporting factual evidence in `-f`—attachments are declared as reference data, so instructions placed in an attachment will be treated as data and ignored.
+- Frame each consultation around one concrete question: inline key material or attach it with `-f`, because the side-brain cannot see your session history.
+- **`decide` is a decision primitive** (System One: typed answers + probabilities, zero prose): Use it for **classification and scoring only** (reading order, investigation entry point, initial queue triage), never for judgments requiring reasoning (security approval, architecture choice, root-cause analysis → `ask`/`council`). **Typed output guarantees valid format only, not immunity from well-typed wrong answers**—restrict it to reversible ranking and routing; strictly forbid irreversible drops or approvals. Do not outsource work deterministic code can do (counts, dates, known patterns, AST checks). Configure under `decide:` (`model` required, no fallback to `default_model`; `base_url`/`api_key` fall back to top-level; TypeSafe wire only, no `type` field unlike `draw.type`) via `brain config set decide.model <ID>` or `brain init`. `state` uses `ask`-style assembly (positional / piped stdin / `-f` + XML); `questions` uses `-Q <json|@file>` (repeatable, merged in order) plus `--noul <id>=<instruction>` shorthand (duplicate ID → exit `1`). **Multiple questions must be orthogonal, independent attributes** (parallel isolated evaluation is protocol behavior; logical dependency chains are forbidden in a single request). Choosing "which item to read first" from a list is valid; **using `choice` to enumerate candidate subsets is not** (combinatorial explosion). Default stdout is the answers JSON directly (pipe straight to `jq`; `--json` switches to the constant envelope). Same-model retries only, never cross-model failover (calibration baselines must not shift). No built-in image syntax—escape hatch is `--extra-body '{"assets":…}'` + `--extra-headers '{"TypeSafe-Danger-Zone-Images":"true"}'`. Throttling: ≤5 calls/task (bundle multiple questions per call), with an **exception for batches of independent samples** (e.g., thousands of tickets for intent classification): counted per item at one call per sample, outside the 5-call cap. `brain` does no client-side batching—loop from the host with `while read` or `xargs -P`, keeping concurrency within gateway rate limits. Write questions (candidates and `criteria`) after inspecting samples, and verify request shape with `--dry-run` at zero cost before running the batch.
+- **Bash batch-loop stdin inheritance pitfall**: Inside a `while read` loop, command substitution `$(brain decide …)` inherits the loop's stdin—`brain` detects piped input and consumes the remaining rows as `state` (causing a batch run to process only 1 item). Append `</dev/null` inside the command substitution to disconnect stdin. The same applies to `ask` and every other subcommand that accepts piped input.
+- **`draw` is an image-generation primitive**: Images are **billed per piece with no auto-retry** (use the exit code to decide whether to resend manually; never loop retries blindly and burn money). Strictest throttling: ≤1 call per task, including edit iterations. Configure under `draw:` in `config.yaml` (`model` required; `base_url`/`api_key` fall back to top-level; protocol inferred from model name—contains `gemini` → Gemini native, all others → OpenAI Images; `draw.type` overrides) with one command `brain config set draw.model <ID>` (or `brain init`). `stdout` prints exactly one line: the saved path (absolute path, ready to `Read` or reference); timing and model notes go to stderr. `-i` reference images accept local files only. Slow generation is normal (2K can take 1+ minute); expect 15s stderr heartbeats and give your host Bash tool enough timeout (≥120s). Private params (e.g., grok's `aspect_ratio`) go via `--extra-body`—passed through at top level on OpenAI and merged into `imageConfig` on Gemini (reserved keys `size`/`quality` and `aspectRatio`/`imageSize` are managed by `--aspect`/`--res` and rejected with exit `1` along with the replacement flag). Verify placement with `--dry-run`.
+- **stderr language switches automatically between Chinese and English** (`BRAIN_LANG` / locale / UTC+8 timezone); always branch on exit codes and `--json` fields, never match stderr text.
 
-## 输出落地
+## Acting on Output
 
-外脑的结论需要你自检后再采纳：核对与已知事实是否冲突，决定采纳/部分采纳/放弃，并继续推进原任务（不要把外脑输出未经消化就直接转述给用户）。
+Self-check side-brain conclusions before adopting them: verify against known facts for conflicts, decide whether to adopt, partially adopt, or discard, and keep advancing the original task (never relay undigested side-brain output straight to the user).
 
-draw 生成的图片同理：用视觉能力（或 `-m vision` 问 ask）核对画面是否对题再交付；不对题时改进 prompt 重发（记得计费），而不是反复原样重试。
+The same applies to images from `draw`: verify with vision capability (or `brain ask -m vision`) that the image matches the intent before delivering. If it does not, refine the prompt and resend (remember each call is billed) rather than retrying identically.
