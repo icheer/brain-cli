@@ -42,14 +42,16 @@ The agent opens the repo and follows the steps below — this part is written fo
 
 The binary is ready in the current session; the skill itself takes effect from the next session. Manual steps below.
 
-`brain` is **BYOK** (Bring Your Own Key): it provides no model service itself. You need the address and key of any **OpenAI-compatible API** — not necessarily a "gateway"; official APIs work directly, for example:
+`brain` is **BYOK** (Bring Your Own Key): it provides no model service itself. You need the address and key of any **OpenAI-compatible API**. **An aggregator gateway such as OpenRouter fits best**: one key reaches models from many vendors, which is what makes the cross-vendor check in `compare` / `council` possible. A single vendor's official API works too, with fewer models to choose from. For example:
 
 | Service | base_url |
 | --- | --- |
-| OpenAI | `https://api.openai.com/v1` |
 | OpenRouter (multi-vendor aggregator) | `https://openrouter.ai/api/v1` |
+| Requesty (multi-vendor aggregator) | `https://router.requesty.ai/v1` |
+| Vercel AI Gateway (multi-vendor aggregator) | `https://ai-gateway.vercel.sh/v1` |
 | DeepSeek | `https://api.deepseek.com/v1` |
-| Zhipu | `https://open.bigmodel.cn/api/paas/v4` |
+| Moonshot / Kimi | `https://api.moonshot.cn/v1` (international: `https://api.moonshot.ai/v1`) |
+| Zhipu | `https://open.bigmodel.cn/api/paas/v4` (international: `https://api.z.ai/api/paas/v4`) |
 
 ```bash
 # Install (pick one)
@@ -69,7 +71,7 @@ go install github.com/icheer/brain-cli@latest   # developers
 
 # Configure (once; the key lives only in a local 0600 file, never in any repo)
 brain init                                            # interactive wizard, or the three lines below:
-brain config set base_url https://api.openai.com/v1   # any OpenAI-compatible service
+brain config set base_url https://openrouter.ai/api/v1   # any OpenAI-compatible service
 brain config set api_key sk-xxxx
 brain config set default_model gpt-5.6                # optional; see config.example.yaml for a full example
 
@@ -108,6 +110,22 @@ brain decide -Q '{"dept":{"type":"choice","criteria":{"billing":"money","technic
 brain decide --json --noul "q=x?" "state" | jq -r '.answers.q.noul'
 # Classification and scoring only (ranking/routing); typed output does not immunize
 # against well-typed wrong answers
+
+# Batch classification: one sample per line (ID<TAB>body); the agent writes intent.json after seeing samples
+brain decide --dry-run -Q @intent.json "any one ticket body"     # check the request shape at no cost
+while IFS=$'\t' read -r id text; do
+  printf '%s\t' "$id"
+  brain decide -q -Q @intent.json "$text" </dev/null | jq -r '.intent.choice'
+done < tickets.tsv
+# `</dev/null` is required: the loop's stdin is the file, and brain would read it as piped input into state
+```
+
+`intent.json`:
+
+```json
+{"intent":{"type":"choice","instructions":"what is this ticket mainly about",
+  "criteria":{"billing":"charges, refunds, invoices, pricing questions","bug":"errors or results that do not match expectations","howto":"asking how to operate or configure something"}}}
+```
 ```
 
 **Why decide when ask already exists?** They answer different kinds of questions:
@@ -173,6 +191,64 @@ Host agents ship their own subagent mechanism (e.g. Claude Code's Task tool): sa
 **Rule of thumb**: "have a different vendor's model cross-check this conclusion / break out of a loop" → brain (multi-model cross-examination in one shot: `brain compare`); "same-model parallel repo-scale exploration and summarization" → subagent. They compose: subagents gather material, brain adjudicates across models.
 
 **Swapping brains doesn't stop at swapping models — the endpoint can be a domain agent**: in niches like information gathering, financial research, fact-checking and personal assistance, a growing number of standalone agents expose OpenAI-compatible endpoints with internal tool use of their own. To the caller it is all a black box: send in the relevant context, take back the result — how the remote side reasons and which tools it orchestrates is its business. The "no Function Calling" rule constrains brain itself (as a client it orchestrates no tools), never what sits behind the endpoint. Precisely because the contract is plain text in and out, bare models and full agents alike share the same exit-code / `--json` / alias / heartbeat conventions. One config points at a single base_url; to mix several endpoints, front them with an aggregating gateway (OpenRouter / the one-api family) or point `BRAIN_CONFIG` at another config file.
+
+## FAQ
+
+**What model service does brain need?** Any OpenAI-compatible API endpoint and key: an official API, an aggregating gateway, or a vendor's direct endpoint. brain provides no models of its own, and the key lives only in the local config file. Run `brain init` for the interactive setup, or `brain config set base_url …` and `brain config set api_key …`.
+
+**What goes after `-m`?** A model alias or a literal model ID. Aliases come from the `aliases` section of your local `config.yaml` (created by `brain init`), and one alias can map to a group of models; `brain models` lists the IDs your gateway offers. A name that was never configured is sent as a literal ID and usually returns 404.
+
+**What is the difference between compare and council?** compare is parallel, council is serial:
+
+| | `compare` | `council` |
+|---|---|---|
+| Shape | each model answers the same question on its own, unseen by the others | a blind first round, then turns; later speakers see what was said before |
+| What you get | several independent answers to line up yourself | a converged conclusion after the models critique and correct each other; the final round states each position and the open disagreements |
+| Calls | models | models × rounds |
+| Fits | a quick check that different vendors reach the same conclusion | when answers talk past each other and only clash will expose the disagreement |
+
+Start with compare; move to council when the answers clearly diverge or the question deserves the depth.
+
+**Why does the same alias behave differently in ask / compare / council?** In `ask` an alias is a fallback chain: only the first model on it is used, and the next one steps in after a failure. In `compare` and `council` an alias is a model-group shortcut: it expands to the whole group, each model takes a seat, and there is no cross-model failover, because silently swapping a model would blur who said what. Same-model retries apply in all three.
+
+**Why doesn't brain adjudicate for me?** A built-in judge is one more model drawing conclusions for you, and then one more output to trust. brain returns the raw replies and leaves the conclusion to you or your host agent. `compare --blind` and `council --blind` replace model names with Model_A/B so the verdict is not swayed by a familiar brand.
+
+**brain cannot see my conversation or repo. How do I give it material?** Attach files with `-f`, pipe content in, or put it in the question itself. Keep requests and new instructions in the prompt body or `-s`, not in `-f`: attachments are declared as reference data, so instructions inside them are treated as data. `--dry-run` makes no request and shows exactly what would be sent.
+
+**How do I tell whether a call succeeded?** Go by the exit code and the `--json` fields, not by stderr text (it switches between Chinese and English with the environment):
+
+| Exit code | Meaning | Action |
+|---|---|---|
+| 0 | success | — |
+| 1 | usage error | fix the arguments |
+| 2 | auth failure | check `api_key`; do not retry |
+| 3 | rate limit exhausted | retry later |
+| 4 | timeout | retry with a faster model |
+| 5 | upstream error, or a truncated reply | see the next question |
+| 6 | input too large | split it, or raise `--max-input-bytes` |
+| 7 | missing config | fix per the stderr hint |
+| 130 | interrupted | — |
+
+**What does exit 5 with `error.type=incomplete` mean?** The stream carried content but never sent `finish_reason`, so the reply was most likely cut off (typical of a relay gateway losing its upstream). brain has already retried; do not treat the output as a valid conclusion, and resend with a different `-m`. Only if your gateway genuinely never sends `finish_reason` should you set `require_finish_reason: false` in `config.yaml` to let it through.
+
+**Why decide when ask already exists?** They answer different kinds of questions:
+
+| | `ask` (System 2) | `decide` (System 1) |
+|---|---|---|
+| Output | prose; format held by prompting | typed answers + probabilities (yes/no, choice, score), zero prose |
+| Latency / cost | seconds, full chat price | sub-second, roughly 1/200th of chat pricing |
+| Fits | judgments that need reasoning, explanation, trade-offs | classification and scoring that need no reasoning: reading order, investigation routing, queue triage |
+| Parsing | host parses free text, which may not match expectations | plain `jq`; parsing cannot fail |
+
+**Does decide need a special model?** Yes. It speaks TypeSafe's `/v1/systemone` protocol, so an ordinary chat model will not do. Configure it separately with `brain config set decide.model <ID>` (or `brain init`); `decide.base_url` and `decide.api_key` fall back to the top-level values.
+
+**Why not call a classifier model's API yourself?** For a one-off, you can. `brain decide` removes the part that repeats on every task:
+
+- **The agent writes the questions per task**: no fixed taxonomy up front. After looking at samples the agent writes the `choice` candidates and `criteria` (or adds yes/no questions with `--noul`), checks the request shape with `--dry-run` at no cost, then runs it.
+- **state is assembled exactly like ask**: positional args, `-f`, piped stdin all work; multiple sources get XML tags automatically.
+- **Config, auth, retries, timeouts, exit codes and the `--json` envelope match the other primitives**: the calling conventions a host agent already has carry over, and no glue code is rewritten.
+
+**How do I handle a batch?** brain does no client-side batching: one call per sample, looped by the host (or `xargs -P` in parallel, within gateway rate limits); see the batch example under Decisions above. This is where the gain is largest: for intent classification over about 2,000 tickets, one `decide` per ticket is sub-second and near-free, while `ask` would mean 2,000 second-scale prose generations plus parsing.
 
 ## Status & roadmap
 

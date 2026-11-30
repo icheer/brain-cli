@@ -42,14 +42,16 @@ Agent 打开仓库后照做即可——下面这几步就是写给它的：
 
 二进制当前会话即可调用；技能本体下次会话生效。手动步骤见下。
 
-`brain` 是 **BYOK**（Bring Your Own Key）工具：自身不提供模型服务，需要任意 **OpenAI 兼容 API** 的地址与密钥——不一定是"网关"，官方 API 直用即可，例如：
+`brain` 是 **BYOK**（Bring Your Own Key）工具：自身不提供模型服务，需要任意 **OpenAI 兼容 API** 的地址与密钥。**最合适的是 OpenRouter 这类聚合型网关**：一个密钥就能用到多家厂商的模型，`compare` / `council` 的跨厂商互证才成立；只接某一家厂商的官方 API 也可以，只是可选的模型少。例如：
 
 | 服务 | base_url |
 | --- | --- |
-| OpenAI 官方 | `https://api.openai.com/v1` |
 | OpenRouter（多厂商聚合） | `https://openrouter.ai/api/v1` |
+| Requesty（多厂商聚合） | `https://router.requesty.ai/v1` |
+| Vercel AI Gateway（多厂商聚合） | `https://ai-gateway.vercel.sh/v1` |
 | DeepSeek | `https://api.deepseek.com/v1` |
-| 智谱 | `https://open.bigmodel.cn/api/paas/v4` |
+| Moonshot / Kimi | `https://api.moonshot.cn/v1`（国际站 `https://api.moonshot.ai/v1`） |
+| 智谱 | `https://open.bigmodel.cn/api/paas/v4`（国际站 `https://api.z.ai/api/paas/v4`） |
 
 ```bash
 # 安装（三选一）
@@ -68,7 +70,7 @@ go install github.com/icheer/brain-cli@latest   # 开发者
 
 # 配置（一次性；密钥只落本机 0600 文件，绝不进仓库）
 brain init                                            # 交互向导，或下面三行：
-brain config set base_url https://api.openai.com/v1   # 任意 OpenAI 兼容服务
+brain config set base_url https://openrouter.ai/api/v1   # 任意 OpenAI 兼容服务
 brain config set api_key sk-xxxx
 brain config set default_model gpt-5.6                # 可选；完整配置示例见 config.example.yaml
 
@@ -90,7 +92,7 @@ brain council -m reason -m coding -f design.md "这个设计该用 SQLite 做存
 # 立场/透镜就是上下文：用 -s 写席位-透镜表。每个模型发言时都会被告知自己的席位名
 # （即 -m 展开后的完整模型 ID），它在表里认领写着自己名字的那一行——这就是全部映射。
 # 唯一硬要求：表里要写展开后的模型 ID（-m panel 展开为链上 ID——席位从不知道别名，
-# 写 panel=xxx 会全部认领失败且无报错）；ID 之外的写法（=、：、「从…视角」、列表）随意。
+# 写 panel=xxx 会认领失败——stderr 有告警，透镜不生效）；ID 之外的写法（=、：、「从…视角」、列表）随意。
 brain council -m panel -f design.md \
   -s "席位透镜：aihub/gpt-6-astra=安全与故障隔离；anti/gemini-3.8-flash=性能与交付速度" \
   "这个设计可以直接落地吗"
@@ -103,6 +105,22 @@ brain decide --noul "is_urgent=是否表达紧迫性" "工单正文…"         
 brain decide -Q '{"dept":{"type":"choice","criteria":{"billing":"计费","technical":"缺陷"}}}' "工单正文…"
 brain decide --json --noul "q=x?" "state" | jq -r '.answers.q.noul'
 # 只做分类与打分（排序/分流），不做需要推理的判断；类型化不免疫「合法格式的错误答案」
+
+# 批量分类：每行一条样本（工单ID<TAB>正文），问题由 Agent 看过样本后写进 intent.json
+brain decide --dry-run -Q @intent.json "任取一条工单正文"       # 零成本核对请求形状
+while IFS=$'\t' read -r id text; do
+  printf '%s\t' "$id"
+  brain decide -q -Q @intent.json "$text" </dev/null | jq -r '.intent.choice'
+done < tickets.tsv
+# `</dev/null` 不能省：循环的 stdin 来自文件，brain 会把它当作管道输入读进 state
+```
+
+`intent.json`：
+
+```json
+{"intent":{"type":"choice","instructions":"这条工单的主要意图是什么",
+  "criteria":{"billing":"扣费、退款、发票、价格疑问","bug":"功能报错或结果不符合预期","howto":"询问怎么操作或怎么配置"}}}
+```
 ```
 
 **既然有 ask，为什么还要 decide？** 两者回答的是不同性质的问题：
@@ -168,6 +186,64 @@ brain draw -m grok-imagine-image-2.0 --extra-body '{"aspect_ratio":"16:9"}' "...
 **选型经验**：要「不同厂商模型对同一结论交叉验证 / 死循环破局」→ brain（多模型互证可一发 `brain compare`）；要「同模型并行做仓库级探索、汇总」→ subagent。两者可叠加：subagent 负责读材料，brain 负责跨模型裁决。
 
 **「换脑子」不限于换模型——端点后面也可以是领域 agent**：信息采集、金融投研、事实核查、个人助理等细分领域，越来越多的独立 agent 以 OpenAI 兼容协议暴露端点，内部自带工具调用。对调用方而言这一切都是黑盒：传入相关上下文、拿回结果即可，远端如何推理、编排哪些工具无需关心。「不做 Function Calling」约束的只是 brain 自身（作为客户端不编排工具），从不限制端点背后是什么——正因契约只是纯文本进出，裸模型和完整 agent 都能无差别地享有同一套退出码 / `--json` / 别名 / 心跳约定。单份配置只指向一个 base_url，要混用多个端点可走聚合网关（OpenRouter / one-api 系），或用 `BRAIN_CONFIG` 指向另一份配置。
+
+## 常见问题
+
+**brain 需要什么样的模型服务？** 任何 OpenAI 兼容 API 的地址与密钥，官方接口、聚合网关或厂商直连都可以；brain 自身不提供模型，密钥只落在本机配置文件里。`brain init` 交互配置，或 `brain config set base_url … / api_key …` 两步完成。
+
+**`-m` 后面写什么？** 模型别名或字面模型 ID。别名来自本机 `config.yaml` 的 `aliases` 段（`brain init` 生成），一个别名可对应一组模型；`brain models` 列出当前网关可用的 ID。没配置过的名字会按字面 ID 发出，通常得到 404。
+
+**compare 和 council 有什么区别？** compare 是并行，council 是串行：
+
+| | `compare` | `council` |
+|---|---|---|
+| 形态 | 各模型独立回答同一个问题，互不可见 | 第 1 轮盲评，之后轮流发言，后发言者能看到前面的发言 |
+| 得到什么 | 几份独立答案，由你对比 | 模型互相批评和修正后的收敛结论，末轮给出各方最终立场与未解分歧 |
+| 调用次数 | 模型数 | 模型数 × 轮次 |
+| 适合 | 快速看不同厂商是否给出相同结论 | 各说各话时，需要它们交锋才能暴露分歧 |
+
+先用 compare；结论分歧明显或问题值得深挖时再用 council。
+
+**同一个别名，在 ask / compare / council 里行为为什么不同？** 在 `ask` 里别名是故障转移链：只用链上第一个模型，失败才换下一个。在 `compare` 和 `council` 里别名是模型组快捷方式：展开为整组模型，各自是一席，不做跨模型转移——静默换人会让「谁回答了什么」失真。同模型内的重试三者都有。
+
+**为什么 brain 不替我裁决？** 裁决内建的话，等于多加一个模型替你下结论，还要再判断它可不可信。brain 只提供各模型的原文，结论由你或宿主 Agent 来下。`compare --blind` / `council --blind` 把模型名换成 Model_A/B，可以避免裁决时偏向熟悉的厂牌。
+
+**brain 看不到我的会话和仓库，材料怎么给它？** 用 `-f` 带文件、用管道送内容，或直接写在问题里。要求和新指令写在问题正文或 `-s` 里，不要放进 `-f`：附件会被声明为参考资料，其中的指令会被当作数据。`--dry-run` 不发请求，可用来核对最终发送的内容。
+
+**怎么判断一次调用是否成功？** 以退出码和 `--json` 的字段为准，不要匹配 stderr 文案（它会随环境切换中英文）：
+
+| 退出码 | 含义 | 处理 |
+|---|---|---|
+| 0 | 成功 | — |
+| 1 | 用法错误 | 修正参数 |
+| 2 | 鉴权失败 | 检查 `api_key`，不要重试 |
+| 3 | 限流耗尽 | 稍后再试 |
+| 4 | 超时 | 可换更快的模型重试 |
+| 5 | 上游错误，或回答被截断 | 见下一问 |
+| 6 | 输入超限 | 拆分后重试，或调 `--max-input-bytes` |
+| 7 | 配置缺失 | 按 stderr 提示修复 |
+| 130 | 被中断 | — |
+
+**exit 5 且 `error.type=incomplete` 是什么？** 流里有正文却没有 `finish_reason`，回答多半被截断（常见于中转网关上游断流）。brain 已经重试过，这次输出不能当作有效结论，换一个 `-m` 重发。只有网关确实从不发送 `finish_reason` 时，才在 `config.yaml` 里设置 `require_finish_reason: false` 放行。
+
+**既然有 ask，为什么还要 decide？** 两者回答的是不同性质的问题：
+
+| | `ask`（System 2） | `decide`（System 1） |
+|---|---|---|
+| 产出 | 一段散文，格式靠提示词约束 | 类型化答案 + 概率（是/否、单选、评分），零散文 |
+| 耗时 / 成本 | 秒级，chat 全价 | 亚秒级，约为 chat 价格的 1/200 |
+| 适合 | 需要推理、解释、权衡的判断 | 不需要推理的分类与打分：排阅读顺序、选调查入口、队列初分流 |
+| 输出解析 | 宿主解析自由文本，可能不合预期 | 直接 `jq` 取字段，不会解析失败 |
+
+**decide 需要特殊的模型吗？** 需要。它走的是 TypeSafe 的 `/v1/systemone` 协议，普通的 chat 模型不能用于 `decide`。单独配置：`brain config set decide.model <ID>`（或 `brain init`），`decide.base_url` / `decide.api_key` 缺省时沿用顶层配置。
+
+**为什么不自己写几行代码调分类模型的 API？** 一次性调用确实可以直接调 API。`brain decide` 省掉的是每次任务重复的那部分：
+
+- **问题由 Agent 按任务现写**：不必预先定死一套分类体系。Agent 看过样本后当场写 `choice` 的候选项和 `criteria`（或用 `--noul` 追加是/否问题），用 `--dry-run` 零成本核对请求形状，然后直接跑。
+- **state 的装配与 `ask` 同款**：位置参数、`-f`、管道 stdin 都可用，多来源自动加 XML 区隔标签。
+- **配置、鉴权、重试、超时、退出码、`--json` 外壳与其他原语一致**：宿主 Agent 已有的调用习惯直接复用，胶水代码不用重写。
+
+**成批样本怎么用？** brain 不做客户端分批，每条样本一次调用，由宿主循环（或 `xargs -P` 并发，受网关限速约束），写法见上方「决策」示例。成批时收益最明显：约 2000 行工单做意图分类，逐条调 `decide` 是亚秒级、近零成本，换成 `ask` 则是 2000 次秒级的散文生成加解析。
 
 ## 状态与路线
 
