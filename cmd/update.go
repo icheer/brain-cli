@@ -44,7 +44,7 @@ var (
 func newUpdateCmd() *cobra.Command {
 	opts := &updateOptions{}
 	updateCmd := &cobra.Command{
-		Use:   "update [--check] [--skill-dir <dir>]",
+		Use: "update [--check] [--skill-dir <dir>]",
 		Short: i18n.T("就地升级：找到技能目录后委托 install.sh 更新二进制/SKILL.md/安装器自身",
 			"self-upgrade: locate the skill dir and delegate to install.sh (binary / SKILL.md / installer)"),
 		Long: i18n.T(`就地升级 brain（无需手动定位技能目录）：
