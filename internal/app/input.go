@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/icheer/brain-cli/internal/gateway"
 	"github.com/icheer/brain-cli/internal/i18n"
 )
 
@@ -92,7 +93,7 @@ func Assemble(args []string, files []string, stdin io.Reader, piped bool, limit 
 	}
 	if piped && stdin != nil {
 		// 读到 limit+1 即止，避免恶意管道把内存读爆；校验读取错误、大小与 UTF-8（与 -f 对齐）
-		data, err := io.ReadAll(io.LimitReader(stdin, limit+1))
+		data, err := gateway.ReadAllLimited(stdin, limit)
 		if err != nil {
 			return "", info, &InputError{Msg: i18n.Tf("读取管道 stdin 失败: %v", "failed to read piped stdin: %v", err)}
 		}
@@ -165,7 +166,7 @@ func readTextFile(path string, limit int64) (string, error) {
 		return "", &TooLargeError{Size: st.Size(), Limit: limit}
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	data, err := gateway.ReadAllLimited(f, limit)
 	if err != nil {
 		return "", &InputError{Msg: i18n.Tf("读取文件失败 %s: %v", "failed to read file %s: %v", path, err)}
 	}

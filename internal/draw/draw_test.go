@@ -199,6 +199,27 @@ func TestOpenAIURLResponse(t *testing.T) {
 	}
 }
 
+// 下载上限（issue #6）：读满上限即止曾把缺了末字节的图像当成功保存；超一字节必须显式失败。
+// （恰好上限合法的对照由 1 MiB 档的 models / decide / update 用例覆盖——同一读取函数；本用例单跑约 8 秒）
+func TestOpenAIURLResponseLimit(t *testing.T) {
+	chunk := make([]byte, 512<<10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		n := int(MaxDownloadBytes) + 1
+		for len(chunk) <= n {
+			_, _ = w.Write(chunk)
+			n -= len(chunk)
+		}
+		_, _ = w.Write(chunk[:n])
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "k", TypeOpenAI, 60*time.Second)
+	_, _, err := c.download(context.Background(), srv.URL+"/img.png")
+	if err == nil || !strings.Contains(err.Error(), "128 MiB") {
+		t.Fatalf("128 MiB + 1 应显式失败: %v", err)
+	}
+}
+
 func TestOpenAIEditsMultipart(t *testing.T) {
 	resp := `{"data":[{"b64_json":"` + base64.StdEncoding.EncodeToString(tinyPNG) + `"}]}`
 	srv, cap := recordingServer(t, 200, resp)

@@ -54,6 +54,10 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J25 | 技能英文版与 decide 说明（2026-11-30）：`skills/brain/SKILL.md` 正文改英文（frontmatter description 保留双语；规则/flag/退出码/示例逐条对照中文原文无损）——两席 council（reason，3 轮 fixed）各出终稿后裁决；README 中英补「ask vs decide」「为何不直调 API」「工单批处理循环」示例，实跑 3 条工单分类通过；v0.13.5 去掉技能正文里的版本历史 | dry + live | 单测漂移守护（`skill_test.go` 标记列表跟随英文标题）+ README 工单批处理示例真网关实跑 3 条 | ✅ | v0.13.5 |
 | J26 | SSE 帧容错（issue #1 第二轮）：多行 `data:` 事件（终止块跨两行 / 美化缩进整块 / 带 usage 的终止块 / 流内 error 块）与流首 UTF-8 BOM（多块、单块应答）均正常解析——exit 0、正文完整，流内 error 归类 upstream；对照 LF 单行、无空行分隔、`data:{` 无空格、空 data 行、非 JSON data 行、注释行行为不变；未闭合片段仍判 incomplete / 无内容；纯 CR 行终止不支持（exit 5「没有任何内容」，响亮失败） | dry + live | httptest（`sse_framing_test.go`，17 种形态）+ 假网关二进制级对照（23 种帧形态走 ask，多行 / BOM / 流内 error 的代表形态另走 compare、council、`ping -m`；修复前后逐项比对）+ 真网关 ask（JSON / `--stream`）/ compare / council 冒烟 | ✅ | v0.13.6 |
 | J27 | 退避预算不足（issue #1 第二轮）：可重试错误 + 剩余预算不够下一次退避（含 429 的 `Retry-After` 大于剩余预算）→ 恰好一次请求即收场，exit 4、`error.type=timeout`、消息保留触发重试的原始错误；ask / compare（单腿失败 exit 0、全失败 exit 4）/ council（缺席 exit 0、全失败 exit 4）均不得 panic，`--json` 恒为完整单对象 | dry | httptest（timeout 1s + retry_max 2）+ 假网关二进制级对照（修复前 compare / council 进程 panic：exit 2、stdout `"error":null`）；撤掉修复后本行回归测试必须失败 | ✅ | v0.13.6 |
+| J28 | 输出交付（issue #5）：stdout 写失败（立即 ENOSPC / 先收 3 字节再 ENOSPC / 短写不报错）× ask 纯文本、`--json`、`--dry-run`、`--stream`、compare、decide、models → 一律 exit 1、stderr 说明写入 stdout 失败；同样命令在正常 writer 下全部 exit 0；命令自身失败（401）保留 exit 2 | dry + live | 注入失败 writer 的矩阵（`contract_batch2_test.go`）+ 真二进制 `> /dev/full` 实跑（修复前 exit 0） | ⬜ | — |
+| J29 | 输入上限极值（issue #8）：`--max-input-bytes` 取 int64 最大值时管道 stdin 与 `-f` 附件完整保留（ask `--dry-run` 与真实请求、app 层 Assemble）——此前 limit+1 溢出成负数、静默读成空、exit 0 | dry | 单测矩阵（上限 / 上限+1 字节读出 / int64 最大值）+ cmd 层假网关 | ⬜ | — |
+| J30 | 多行 data 事件的拼接顺序（issue #1 第三轮）：事件内嵌套对象那一行单独是合法 JSON（位于事件中部 / 尾部）→ 与单行等价形态结果一致（exit 0、正文与 finish_reason 完整）；「非 JSON 行后无空行接合法块」的既有容忍不变 | dry | httptest 固定报文（`sse_framing_test.go`）；修复前判 incomplete | ⬜ | — |
+| J31 | 有界响应读取（issue #4 / #6 及其追加）：models / decide / update 版本查询恰好 1 MiB 合法、1 MiB + 1 字节显式失败；图像下载 128 MiB + 1 字节显式失败；update 读到 Content-Length 不符的截断体 → 不当成查到版本（exit 5、重试后报读取失败） | dry | httptest 恰好上限 / 超一字节对照 + 劫持连接的截断体；修复前四种超限均报成功 | ⬜ | — |
 | J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）
@@ -72,6 +76,8 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 - **v0.10.5 前**：sh=dash 环境报 `set: Illegal option -o pipefail` → J5
 - **v0.11.0 发版**：draw openai 路径把 `n` 发成字符串 `"1"`，new-api 系网关按 uint 解析直接 400——golden 测试把错误形状锁进了断言（假网关不校验类型故全绿），且发版时 openai 路径无 live 实弹（当时无可用端点）只有 httptest；用户附真实可用 payload 对照即现形，v0.11.1 修复 → **J20（双协议 live 各至少一发 + golden 须对照已知良好 payload 校类型）**
 - **v0.13.5 及之前（外部用户 QA 发现，issue #1 第二轮）**：退避放不进剩余预算时超时原因为 nil（v0.1.0 起即存在）——`ask` 的 `error.message` 是 fmt PANIC 乱码，`compare` / `council` 落账时直接调用 `Error()`，整个进程 panic（exit 2、`--json` 输出 `"error":null`）。漏网原因：引擎单测覆盖了这一行，却只断言错误类型、从不读消息；cmd 层测试一律 `retry_max: 0`，失败路径从未走到退避分支。v0.13.6 修复 → **J27（失败路径的消息也要被断言；带重试的失败旅程至少跑一次 `retry_max ≥ 1`）**
+
+- **v0.13.6 及之前（外部用户 QA 批量发现，issue #2–#8）**：四类「静默当成功」——① stdout 写失败仍 exit 0（各命令普遍丢弃 `fmt.Fprint` 返回值，磁盘满时调用方没拿到结果）；② `--max-input-bytes` 取 int64 最大值时 `limit+1` 溢出，stdin 与附件被静默读成空；③ `io.ReadAll(io.LimitReader(body, limit))` 读满上限即止且不报错，超限响应的前缀被当成完整数据（models / decide / 图像下载），update 另丢弃了读取错误；④ v0.13.6 的多行 `data:` 修复先试单行再拼接，嵌套对象行被提前分派。漏网原因：前两类是「失败路径的返回值没人读」——与上一条 nil 超时原因同源（只测了成功路径，或只断言类型不读内容）；后两类是上限用例只测了「明显超限」，没有「恰好上限 / 超一字节」的边界对照。v0.13.7 修复 → **J28–J31（写/读的返回值必须被断言；凡有上限的读取都要有恰好上限与超一字节两档对照）**
 
 > 规则：每次真实事故，除了修复，还要回填一行「哪条旅程本可拦住它」——旅程表没拦住的事故，说明缺一行或该行没跑。
 

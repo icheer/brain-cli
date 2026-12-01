@@ -506,9 +506,12 @@ func (c *Client) post(ctx context.Context, endpoint, contentType string, body io
 		return nil, fmt.Errorf("%s: %w", i18n.T("网络错误", "network error"), err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
+	data, err := gateway.ReadAllLimited(resp.Body, MaxResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", i18n.T("读取响应失败", "failed to read response"), err)
+	}
+	if int64(len(data)) > MaxResponseBytes {
+		return nil, fmt.Errorf("%s", i18n.T("响应超过 128 MiB 上限", "response exceeds the 128 MiB limit"))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// gemini 错误体自带 code/message，优先透传（比 HTTP 状态更贴真实原因）
@@ -541,9 +544,12 @@ func (c *Client) download(ctx context.Context, rawURL string) ([]byte, string, e
 		return nil, "", fmt.Errorf("%s: %w", i18n.T("网络错误", "network error"), err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxDownloadBytes))
+	data, err := gateway.ReadAllLimited(resp.Body, MaxDownloadBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: %w", i18n.T("读取响应失败", "failed to read response"), err)
+	}
+	if int64(len(data)) > MaxDownloadBytes {
+		return nil, "", fmt.Errorf("%s", i18n.T("图像下载超过 128 MiB 上限", "image download exceeds the 128 MiB limit"))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", &gateway.StatusError{Status: resp.StatusCode, Body: rawURL}

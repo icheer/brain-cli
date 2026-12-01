@@ -301,7 +301,7 @@ func runDraw(cmd *cobra.Command, args []string, drawOpts *drawOptions) (retErr e
 		promptParts = append(promptParts, strings.Join(args, "\n\n"))
 	}
 	if stdinPiped && stdin != nil {
-		data, rerr := io.ReadAll(io.LimitReader(stdin, cfg.MaxInputBytes+1))
+		data, rerr := gateway.ReadAllLimited(stdin, cfg.MaxInputBytes)
 		if rerr != nil {
 			return exitcode.Fail(stderr, exitcode.Usage, "%s: %v",
 				i18n.T("读取管道 stdin 失败", "failed to read piped stdin"), rerr)

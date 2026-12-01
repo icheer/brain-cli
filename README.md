@@ -220,7 +220,7 @@ Start with compare; move to council when the answers clearly diverge or the ques
 | Exit code | Meaning | Action |
 |---|---|---|
 | 0 | success | — |
-| 1 | usage error | fix the arguments |
+| 1 | usage error; or the result was produced but writing it to stdout failed (output not delivered) | fix the arguments; on a write failure check disk space or the redirect target — this output is not a valid result |
 | 2 | auth failure | check `api_key`; do not retry |
 | 3 | rate limit exhausted | retry later |
 | 4 | timeout | retry with a faster model; when the message says the remaining time budget was too short for the next retry (usually after rate limiting), raise `--timeout` or retry later |

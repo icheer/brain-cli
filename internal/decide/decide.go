@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -147,9 +146,12 @@ func (c *Client) post(ctx context.Context, body []byte, extraHeaders map[string]
 		return nil, fmt.Errorf("%s: %w", i18n.T("网络错误", "network error"), err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	data, err := gateway.ReadAllLimited(resp.Body, maxResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", i18n.T("读取响应失败", "failed to read response"), err)
+	}
+	if int64(len(data)) > maxResponseBytes {
+		return nil, fmt.Errorf("%s", i18n.T("响应超过 1 MiB 上限", "response exceeds the 1 MiB limit"))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &gateway.StatusError{Status: resp.StatusCode, Body: snippet(data, 400), RetryAfter: gateway.RetryAfter(resp)}

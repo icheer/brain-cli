@@ -166,9 +166,13 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := ReadAllLimited(resp.Body, 1<<20)
 	if err != nil {
 		return fmt.Errorf("%s: %w", i18n.T("读取响应失败", "failed to read response"), err)
+	}
+	if len(data) > 1<<20 {
+		// 读满上限即止会把超限响应的前缀当成完整响应（issue #6）；错误体只截片段展示，成功体必须完整
+		return fmt.Errorf("%s", i18n.T("网关响应超过 1 MiB 上限", "gateway response exceeds the 1 MiB limit"))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &StatusError{Status: resp.StatusCode, Body: Truncate(string(data), 400), RetryAfter: RetryAfter(resp)}

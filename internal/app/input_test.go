@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -194,6 +195,23 @@ func TestAssembleEscapesReservedTags(t *testing.T) {
 }
 
 // AssembleInfo 只按真实来源计：问题里出现标签字面量不算附件/stdin。
+// limit 取 int64 最大值（issue #8）：limit+1 溢出曾让 stdin / 文件被静默读成空。
+func TestAssembleMaxInt64Limit(t *testing.T) {
+	const max = int64(math.MaxInt64)
+	text, _, err := Assemble([]string{"q"}, nil, strings.NewReader("STDIN-KEPT"), true, max)
+	if err != nil || !strings.Contains(text, "STDIN-KEPT") {
+		t.Fatalf("stdin 应保留: err=%v text=%q", err, text)
+	}
+	path := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(path, []byte("FILE-KEPT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	text, _, err = Assemble([]string{"q"}, []string{path}, nil, false, max)
+	if err != nil || !strings.Contains(text, "FILE-KEPT") {
+		t.Fatalf("附件应保留: err=%v text=%q", err, text)
+	}
+}
+
 func TestAssembleInfoStructural(t *testing.T) {
 	_, info, err := Assemble([]string{"什么是 <attachment> 标签"}, nil, nil, false, 1<<20)
 	if err != nil || info.HasAttachment || info.HasStdin {

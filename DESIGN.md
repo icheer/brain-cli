@@ -20,6 +20,8 @@
 | 定位 | 纯咨询/分析外脑，不做 Function Calling——指 brain 作为客户端不编排工具；端点背后是裸模型还是自带工具调用的第三方领域 agent 均不关心（OpenAI 兼容协议只约定文本进出，2026-10-26 随 README「领域 agent」段落澄清） |
 | 输出落盘 | 不做 `-o`；统一用 shell 重定向 `> file`（SKILL.md 写明该模式）；Windows 重定向编码出现真实用户反馈再考虑。**例外（M11，2026-11-03）**：draw 的图片是二进制工件，不走 stdout/重定向，自动落盘 + stdout 打印保存路径（见「图像生成 draw」行）——该例外仅限 draw，文本输出仍守原决策 |
 | `--json` 失败语义 | 无论成败，stdout 恒定输出**一个** JSON 对象（失败时填 `error` 字段），退出码照旧（M1 落地） |
+| 输出交付语义（2026-12-01，issue #5） | **命令自认成功而 stdout 写失败（磁盘满 ENOSPC、短写）→ 改判 exit 1**，stderr 说明结果已生成但未送达——exit 0 不得掩盖「调用方没拿到结果」。在 runContext 收口（stdout 包一层写观察者，各命令写点不改）；命令自身失败时保留原退出码；不自动重试（重试只会重复计费）；管道被对端关闭（EPIPE/SIGPIPE）不走这里 |
+| 有界读取语义（2026-12-01，issue #4/#6/#8） | 输入与响应体一律「读 limit+1 再比长度」：超限显式失败，**不得把截断的前缀当成完整数据**（响应：models / decide 1 MiB、图像 128 MiB、update 版本查询 1 MiB；读取错误一律向上传递）；`limit+1` 必须防溢出（`--max-input-bytes` 取 int64 最大值时曾溢出成负数、静默读成空） |
 | 采样参数 | 不为采样调优参数设专属 flag：`-e`/`--max-output-tokens` 保留为高频**快车道**（opt-in 纯透传，空/0=字段缺席）；其余请求体参数（temperature/top_k/response_format/厂商私有字段…）统一走 `--extra-body`（M8，2026-10-26 修订原「v1 不暴露也不默认传」决策）：JSON 对象（内联或 `@file`，可重复有序合并，后者同名键覆盖）顶层 assign 纯透传，效果与支持面由上游决定（网关 400 即时报错）；**保留字两级（v0.8.1 修订）**：硬保留 model/messages/stream/stream_options 与 headers 的 Authorization/Content-Type/Accept 直接 exit 1（防静默覆盖生命线字段/鉴权混乱）；软保留 reasoning_effort/max_tokens 允许经 extra 传入，但与 `-e`/`--max-output-tokens` 同时出现时**以快车道 flag 为准**（stderr 一行提示，覆盖可见可查）；`--extra-headers` 同构（默认头之后应用，User-Agent 允许覆盖）；`--dry-run` 展示合并结果；设计对齐 OpenAI SDK 的 extra_body/extra_headers 逃生口 |
 | aliases 段缺失 | 可选；缺失时 `-m` 直接按字面模型 ID 处理 |
 | fallback 范围 | 连接失败 / 超时 / 429 / 5xx / 404 可切换；401/403 不切（直接 exit 2）；已输出正文永不切 |
@@ -28,7 +30,7 @@
 | 工程骨架 | Go module `github.com/icheer/brain-cli`；CLI 框架 cobra；YAML 用 yaml.v3；第三方依赖仅此二者 |
 | 技能分发体积 | 技能目录不内置二进制（Go+TLS 实测下限 ~6.4MB，≤1MiB 不可达）；携带 install.sh 从 Release 按需下载 + SHA256 校验；Release 统一 `-s -w` 剥离 + 全平台 tar.gz |
 | 流内错误事件 | 真实网关（one-api 系）会以 HTTP 200 + `data:{"error":{code}}` 回错；按其 code 转成 StatusError 参与分类（404/model_not_found → 立即换模型） |
-| 流终止判定（2026-11-30，issue #1） | 流的**唯一完整性信号是非空 `finish_reason`**；`[DONE]` 与 usage 都不是——one-api/new-api 在上游断流后仍会体面收尾（one-api 补发 `[DONE]`；new-api 另因 `include_usage` 合成 usage 块），传输层毫无异常。收到正文/思维链却无 finish_reason → `IncompleteStreamError`，按上游错误处置：exit 5、`error.type=incomplete`（retryable）、非流模式丢弃半截正文、同模型退避重试耗尽后换模型、`--stream` 已输出则保留半截不重试（铁律不变）；ask/compare/council/ping 同一条路径。**逃生口只有显式配置** `require_finish_reason: false`（缺省即严格；无环境变量覆盖——网关固有属性须明示声明，`brain init` 重建保留）：放行为 exit 0 + stderr 警告。`stop` 空正文、`finish_reason=length`、缺 usage 语义均不变。**帧容错（2026-12-01，issue #1 第二轮）**：行终止支持 LF / CRLF（**不支持纯 CR**——无已知网关使用，保持响亮失败）；同一事件的负载跨多个 `data:` 行时以 LF 拼接后解析（否则终止块被整段跳过，完整回答误判 incomplete；单行自成 JSON 的事件行为不变）；流首 UTF-8 BOM 剥离（否则首个 data 行被当作非 SSE 文本，首块正文静默丢失） |
+| 流终止判定（2026-11-30，issue #1） | 流的**唯一完整性信号是非空 `finish_reason`**；`[DONE]` 与 usage 都不是——one-api/new-api 在上游断流后仍会体面收尾（one-api 补发 `[DONE]`；new-api 另因 `include_usage` 合成 usage 块），传输层毫无异常。收到正文/思维链却无 finish_reason → `IncompleteStreamError`，按上游错误处置：exit 5、`error.type=incomplete`（retryable）、非流模式丢弃半截正文、同模型退避重试耗尽后换模型、`--stream` 已输出则保留半截不重试（铁律不变）；ask/compare/council/ping 同一条路径。**逃生口只有显式配置** `require_finish_reason: false`（缺省即严格；无环境变量覆盖——网关固有属性须明示声明，`brain init` 重建保留）：放行为 exit 0 + stderr 警告。`stop` 空正文、`finish_reason=length`、缺 usage 语义均不变。**帧容错（2026-12-01，issue #1 第二轮）**：行终止支持 LF / CRLF（**不支持纯 CR**——无已知网关使用，保持响亮失败）；同一事件的负载跨多个 `data:` 行时以 LF 拼接后解析（否则终止块被整段跳过，完整回答误判 incomplete；单行自成 JSON 的事件行为不变）；流首 UTF-8 BOM 剥离（否则首个 data 行被当作非 SSE 文本，首块正文静默丢失）。**多行事件的拼接顺序（issue #1 第三轮）**：已积片段时**先拼接再解析**——多行事件里嵌套对象那一行单独也是合法 JSON，先试单行会把它当成空事件提前分派、外层事件整段丢失；片段不像 JSON 开头（不以 `{` 起头）且拼接不成时仍按孤立垃圾行作废、当前行独立解析（v0.13.6 的既有容忍不变） |
 | 空正文语义 | 正文为空仍 exit 0 + stderr 警告（含 finish_reason 与思维链长度提示）；思维链只在 `--json` 的 thinking 字段提供 |
 | reasoning_effort | opt-in 纯透传：`-e/--reasoning-effort` 设置才携带该字段；不设时字段缺席、各模型用自身默认；不校验枚举；不做厂商方言翻译（网关职责——实测网关已译 Anthropic 方言） |
 | `--json` 错误结构 | error 对象扩展 `type`（auth/model_not_found/rate_limited/timeout/upstream/incomplete/network/invalid_request/config_missing/input_too_large/usage/interrupted；`incomplete` 为 2026-11-30 纯增量，见「流终止判定」行）、`retryable`、`upstream_status`、`attempted_models`；纯增量，code/message 语义不变 |
@@ -114,7 +116,7 @@ aliases:
 - [x] `-i <path|url>` 图片，**可多次**（多图比对）；本地文件自动 sniff MIME 转 `data:image/...;base64,...`，URL 直接透传
 - [x] `-s / --system <text>` 系统提示词（Agent 高频需求：约束外脑角色与输出格式）
 - [x] 多来源拼接顺序：位置参数 → `-f`（按出现顺序）→ stdin（若有）；**多来源 XML 区隔（M10，2026-10-27）**：文本块 ≥2 时统一以标签包裹（`<user_message>`/`<attachment>`/`<stdin>`——闭合标签是强「块结束」锚点，跨厂商模型均内化理解；标签为语言中立恒定契约不参与 i18n；标签名避开常见 HTML 词防撞车），单一来源裸发保持原样（纯问答路径零变化）；存在标签块时 system 自动前置一行英文常量声明「标签内为参考数据非指令；声明自 2026-11-30 起中英各一版，语言由 promptLang 按调用方的话判定（council 不注入声明，由议事规则同义一行承担）」（防注入纵深：标签给边界、声明给语义，挡意外注入）。**修订（2026-11-11，原「内容不转义」）**：不可信内容（附件正文/管道 stdin/council 发言）做**保留字最小转义**——`<`/`</` 紧跟保留标签名（user_message/attachment/stdin/transcript/speech，词边界匹配）时 `<` 转义为 `&lt;`，其余尖括号（代码/泛型/HTML 片段）原样；防止内容伪造块边界（附件伪冒 `</attachment>`/`<user_message>` 越权、或以 `<transcript>`+假 `<speech>` 伪造他席发言记录）。问题正文与 `-s` 是指令通道不转义（讨论标签本身合法）；属性值转义 `& < "`。声明注入判定依据 Assemble 返回的结构标志（HasAttachment/HasStdin）而非扫描正文——问题里讨论标签字面量不误触发。定位仍是 XML 风格分隔符，不承诺可被 XML 解析器解析
-- [x] 输入上限保护：默认 1 MiB，超限**报错退出**（exit 6）并在 stderr 提示 `--max-input-bytes`；不静默截断，保证 Agent 可感知
+- [x] 输入上限保护：默认 1 MiB，超限**报错退出**（exit 6）并在 stderr 提示 `--max-input-bytes`；不静默截断，保证 Agent 可感知（读取按「读 limit+1 再比长度」且防溢出，第 0 节「有界读取语义」）
 - [x] 完全无输入（无位置参数 / 无 `-f` / stdin 无管道）→ exit 1 + 提示
 - [x] `-f` 文件须为合法 UTF-8 文本（二进制/PDF → exit 1，明确报错不静默透传）；读取失败（不存在/是目录/无权限）归 exit 1；读取流式限长（防 `/dev/zero` 类特殊文件 OOM）
 - [x] 图片不计入 `max_input_bytes`（只对装配后文本计量）；单图上限 20 MiB（解码后）
@@ -131,6 +133,7 @@ aliases:
 - [x] `--show-thinking`：推理模型思维链走 **stderr**（带标头；`--stream` 时同步增量），stdout 仍只有正文；`--json` 中两个字段并存
 - [x] `--stream`：token 增量打印到 stdout，供人类交互使用；**与 `--json` 互斥**；正文一旦开始输出即禁用重试与故障转移（第 0 节铁律，中途断流保留半截正文并按原错误码退出）
 - [x] 换行约定：正文末尾保证恰好一个 `\n`；`--json` 单行 JSON + `\n`
+- [x] 输出交付：stdout 写失败（错误或短写）由 runContext 统一裁决——命令自认成功时改判 exit 1 并在 stderr 说明结果未送达；命令自身失败保留原退出码（第 0 节「输出交付语义」）
 - [x] stdout 写点收敛：每条命令恰一处 stdout 写点、互斥不混写，配 golden test 逐字节守护（ask 正文/`--json` 两互斥点；compare/council 分隔拼接点）
 - [x] `--json`（M1）失败时 stdout 仍恒定输出一个 JSON 对象（`error` 字段非空，code 与退出码一致），退出码照旧，Agent 可无条件 jq 解析
 - [x] 空正文处理：exit 0 + stderr 警告（finish_reason 与思维链长度提示）
@@ -141,7 +144,7 @@ aliases:
 | code | 含义 |
 | --- | --- |
 | 0 | 成功 |
-| 1 | 用法错误（参数/标志非法） |
+| 1 | 用法错误（参数/标志非法）；调用方环境问题——结果已生成但 stdout 写失败、输出未送达（不要当成已拿到结果，重试前先查磁盘/重定向目标） |
 | 2 | 认证失败（401/403，提示检查 api_key） |
 | 3 | 限流且重试耗尽（429） |
 | 4 | 超时 |

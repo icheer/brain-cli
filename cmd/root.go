@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -148,7 +149,10 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	root := newRootCmd()
 	root.SetArgs(args)
-	root.SetOut(stdout)
+	// stdout 包一层观察者：命令本身普遍丢弃 fmt.Fprint 的返回错误，写失败（磁盘满 ENOSPC 等）时
+	// 结果没送到却仍 exit 0（issue #5）。失败记在底下，命令收尾后统一裁决
+	obs := &writeObserver{w: stdout}
+	root.SetOut(obs)
 	root.SetErr(stderr)
 	if err := root.ExecuteContext(ctx); err != nil {
 		var ee *exitcode.Error
@@ -159,5 +163,38 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, "brain:", err)
 		return exitcode.Usage
 	}
+	if werr := obs.failed(); werr != nil {
+		// 命令自认成功而 stdout 写失败：本次输出不可用，不得报 0。归 exit 1（调用方环境问题，重试同样失败）
+		fmt.Fprintf(stderr, "brain: %s\n", i18n.Tf(
+			"结果已生成但写入 stdout 失败，输出不完整: %v", "result was produced but writing it to stdout failed; output is incomplete: %v", werr))
+		return exitcode.Usage
+	}
 	return exitcode.OK
+}
+
+// writeObserver 记录第一次写失败（错误或未写满且无错误的短写）；写入本身原样透传。
+// 命令失败时保留其原有退出码，写失败只对「命令自认成功」的情形生效。
+type writeObserver struct {
+	mu  sync.Mutex
+	w   io.Writer
+	err error
+}
+
+func (o *writeObserver) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	n, err := o.w.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil && o.err == nil {
+		o.err = err
+	}
+	return n, err
+}
+
+func (o *writeObserver) failed() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.err
 }

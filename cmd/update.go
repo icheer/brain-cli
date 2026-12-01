@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,6 +33,7 @@ type updateOptions struct {
 
 // 可注入点（测试用）：版本查询端点、302 兜底地址、当前版本、实路径探测、家目录。
 var (
+	updateAPIMaxBody  = 1 << 20
 	updateAPIBase     = "https://api.github.com/repos/icheer/brain-cli/releases/latest"
 	updateRedirectURL = "https://github.com/icheer/brain-cli/releases/latest"
 	updateVersionFn   = func() string { return version }
@@ -301,8 +301,17 @@ func fetchLatestTag() (string, error) {
 			lastErr = err
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		// 读错误（连接中断、Content-Length 不符的 unexpected EOF）不能当成查到了版本（issue #4）
+		body, rerr := gateway.ReadAllLimited(resp.Body, int64(updateAPIMaxBody))
 		resp.Body.Close()
+		if rerr != nil {
+			lastErr = fmt.Errorf("%s: %w", i18n.T("读取响应失败", "failed to read response"), rerr)
+			continue
+		}
+		if int64(len(body)) > int64(updateAPIMaxBody) {
+			lastErr = fmt.Errorf("%s", i18n.T("GitHub 响应超过 1 MiB", "GitHub response exceeds 1 MiB"))
+			continue
+		}
 		if resp.StatusCode == 403 || resp.StatusCode == 429 {
 			if tag, rerr := fetchLatestTagViaRedirect(); rerr == nil && tag != "" {
 				return tag, nil

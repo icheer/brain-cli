@@ -153,6 +153,33 @@ func TestListModels(t *testing.T) {
 	}
 }
 
+// 响应体上限（issue #6）：读满上限即止不得把超限响应的前缀当成完整列表。
+func TestListModelsResponseLimit(t *testing.T) {
+	const limit = 1 << 20
+	for _, c := range []struct {
+		name  string
+		extra int // 恰好上限之外的填充字节（非法 JSON，前缀本身合法）
+		ok    bool
+	}{
+		{"恰好 1 MiB", 0, true},
+		{"1 MiB + 1", 1, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			body := `{"data":[{"id":"a"}]}` + strings.Repeat(" ", limit-len(`{"data":[{"id":"a"}]}`)+c.extra)
+			_, _ = w.Write([]byte(body))
+		}))
+		c2 := New(srv.URL, "k", 5*time.Second)
+		_, err := c2.ListModels(context.Background())
+		srv.Close()
+		if c.ok && err != nil {
+			t.Errorf("%s: 应成功，得到 %v", c.name, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), "1 MiB")) {
+			t.Errorf("%s: 超限应显式报错，得到 %v", c.name, err)
+		}
+	}
+}
+
 // 真实网关行为：HTTP 200 但错误藏在 SSE data 事件里，应转为 StatusError 参与分类。
 func TestStreamErrorEvent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

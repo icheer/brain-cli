@@ -153,6 +153,36 @@ func TestDoGolden(t *testing.T) {
 	}
 }
 
+// 响应体上限（issue #6 追加）：恰好上限合法、超一字节显式失败，不得静默截断后当成功。
+func TestDoResponseLimit(t *testing.T) {
+	const limit = int(maxResponseBytes)
+	for _, c := range []struct {
+		name  string
+		extra int
+		ok    bool
+	}{{"恰好 1 MiB", 0, true}, {"1 MiB + 1", 1, false}} {
+		tail := " "
+		if c.extra > 0 {
+			tail = "x"
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			// 恰好上限：合法 JSON 填空格到 1 MiB；超一字节：末尾换成非法字符
+			_, _ = w.Write([]byte(okResp + strings.Repeat(" ", limit-len(okResp)-1+c.extra) + tail))
+		}))
+		c2 := New(srv.URL, "k", 5*time.Second)
+		qb := &QuestionBuilder{}
+		_ = qb.AddNoul("is_urgent", "x?")
+		_, err := c2.Do(context.Background(), &Request{Model: "jev-latest", State: "s", Questions: mustRaw(t, qb)})
+		srv.Close()
+		if c.ok && err != nil {
+			t.Errorf("%s: 应成功，得到 %v", c.name, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), "1 MiB")) {
+			t.Errorf("%s: 超限应显式报错，得到 %v", c.name, err)
+		}
+	}
+}
+
 func TestDoAuthHeaderAndExtras(t *testing.T) {
 	var gotAuth, gotDanger string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

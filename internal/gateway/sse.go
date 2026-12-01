@@ -154,13 +154,17 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 			sawDone = true
 			break
 		}
-		ch, ok := parseChunk(payload)
-		if !ok && fragment != "" {
-			// 同一事件的负载跨多个 data 行（WHATWG SSE：LF 拼接后才完整）：与已积片段拼接再试。
-			// 单行自成 JSON 的主流网关不经过这里；片段随行累积、遇空行作废、超 1 MiB 丢弃
-			payload = fragment + "\n" + payload
-			ch, ok = parseChunk(payload)
+		// 同一事件的负载跨多个 data 行（WHATWG SSE：LF 拼接后才完整）：已积片段时先拼接再解析——
+		// 不能先试单行，多行事件里嵌套对象那一行单独也是合法 JSON，会被当成空事件提前分派（issue #1 第三轮）。
+		// 单行自成 JSON 的主流网关不经过这里；片段随行累积、遇空行作废、超 1 MiB 丢弃
+		if fragment != "" {
+			joined := fragment + "\n" + payload
+			if _, ok := parseChunk(joined); ok || strings.HasPrefix(strings.TrimSpace(fragment), "{") {
+				payload = joined
+			}
+			// 否则片段既不像 JSON 开头、拼接也不成：当作孤立的垃圾行作废，当前行按独立事件解析（既有容忍不变）
 		}
+		ch, ok := parseChunk(payload)
 		fragment = ""
 		if !ok {
 			if len(payload) <= 1<<20 {

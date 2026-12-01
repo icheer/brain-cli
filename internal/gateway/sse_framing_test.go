@@ -75,6 +75,34 @@ func TestStreamFramingTolerance(t *testing.T) {
 
 // 拼不成 JSON 的片段不得被误当作事件，也不改变原有判定：
 // 无正文仍是「没有任何内容」，有正文无终止块仍是 incomplete（修复前的判定逐项不变）。
+// 多行事件里嵌套对象那一行单独也是合法 JSON（issue #1 第三轮）：不得先于拼接被当成独立事件分派，
+// 否则外层事件丢失、完整回答被判 incomplete。单行等价形态必须得到相同结果。
+func TestStreamFramingNestedObjectLine(t *testing.T) {
+	nested := `data: {"choices":[{"delta":{"content":"hello"}}]}
+
+data: {
+data: "metadata":
+data: {"usage":{"total_tokens":99}}
+data: , "choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`
+	res, err := streamBody(t, nested)
+	if err != nil {
+		t.Fatalf("多行嵌套对象事件应正常解析，得到 %v", err)
+	}
+	if res.Content != "hello" || res.FinishReason != "stop" {
+		t.Fatalf("应得 hello/stop，得到 %q/%q", res.Content, res.FinishReason)
+	}
+	// 嵌套行出现在事件中部（后续还有多行）同样成立
+	mid := "data: {\ndata: \"metadata\":\ndata: {\"usage\":{\"total_tokens\":1}}\ndata: , \"choices\": [{\ndata: \"delta\": {\"content\": \"hello\"}, \"finish_reason\": \"stop\"\ndata: }]\ndata: }\n\n" + sseDone
+	res, err = streamBody(t, mid)
+	if err != nil || res.Content != "hello" || res.FinishReason != "stop" {
+		t.Fatalf("中部嵌套对象：应得 hello/stop，得到 %+v / %v", res, err)
+	}
+}
+
 func TestStreamFramingFragments(t *testing.T) {
 	_, err := streamBody(t, "data: {\"choices\":[\n\ndata: [DONE]\n\n")
 	if err == nil {
