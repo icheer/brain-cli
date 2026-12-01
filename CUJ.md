@@ -18,9 +18,9 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | --- | --- | --- | --- | --- | --- |
 | J1 | 全新 Linux/macOS：install.sh → `--version` → ping 报配置缺失并给修复指引 → init → ask 首问成功 | live | 发版冒烟（本地 .env 联调） | ✅ | v0.13.0 |
 | J2 | 全新 Windows Git Bash：同 J1，装 brain.exe、全局 ~/bin、PATH 提示 | dry + live 实机 | 模拟 MINGW 环境（fake uname/curl）+ 用户实机 | ⚠️ 实机止于 v0.10.1，此后仅模拟 | v0.10.5 (dry) |
-| J3 | 存量升级裸跑：四种安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）自动检测、按同模式升级 | live | 发版后本地安装器冒烟（软链形态）；其余形态开发期实测 | ⚠️ 仅软链形态随发版回归 | v0.13.6 |
-| J4 | 升级三方同版本：binary / SKILL.md / install.sh 与 Release 一致 | live | 发版后核对三者版本一致 | ✅ | v0.13.6 |
-| J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.6 |
+| J3 | 存量升级裸跑：四种安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）自动检测、按同模式升级 | live | 发版后本地安装器冒烟（软链形态）；其余形态开发期实测 | ⚠️ 仅软链形态随发版回归 | v0.13.7 |
+| J4 | 升级三方同版本：binary / SKILL.md / install.sh 与 Release 一致 | live | 发版后核对三者版本一致 | ✅ | v0.13.7 |
+| J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.7 |
 | J6 | 旧版环境 wget 最新 install.sh 手动复制一次，此后进入自动升级轨道 | live | 用户 0.10.2 VPS 实操 | ✅ | v0.10.5 |
 | J19 | 卸载：四形态逐一反向拆除 + 空环境幂等 + 悬空软链 + 互斥参数拒绝 + 中英双语 | dry | 沙盒矩阵（BRAIN_INSTALL_DIR/BRAIN_GLOBAL_BIN 重定向） | ✅ | v0.13.2 |
 
@@ -54,10 +54,10 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J25 | 技能英文版与 decide 说明（2026-11-30）：`skills/brain/SKILL.md` 正文改英文（frontmatter description 保留双语；规则/flag/退出码/示例逐条对照中文原文无损）——两席 council（reason，3 轮 fixed）各出终稿后裁决；README 中英补「ask vs decide」「为何不直调 API」「工单批处理循环」示例，实跑 3 条工单分类通过；v0.13.5 去掉技能正文里的版本历史 | dry + live | 单测漂移守护（`skill_test.go` 标记列表跟随英文标题）+ README 工单批处理示例真网关实跑 3 条 | ✅ | v0.13.5 |
 | J26 | SSE 帧容错（issue #1 第二轮）：多行 `data:` 事件（终止块跨两行 / 美化缩进整块 / 带 usage 的终止块 / 流内 error 块）与流首 UTF-8 BOM（多块、单块应答）均正常解析——exit 0、正文完整，流内 error 归类 upstream；对照 LF 单行、无空行分隔、`data:{` 无空格、空 data 行、非 JSON data 行、注释行行为不变；未闭合片段仍判 incomplete / 无内容；纯 CR 行终止不支持（exit 5「没有任何内容」，响亮失败） | dry + live | httptest（`sse_framing_test.go`，17 种形态）+ 假网关二进制级对照（23 种帧形态走 ask，多行 / BOM / 流内 error 的代表形态另走 compare、council、`ping -m`；修复前后逐项比对）+ 真网关 ask（JSON / `--stream`）/ compare / council 冒烟 | ✅ | v0.13.6 |
 | J27 | 退避预算不足（issue #1 第二轮）：可重试错误 + 剩余预算不够下一次退避（含 429 的 `Retry-After` 大于剩余预算）→ 恰好一次请求即收场，exit 4、`error.type=timeout`、消息保留触发重试的原始错误；ask / compare（单腿失败 exit 0、全失败 exit 4）/ council（缺席 exit 0、全失败 exit 4）均不得 panic，`--json` 恒为完整单对象 | dry | httptest（timeout 1s + retry_max 2）+ 假网关二进制级对照（修复前 compare / council 进程 panic：exit 2、stdout `"error":null`）；撤掉修复后本行回归测试必须失败 | ✅ | v0.13.6 |
-| J28 | 输出交付（issue #5）：stdout 写失败（立即 ENOSPC / 先收 3 字节再 ENOSPC / 短写不报错）× ask 纯文本、`--json`、`--dry-run`、`--stream`、compare、decide、models → 一律 exit 1、stderr 说明写入 stdout 失败；同样命令在正常 writer 下全部 exit 0；命令自身失败（401）保留 exit 2 | dry + live | 注入失败 writer 的矩阵（`contract_batch2_test.go`）+ 真二进制 `> /dev/full` 实跑（修复前 exit 0） | ⬜ | — |
-| J29 | 输入上限极值（issue #8）：`--max-input-bytes` 取 int64 最大值时管道 stdin 与 `-f` 附件完整保留（ask `--dry-run` 与真实请求、app 层 Assemble）——此前 limit+1 溢出成负数、静默读成空、exit 0 | dry | 单测矩阵（上限 / 上限+1 字节读出 / int64 最大值）+ cmd 层假网关 | ⬜ | — |
-| J30 | 多行 data 事件的拼接顺序（issue #1 第三轮）：事件内嵌套对象那一行单独是合法 JSON（位于事件中部 / 尾部）→ 与单行等价形态结果一致（exit 0、正文与 finish_reason 完整）；「非 JSON 行后无空行接合法块」的既有容忍不变 | dry | httptest 固定报文（`sse_framing_test.go`）；修复前判 incomplete | ⬜ | — |
-| J31 | 有界响应读取（issue #4 / #6 及其追加）：models / decide / update 版本查询恰好 1 MiB 合法、1 MiB + 1 字节显式失败；图像下载 128 MiB + 1 字节显式失败；update 读到 Content-Length 不符的截断体 → 不当成查到版本（exit 5、重试后报读取失败） | dry | httptest 恰好上限 / 超一字节对照 + 劫持连接的截断体；修复前四种超限均报成功 | ⬜ | — |
+| J28 | 输出交付（issue #5）：stdout 写失败（立即 ENOSPC / 先收 3 字节再 ENOSPC / 短写不报错）× ask 纯文本、`--json`、`--dry-run`、`--stream`、compare、decide、models → 一律 exit 1、stderr 说明写入 stdout 失败；同样命令在正常 writer 下全部 exit 0；命令自身失败（401）保留 exit 2 | dry + live | 注入失败 writer 的矩阵（`contract_batch2_test.go`）+ 真二进制 `> /dev/full` 实跑（修复前 exit 0） | ✅ | v0.13.7 |
+| J29 | 输入上限极值（issue #8）：`--max-input-bytes` 取 int64 最大值时管道 stdin 与 `-f` 附件完整保留（ask `--dry-run` 与真实请求、app 层 Assemble）——此前 limit+1 溢出成负数、静默读成空、exit 0 | dry | 单测矩阵（上限 / 上限+1 字节读出 / int64 最大值）+ cmd 层假网关 | ✅ | v0.13.7 |
+| J30 | 多行 data 事件的拼接顺序（issue #1 第三轮）：事件内嵌套对象那一行单独是合法 JSON（位于事件中部 / 尾部）→ 与单行等价形态结果一致（exit 0、正文与 finish_reason 完整）；「非 JSON 行后无空行接合法块」的既有容忍不变 | dry | httptest 固定报文（`sse_framing_test.go`）；修复前判 incomplete | ✅ | v0.13.7 |
+| J31 | 有界响应读取（issue #4 / #6 及其追加）：models / decide / update 版本查询恰好 1 MiB 合法、1 MiB + 1 字节显式失败；图像下载 128 MiB + 1 字节显式失败；update 读到 Content-Length 不符的截断体 → 不当成查到版本（exit 5、重试后报读取失败） | dry | httptest 恰好上限 / 超一字节对照 + 劫持连接的截断体；修复前四种超限均报成功 | ✅ | v0.13.7 |
 | J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）
