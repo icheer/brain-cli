@@ -3,7 +3,7 @@
 **English** | [简体中文](README.zh-CN.md)
 
 <p align="center">
-  <img src="banner.jpg" alt="brain — LLM gateway side-brain CLI for host agents">
+  <img src="banner.jpg" alt="brain — side-brain CLI for AI agents, with ask, compare, council, decide, and draw">
 </p>
 
 > The repo is named `brain-cli`; the binary command is **`brain`**.

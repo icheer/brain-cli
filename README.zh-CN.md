@@ -3,7 +3,7 @@
 [English](README.md) | **简体中文**
 
 <p align="center">
-  <img src="banner.jpg" alt="brain — 给宿主 Agent 用的大模型网关外脑 CLI">
+  <img src="banner.zh-CN.jpg" alt="brain — 给宿主 Agent 用的大模型外脑 CLI，支持咨询、并行互证、多轮辩论、分类打分和图像生成">
 </p>
 
 > 仓库名 `brain-cli`，二进制命令名为 **`brain`**。
