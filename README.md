@@ -223,13 +223,13 @@ Start with compare; move to council when the answers clearly diverge or the ques
 | 1 | usage error | fix the arguments |
 | 2 | auth failure | check `api_key`; do not retry |
 | 3 | rate limit exhausted | retry later |
-| 4 | timeout | retry with a faster model |
+| 4 | timeout | retry with a faster model; when the message says the remaining time budget was too short for the next retry (usually after rate limiting), raise `--timeout` or retry later |
 | 5 | upstream error, or a truncated reply | see the next question |
 | 6 | input too large | split it, or raise `--max-input-bytes` |
 | 7 | missing config | fix per the stderr hint |
 | 130 | interrupted | — |
 
-**What does exit 5 with `error.type=incomplete` mean?** The stream carried content but never sent `finish_reason`, so the reply was most likely cut off (typical of a relay gateway losing its upstream). brain has already retried; do not treat the output as a valid conclusion, and resend with a different `-m`. Only if your gateway genuinely never sends `finish_reason` should you set `require_finish_reason: false` in `config.yaml` to let it through.
+**What does exit 5 with `error.type=incomplete` mean?** The stream carried content but never sent `finish_reason`, so the reply was most likely cut off (typical of a relay gateway losing its upstream). brain has already retried; do not treat the output as a valid conclusion, and resend with a different `-m`. Only if your gateway genuinely never sends `finish_reason` should you set `require_finish_reason: false` in `config.yaml` to let it through. Streams are read with LF or CRLF line endings, multi-line `data:` events and a leading BOM; CR-only line endings are not supported.
 
 **Why decide when ask already exists?** They answer different kinds of questions:
 

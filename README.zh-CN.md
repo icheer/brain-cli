@@ -218,13 +218,13 @@ brain draw -m grok-imagine-image-2.0 --extra-body '{"aspect_ratio":"16:9"}' "...
 | 1 | 用法错误 | 修正参数 |
 | 2 | 鉴权失败 | 检查 `api_key`，不要重试 |
 | 3 | 限流耗尽 | 稍后再试 |
-| 4 | 超时 | 可换更快的模型重试 |
+| 4 | 超时 | 可换更快的模型重试；消息说明剩余预算不够等待下一次重试时（多见于限流后），调大 `--timeout` 或稍后再试 |
 | 5 | 上游错误，或回答被截断 | 见下一问 |
 | 6 | 输入超限 | 拆分后重试，或调 `--max-input-bytes` |
 | 7 | 配置缺失 | 按 stderr 提示修复 |
 | 130 | 被中断 | — |
 
-**exit 5 且 `error.type=incomplete` 是什么？** 流里有正文却没有 `finish_reason`，回答多半被截断（常见于中转网关上游断流）。brain 已经重试过，这次输出不能当作有效结论，换一个 `-m` 重发。只有网关确实从不发送 `finish_reason` 时，才在 `config.yaml` 里设置 `require_finish_reason: false` 放行。
+**exit 5 且 `error.type=incomplete` 是什么？** 流里有正文却没有 `finish_reason`，回答多半被截断（常见于中转网关上游断流）。brain 已经重试过，这次输出不能当作有效结论，换一个 `-m` 重发。只有网关确实从不发送 `finish_reason` 时，才在 `config.yaml` 里设置 `require_finish_reason: false` 放行。读流支持 LF / CRLF 行终止、跨多行的 `data:` 事件和流首 BOM；只用 CR 换行的流不在支持范围。
 
 **既然有 ask，为什么还要 decide？** 两者回答的是不同性质的问题：
 

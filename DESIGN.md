@@ -28,7 +28,7 @@
 | 工程骨架 | Go module `github.com/icheer/brain-cli`；CLI 框架 cobra；YAML 用 yaml.v3；第三方依赖仅此二者 |
 | 技能分发体积 | 技能目录不内置二进制（Go+TLS 实测下限 ~6.4MB，≤1MiB 不可达）；携带 install.sh 从 Release 按需下载 + SHA256 校验；Release 统一 `-s -w` 剥离 + 全平台 tar.gz |
 | 流内错误事件 | 真实网关（one-api 系）会以 HTTP 200 + `data:{"error":{code}}` 回错；按其 code 转成 StatusError 参与分类（404/model_not_found → 立即换模型） |
-| 流终止判定（2026-11-30，issue #1） | 流的**唯一完整性信号是非空 `finish_reason`**；`[DONE]` 与 usage 都不是——one-api/new-api 在上游断流后仍会体面收尾（one-api 补发 `[DONE]`；new-api 另因 `include_usage` 合成 usage 块），传输层毫无异常。收到正文/思维链却无 finish_reason → `IncompleteStreamError`，按上游错误处置：exit 5、`error.type=incomplete`（retryable）、非流模式丢弃半截正文、同模型退避重试耗尽后换模型、`--stream` 已输出则保留半截不重试（铁律不变）；ask/compare/council/ping 同一条路径。**逃生口只有显式配置** `require_finish_reason: false`（缺省即严格；无环境变量覆盖——网关固有属性须明示声明，`brain init` 重建保留）：放行为 exit 0 + stderr 警告。`stop` 空正文、`finish_reason=length`、缺 usage 语义均不变 |
+| 流终止判定（2026-11-30，issue #1） | 流的**唯一完整性信号是非空 `finish_reason`**；`[DONE]` 与 usage 都不是——one-api/new-api 在上游断流后仍会体面收尾（one-api 补发 `[DONE]`；new-api 另因 `include_usage` 合成 usage 块），传输层毫无异常。收到正文/思维链却无 finish_reason → `IncompleteStreamError`，按上游错误处置：exit 5、`error.type=incomplete`（retryable）、非流模式丢弃半截正文、同模型退避重试耗尽后换模型、`--stream` 已输出则保留半截不重试（铁律不变）；ask/compare/council/ping 同一条路径。**逃生口只有显式配置** `require_finish_reason: false`（缺省即严格；无环境变量覆盖——网关固有属性须明示声明，`brain init` 重建保留）：放行为 exit 0 + stderr 警告。`stop` 空正文、`finish_reason=length`、缺 usage 语义均不变。**帧容错（2026-12-01，issue #1 第二轮）**：行终止支持 LF / CRLF（**不支持纯 CR**——无已知网关使用，保持响亮失败）；同一事件的负载跨多个 `data:` 行时以 LF 拼接后解析（否则终止块被整段跳过，完整回答误判 incomplete；单行自成 JSON 的事件行为不变）；流首 UTF-8 BOM 剥离（否则首个 data 行被当作非 SSE 文本，首块正文静默丢失） |
 | 空正文语义 | 正文为空仍 exit 0 + stderr 警告（含 finish_reason 与思维链长度提示）；思维链只在 `--json` 的 thinking 字段提供 |
 | reasoning_effort | opt-in 纯透传：`-e/--reasoning-effort` 设置才携带该字段；不设时字段缺席、各模型用自身默认；不校验枚举；不做厂商方言翻译（网关职责——实测网关已译 Anthropic 方言） |
 | `--json` 错误结构 | error 对象扩展 `type`（auth/model_not_found/rate_limited/timeout/upstream/incomplete/network/invalid_request/config_missing/input_too_large/usage/interrupted；`incomplete` 为 2026-11-30 纯增量，见「流终止判定」行）、`retryable`、`upstream_status`、`attempted_models`；纯增量，code/message 语义不变 |
@@ -152,7 +152,7 @@ aliases:
 
 ### 3.4 超时与重试
 - [x] 默认 `timeout_seconds: 300`（长推理模型 3-5 分钟属正常），`--timeout` 可调（council 例外：`--timeout` 是单次发言预算，墙钟 ≈ 轮次×timeout）
-- [x] 重试条件：连接失败 / 429 / 5xx；指数退避（1s/2s/4s 封顶 8s）+ 遵循 `Retry-After`；上限 `retry_max`（默认 2），且受总 deadline 约束（404/model_not_found/超时直接换模型不重试同模型）
+- [x] 重试条件：连接失败 / 429 / 5xx；指数退避（1s/2s/4s 封顶 8s）+ 遵循 `Retry-After`；上限 `retry_max`（默认 2），且受总 deadline 约束（404/model_not_found/超时直接换模型不重试同模型）；退避放不进剩余预算时不再等待、按超时收场（exit 4、`error.type=timeout`，消息保留触发重试的原始错误——2026-12-01 修复：此前此处超时原因为 nil，ask 的消息成乱码、compare/council 落账时 panic，v0.1.0 起即存在）
 - [x] SKILL.md 写明：宿主 Agent 的 Bash 工具超时须大于 brain 超时（如 360s），否则进程会被宿主先杀掉
 
 ### 3.5 命令树与帮助文案（v0.10.2）

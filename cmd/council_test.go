@@ -259,6 +259,57 @@ func TestCouncilRound2Dropout(t *testing.T) {
 	}
 }
 
+// 一席 429 且退避放不进剩余预算：缺席退出、其余席位照常（同 TestCouncilDropoutEarlyTerm 的语义）。
+// 回归：council 落账时直接调用 err.Error()，超时原因曾为 nil → 整个进程 panic（exit 2）。
+func TestCouncilSeatRetryBudgetTooShort(t *testing.T) {
+	srv, _ := fakeCouncilGateway(t, func(model, body string) int {
+		if model == "m-b" {
+			return http.StatusTooManyRequests
+		}
+		return http.StatusOK
+	})
+	writeConfig(t, "base_url: "+srv.URL+"/v1\napi_key: test-key\ntimeout_seconds: 1\nretry_max: 2\n"+
+		"aliases:\n  fast:\n    models: [m-a, m-b]\n    use: 快\n")
+
+	code, out, errStr := runBrain("council", "-m", "fast", "问")
+	if code != 0 {
+		t.Fatalf("有成功发言应 exit 0, got %d stderr=%s", code, errStr)
+	}
+	if out != "===== model: m-a | round 1 =====\nreply:m-a\n" {
+		t.Fatalf("stdout 只应有 m-a 第 1 轮: %q", out)
+	}
+	for _, want := range []string{"m-b", "code 4", "HTTP 429"} {
+		if !strings.Contains(errStr, want) {
+			t.Fatalf("stderr 应含 %q: %q", want, errStr)
+		}
+	}
+
+	code, out, errStr = runBrain("council", "-m", "fast", "--json", "问")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, errStr)
+	}
+	assertNoPanicDiagnostic(t, out, errStr)
+	var jr struct {
+		Transcript []struct {
+			Speaker string `json:"speaker"`
+			OK      bool   `json:"ok"`
+			Err     *struct {
+				Code    int    `json:"code"`
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"transcript"`
+	}
+	if err := json.Unmarshal([]byte(out), &jr); err != nil || len(jr.Transcript) != 2 {
+		t.Fatalf("transcript 应有两条发言: %v\n%s", err, out)
+	}
+	absent := jr.Transcript[1]
+	if absent.Speaker != "m-b" || absent.OK || absent.Err == nil || absent.Err.Code != 4 ||
+		absent.Err.Type != "timeout" || !strings.Contains(absent.Err.Message, "HTTP 429") {
+		t.Fatalf("m-b 应缺席并按超时落账（code 4，消息保留 429 原因）: %+v", absent)
+	}
+}
+
 // 全部发言 401：exit 2（最可行动码），--json 恒定单对象，status=failed。
 func TestCouncilAllFailAuth(t *testing.T) {
 	srv, _ := fakeCouncilGateway(t, func(model, body string) int { return http.StatusUnauthorized })

@@ -51,7 +51,9 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J21 | decide：无 decide 段 exit 7 指引 → `-Q`/`--noul` 合并与 ID 冲突 exit 1 → dry-run 零网络 → live 单 state 多问（noul+choice+score 混合）→ 默认 stdout=answers JSON 可 jq、`--json` 外壳恒定单对象 → 退出码映射（401→2/超时→4）→ `--extra-body` 保留字拒绝 → 逃生口图片路径 dry-run 形状抽查 | dry + live | httptest 矩阵 + 真实 TypeSafe wire 端点（OpenRouter `google/gemini-decision-1`：live 混合三型一发 652ms + `--json` 外壳一发 413ms，usage/cost 透传 $9.6e-06） | ✅ | v0.12.0 |
 | J23 | 流终止判定（issue #1）：fixture 矩阵——干净 EOF 无 finish / `[DONE]` 无 finish / new-api 断流形态（合成 usage+`[DONE]`）均 exit 5（`error.type=incomplete`、正文丢弃、同模型重试→换模型；纯文本与 `--stream` 语义）→ finish 后无 `[DONE]`、finish+usage 正常 exit 0 → `config set require_finish_reason false` 后放行（exit 0 + stderr 警告，get/set 布尔校验，非法值 exit 1） | dry | httptest fixture（形态取自 one-api/new-api 源码阅读，未经真实中转实例复现） | ✅ | v0.13.3 |
 | J24 | 内置提示词语言（2026-11-30）：英文长附件 + 中文问题 → 中文模板、中文长附件 + 英文问题 → 英文模板、纯附件退回全文、ask/compare 数据声明同判定且中英各一版、无标签块不注入；council 议事规则明示标签非输出格式 | dry | 单测（`--dry-run` 请求形状） | ✅ | v0.13.3 |
-| J25 | 技能英文版与 decide 说明（2026-11-30）：`skills/brain/SKILL.md` 正文改英文（frontmatter description 保留双语；规则/flag/退出码/示例逐条对照中文原文无损）——两席 council（reason，3 轮 fixed）各出终稿后裁决；README 中英补「ask vs decide」「为何不直调 API」「工单批处理循环」示例，实跑 3 条工单分类通过；v0.13.5 去掉技能正文里的版本历史 | ✅ v0.13.5 |
+| J25 | 技能英文版与 decide 说明（2026-11-30）：`skills/brain/SKILL.md` 正文改英文（frontmatter description 保留双语；规则/flag/退出码/示例逐条对照中文原文无损）——两席 council（reason，3 轮 fixed）各出终稿后裁决；README 中英补「ask vs decide」「为何不直调 API」「工单批处理循环」示例，实跑 3 条工单分类通过；v0.13.5 去掉技能正文里的版本历史 | dry + live | 单测漂移守护（`skill_test.go` 标记列表跟随英文标题）+ README 工单批处理示例真网关实跑 3 条 | ✅ | v0.13.5 |
+| J26 | SSE 帧容错（issue #1 第二轮）：多行 `data:` 事件（终止块跨两行 / 美化缩进整块 / 带 usage 的终止块 / 流内 error 块）与流首 UTF-8 BOM（多块、单块应答）均正常解析——exit 0、正文完整，流内 error 归类 upstream；对照 LF 单行、无空行分隔、`data:{` 无空格、空 data 行、非 JSON data 行、注释行行为不变；未闭合片段仍判 incomplete / 无内容；纯 CR 行终止不支持（exit 5「没有任何内容」，响亮失败） | dry + live | httptest（`sse_framing_test.go`，17 种形态）+ 假网关二进制级对照（23 种帧形态走 ask，多行 / BOM / 流内 error 的代表形态另走 compare、council、`ping -m`；修复前后逐项比对）+ 真网关 ask（JSON / `--stream`）/ compare / council 冒烟 | ✅ | v0.13.6 |
+| J27 | 退避预算不足（issue #1 第二轮）：可重试错误 + 剩余预算不够下一次退避（含 429 的 `Retry-After` 大于剩余预算）→ 恰好一次请求即收场，exit 4、`error.type=timeout`、消息保留触发重试的原始错误；ask / compare（单腿失败 exit 0、全失败 exit 4）/ council（缺席 exit 0、全失败 exit 4）均不得 panic，`--json` 恒为完整单对象 | dry | httptest（timeout 1s + retry_max 2）+ 假网关二进制级对照（修复前 compare / council 进程 panic：exit 2、stdout `"error":null`）；撤掉修复后本行回归测试必须失败 | ✅ | v0.13.6 |
 | J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）
@@ -69,6 +71,7 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 - **v0.10.1 前**：Windows Git Bash 全程装不上（brain.exe 成员名不匹配 + /usr/local/bin 落在 Git 安装目录不可写）→ J2
 - **v0.10.5 前**：sh=dash 环境报 `set: Illegal option -o pipefail` → J5
 - **v0.11.0 发版**：draw openai 路径把 `n` 发成字符串 `"1"`，new-api 系网关按 uint 解析直接 400——golden 测试把错误形状锁进了断言（假网关不校验类型故全绿），且发版时 openai 路径无 live 实弹（当时无可用端点）只有 httptest；用户附真实可用 payload 对照即现形，v0.11.1 修复 → **J20（双协议 live 各至少一发 + golden 须对照已知良好 payload 校类型）**
+- **v0.13.5 及之前（外部用户 QA 发现，issue #1 第二轮）**：退避放不进剩余预算时超时原因为 nil（v0.1.0 起即存在）——`ask` 的 `error.message` 是 fmt PANIC 乱码，`compare` / `council` 落账时直接调用 `Error()`，整个进程 panic（exit 2、`--json` 输出 `"error":null`）。漏网原因：引擎单测覆盖了这一行，却只断言错误类型、从不读消息；cmd 层测试一律 `retry_max: 0`，失败路径从未走到退避分支。v0.13.6 修复 → **J27（失败路径的消息也要被断言；带重试的失败旅程至少跑一次 `retry_max ≥ 1`）**
 
 > 规则：每次真实事故，除了修复，还要回填一行「哪条旅程本可拦住它」——旅程表没拦住的事故，说明缺一行或该行没跑。
 

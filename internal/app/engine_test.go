@@ -214,6 +214,10 @@ func TestEngineBackoffRespectsDeadline(t *testing.T) {
 	if !errors.As(err, &te) {
 		t.Fatalf("应得 TimeoutError，得到 %v", err)
 	}
+	// ctx 尚未到期时原因必须自带：compare/council 直接调用 Error()，nil 会让进程 panic
+	if msg := err.Error(); !strings.Contains(msg, "HTTP 500") || strings.Contains(msg, "PANIC") {
+		t.Fatalf("超时消息应保留触发重试的原始错误，得到 %q", msg)
+	}
 	if time.Since(start) > 900*time.Millisecond {
 		t.Fatalf("退避等待不应超出预算，实际 %v", time.Since(start))
 	}

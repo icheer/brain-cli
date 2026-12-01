@@ -109,10 +109,16 @@ func (e *IncompleteStreamError) Error() string {
 }
 
 // TimeoutError 传输层超时（区别于 SIGINT 中断，对应 exit 4）。
+// Err 是超时原因。Error() 对 nil 容错：compare/council 直接调用 Error()，
+// 任何构造点漏填原因都不应让进程 panic（exit 2、--json 输出残缺）。
 type TimeoutError struct{ Err error }
 
 func (e *TimeoutError) Error() string {
-	return i18n.T("请求超时", "request timeout") + ": " + e.Err.Error()
+	msg := i18n.T("请求超时", "request timeout")
+	if e.Err == nil {
+		return msg
+	}
+	return msg + ": " + e.Err.Error()
 }
 func (e *TimeoutError) Unwrap() error { return e.Err }
 

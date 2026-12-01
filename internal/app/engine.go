@@ -75,8 +75,9 @@ func (e *AskEngine) Ask(ctx context.Context, chain []string,
 			}
 			backoff, ok := e.backoff(err, attempt, ctx)
 			if !ok {
-				// 剩余预算不够再等一次退避：按总超时收场
-				return nil, model, &gateway.TimeoutError{Err: ctx.Err()}
+				// 剩余预算不够再等一次退避：按总超时收场。此时 ctx 尚未到期（ctx.Err()==nil），
+				// 原因必须自带：留空会让直接调用 Error() 的 compare/council 整个进程 panic
+				return nil, model, &gateway.TimeoutError{Err: budgetTooShort(err)}
 			}
 			fmt.Fprintf(e.Stderr, "brain: %s %s（%s），%.1fs %s\n", model, i18n.T("失败", "failed"),
 				shortErr(err), backoff.Seconds(), i18n.T("后重试", "until retry"))
@@ -88,6 +89,14 @@ func (e *AskEngine) Ask(ctx context.Context, chain []string,
 		}
 	}
 	return nil, "", lastErr
+}
+
+// budgetTooShort 构造「剩余预算不够等下一次退避」的超时原因，保留触发重试的原始错误
+// （宿主据此区分是网关限流还是上游截断，再决定加 --timeout 还是稍后重发）。
+// 刻意用 %v 不包一层：errors.As 不能穿透到原始错误，分类仍是超时（exit 4 / error.type=timeout）。
+func budgetTooShort(cause error) error {
+	return fmt.Errorf("%s: %v",
+		i18n.T("剩余时间预算不足以等待下一次重试", "remaining time budget is too short for the next retry"), cause)
 }
 
 // actionFor 把单次错误映射为处置策略。

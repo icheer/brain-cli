@@ -70,10 +70,17 @@ func fakeGateway(t *testing.T, status int, content string) (*httptest.Server, *m
 // setupConfig 写入临时 config.yaml（含 aliases 段）并隔离缓存目录。
 func setupConfig(t *testing.T, baseURL string, extra ...string) string {
 	t.Helper()
-	dir := t.TempDir()
 	cfg := "base_url: " + baseURL + "\napi_key: test-key\ndefault_model: fast\ntimeout_seconds: 5\nretry_max: 0\n" +
 		"aliases:\n  fast:\n    models: [m-a, m-b]\n    use: 快\n"
 	cfg += strings.Join(extra, "\n")
+	return writeConfig(t, cfg)
+}
+
+// writeConfig 把一份完整的 config.yaml 文本落到临时目录并隔离环境
+// （缓存目录 + 清空 BRAIN_* 覆盖变量）；需要非默认 timeout_seconds / retry_max 的用例直接走这里。
+func writeConfig(t *testing.T, cfg string) string {
+	t.Helper()
+	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)

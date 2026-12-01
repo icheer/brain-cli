@@ -131,6 +131,60 @@ func TestComparePartialFailure(t *testing.T) {
 	}
 }
 
+// 一腿 429 且退避放不进剩余预算（默认退避 1s > 预算）：该腿按超时落账，其余腿照常。
+// 回归：compare 直接调用 err.Error()，超时原因曾为 nil → 整个进程 panic（exit 2，--json 输出 error:null）。
+func TestCompareLegRetryBudgetTooShort(t *testing.T) {
+	srv, _ := fakeCompareGateway(t, func(m string) int {
+		if m == "m-b" {
+			return http.StatusTooManyRequests
+		}
+		return http.StatusOK
+	})
+	// 预算 1s < 默认退避 1s + 100ms 余量：429 一到就收场，每腿恰好一次请求
+	writeConfig(t, "base_url: "+srv.URL+"/v1\napi_key: test-key\ntimeout_seconds: 1\nretry_max: 2\n"+
+		"aliases:\n  fast:\n    models: [m-a, m-b]\n    use: 快\n")
+
+	code, out, errStr := runBrain("compare", "-m", "fast", "--json", "问")
+	if code != 0 {
+		t.Fatalf("≥1 腿成功应 exit 0, got %d stderr=%s stdout=%s", code, errStr, out)
+	}
+	assertNoPanicDiagnostic(t, out, errStr)
+	var payload struct {
+		Responses []struct {
+			Model string `json:"model"`
+			OK    bool   `json:"ok"`
+			Err   *struct {
+				Code    int    `json:"code"`
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"responses"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil || len(payload.Responses) != 2 {
+		t.Fatalf("--json 应有两条腿: %v %s", err, out)
+	}
+	for _, r := range payload.Responses {
+		if r.Model != "m-b" {
+			continue
+		}
+		if r.OK || r.Err == nil || r.Err.Code != 4 || r.Err.Type != "timeout" || !strings.Contains(r.Err.Message, "HTTP 429") {
+			t.Fatalf("m-b 应按超时落账（code 4）且消息保留 429 原因，得到 %+v", r)
+		}
+	}
+	if !strings.Contains(errStr, "HTTP 429") {
+		t.Fatalf("stderr 应保留触发重试的原始错误: %q", errStr)
+	}
+}
+
+// assertNoPanicDiagnostic 断言 stdout / stderr 都没有 fmt 接住 Error() panic 后留下的诊断串
+// （未被 fmt 接住的 panic 会直接打穿测试进程，到不了这里）。
+func assertNoPanicDiagnostic(t *testing.T, out, errStr string) {
+	t.Helper()
+	if strings.Contains(out, "PANIC") || strings.Contains(errStr, "PANIC") {
+		t.Fatalf("不得出现 fmt PANIC 诊断: stdout=%q stderr=%q", out, errStr)
+	}
+}
+
 // 全部腿 401：exit 2（最可行动码），--json 恒定单对象，error.code 与退出码一致。
 func TestCompareAllFailAuth(t *testing.T) {
 	srv, _ := fakeCompareGateway(t, func(m string) int { return http.StatusUnauthorized })
