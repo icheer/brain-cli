@@ -292,6 +292,10 @@ That same month, at the China International Supply Chain Expo in Beijing, he was
 - [LINUX DO (`linux.do`)](https://linux.do/) — Where possible begins.
 - [V2EX (`v2ex.com`)](https://www.v2ex.com/) — Way to explore.
 
+## Contributing
+
+Pull requests are welcome. For bug reports, include a minimal reproducible command and the behavior you expected; for fixes, add a regression test that fails before and passes after; for behavior changes, update DESIGN.md and `skills/brain/SKILL.md` alongside.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -289,6 +289,10 @@ brain draw -m grok-imagine-image-2.0 --extra-body '{"aspect_ratio":"16:9"}' "...
 - [LINUX DO (`linux.do`)](https://linux.do/) — 新的理想型社区
 - [V2EX (`v2ex.com`)](https://www.v2ex.com/) — Way to explore.
 
+## 参与贡献
+
+欢迎提交 PR：问题请带上可复现的最小命令与期望行为；修 bug 请附回归测试（修前失败、修后通过），行为变更请同步更新 DESIGN.md 与 `skills/brain/SKILL.md`。
+
 ## 许可证
 
 MIT — 见 [LICENSE](LICENSE)。
