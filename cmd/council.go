@@ -48,10 +48,10 @@ func newCouncilCmd() *cobra.Command {
 	councilCmd := &cobra.Command{
 		Use: "council -m <model>... [-r rounds] [prompt...]",
 		Short: i18n.T("多模型串行辩论：首轮并行盲评、后续蛇形交锋，发言记录逐轮递增，stdout 按轮次分隔输出原文",
-			"Multi-model serial debate: blind-parallel round 1, snake-serial rounds after; growing transcript, stdout sectioned by round"),
+			"Multi-model serial debate: blind-parallel round 1, rotate-serial rounds after (fixed for 2 seats); growing transcript, stdout sectioned by round"),
 		Long: i18n.T(`串行辩论：2-N 个模型围绕同一背景材料多轮讨论。混合拓扑——第 1 轮并行盲评
-（席位间互不可见，消灭首轮锚定），第 2..R 轮串行交锋，发言顺序默认蛇形（偶数轮反转，均衡先手/
-末位优势；--order rotate=每轮起始席位前移一位、fixed=恒解析序）；发言记录逐轮递增，后发言者可评价先发言者；末轮为收尾轮（最终立场/观点
+（席位间互不可见，消灭首轮锚定），第 2..R 轮串行交锋，发言顺序默认按席位数定
+（≥3 席位=rotate 轮转，每轮起始席位前移一位、无人连续发言；2 席位=fixed，A-B-A-B）；--order snake|rotate|fixed 可显式指定；发言记录逐轮递增，后发言者可评价先发言者；末轮为收尾轮（最终立场/观点
 变化/残余分歧）。裁决与综合留给你（宿主）——brain 不内建裁判。
 
 -m 与 compare 同构：别名=模型组快捷方式（展开整组），可重复/逗号分隔，跨来源去重后
@@ -73,9 +73,9 @@ func newCouncilCmd() *cobra.Command {
   brain council -m panel --blind "匿名辩论方案风险"
   brain council -m fast --json "讨论" | jq -r '.transcript[] | select(.ok) | .content'`, `Serial debate: 2-N models discuss the same background material over multiple rounds.
 Hybrid topology — round 1 is parallel and blind (seats cannot see each other, killing
-first-speaker anchoring); rounds 2..R are serial with snake order by default (reversed on even
-rounds, balancing first/last-mover advantage; --order rotate advances the
-starting seat each round, fixed keeps resolution order). The transcript grows each round; later
+first-speaker anchoring); rounds 2..R are serial; the default speaking order depends on seat count: rotate
+with 3+ seats (the starting seat advances each round, nobody speaks twice in a row),
+fixed with 2 seats (A-B-A-B). --order snake|rotate|fixed overrides it. The transcript grows each round; later
 speakers may critique earlier ones; the last round closes (final position / what changed /
 remaining disagreements). Adjudication and synthesis are left to you (the host) — brain
 ships no built-in judge.
@@ -111,11 +111,11 @@ actionable exit code; SIGINT dumps the accumulated speeches and exits 130. Examp
 		i18n.T("模型别名（展开为整组）或字面模型 ID，可重复且支持逗号分隔；至少展开出 2 个模型",
 			"model alias (expands to its whole group) or literal model ID; repeatable, comma-separated; must resolve to >= 2 models"))
 	councilCmd.Flags().IntVarP(&opts.rounds, "rounds", "r", 2,
-		i18n.T("轮次预算，每席位每轮发言一次（默认 2：并行立论 + 蛇形交锋收尾；1=单轮并行盲评，等价 compare）",
-			"round budget; each seat speaks once per round (default 2: blind-parallel opening + snake-serial closing; 1 = a single blind-parallel round, equivalent to compare)"))
-	councilCmd.Flags().StringVar(&opts.order, "order", "snake",
-		i18n.T("第 2 轮起的发言顺序排布：snake=蛇形（默认，偶数轮反转，末位红利与开轮义务同席结清）；rotate=轮转（每轮起始席位前移一位，无人连续发言）；fixed=恒解析序",
-			"speaking-order layout from round 2 on: snake = default (reversed on even rounds; last-mover perk pairs with next round's opening duty); rotate = starting seat advances one per round (no back-to-back speakers); fixed = resolution order"))
+		i18n.T("轮次预算，每席位每轮发言一次（默认 2：并行立论 + 串行交锋收尾；1=单轮并行盲评，等价 compare）",
+			"round budget; each seat speaks once per round (default 2: blind-parallel opening + a serial closing round; 1 = a single blind-parallel round, equivalent to compare)"))
+	councilCmd.Flags().StringVar(&opts.order, "order", "",
+		i18n.T("第 2 轮起的发言顺序排布（默认按席位数定：2 席位=fixed，≥3 席位=rotate）：rotate=轮转（每轮起始席位前移一位，无人连续发言）；fixed=恒解析序；snake=蛇形（偶数轮反转，轮次衔接处同一席位连续发言）",
+			"speaking-order layout from round 2 on (default depends on seat count: 2 seats = fixed, >=3 seats = rotate): rotate = starting seat advances one per round (no back-to-back speakers); fixed = resolution order; snake = reversed on even rounds (one seat speaks twice in a row across round boundaries)"))
 	councilCmd.Flags().StringArrayVarP(&opts.files, "file", "f", nil,
 		i18n.T("文本文件，可多次", "text file, repeatable"))
 	councilCmd.Flags().StringArrayVarP(&opts.images, "image", "i", nil,
@@ -317,8 +317,22 @@ func buildCouncilMessages(rules string, ctxParts []gateway.ContentPart, seat str
 	}
 }
 
+// resolveOrder 把 --order 的缺省值落成实际策略（DESIGN.md 第 0 节，2026-12-02）：
+// 2 席位默认 fixed（A-B-A-B；两席位下 snake 与 rotate 必然让收尾席位紧接着开下一轮，
+// 其连续的第二次发言没有任何新输入可回应），≥3 席位默认 rotate（无人连续发言，位置随轮摊平）。
+// 显式指定的 snake/rotate/fixed 原样生效。
+func resolveOrder(order string, seats int) string {
+	if order != "" {
+		return order
+	}
+	if seats == 2 {
+		return "fixed"
+	}
+	return "rotate"
+}
+
 // seatOrder 返回第 r 轮的发言顺序（席位下标），按 --order 策略：
-//   - snake（默认）：奇数轮=解析序、偶数轮=反转——末位红利与下一轮开轮义务同席结清；
+//   - snake：奇数轮=解析序、偶数轮=反转——末位红利与下一轮开轮义务同席结清；
 //     奇数席位时中间席位恒居中（蛇形+奇数 N 的固有几何）；R=2 时首列模型拿到收尾权。
 //   - rotate：每轮起始席位前移一位（B,C,A / C,A,B），无人连续发言，位置随轮摊平。
 //   - fixed：恒解析序，作固定基准（末位优势全程锁定给末列席位）。
@@ -352,6 +366,26 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 	stdout := cmd.OutOrStdout()
 	stderr := &lockedWriter{w: cmd.ErrOrStderr()}
 
+	// --json 的失败外壳先于一切参数校验注册（issue #15）：选项语义校验失败也恒定输出一个 JSON 对象；
+	// 下方主 defer 已输出时由 jsonWritten 拦住，避免双写。
+	jsonWritten := false
+	if councilOpts.jsonOut {
+		defer func() {
+			if jsonWritten || retErr == nil {
+				return
+			}
+			jsonWritten = true
+			code := exitcode.Usage
+			var ee *exitcode.Error
+			if errors.As(retErr, &ee) {
+				code = ee.Code
+			}
+			typ, retryable := errorTypeForCode(code)
+			b, _ := json.Marshal(map[string]any{"error": &askJSONError{Code: code, Type: typ, Retryable: retryable, Message: retErr.Error()}})
+			fmt.Fprintln(stdout, string(b))
+		}()
+	}
+
 	if councilOpts.dryRun && councilOpts.jsonOut {
 		return exitcode.Fail(stderr, exitcode.Usage, "%s",
 			i18n.T("--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
@@ -363,9 +397,7 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 	}
 	switch councilOpts.order {
 	case "", "snake", "rotate", "fixed":
-		if councilOpts.order == "" {
-			councilOpts.order = "snake"
-		}
+		// 空串=按席位数取默认，席位展开去重后在 resolveOrder 落定
 	default:
 		return exitcode.Fail(stderr, exitcode.Usage, "%s",
 			i18n.Tf("--order 仅支持 snake/rotate/fixed（当前 %s）", "--order accepts only snake/rotate/fixed (got %s)", councilOpts.order))
@@ -387,7 +419,7 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 		applyFastLanePrecedence(extraBody, councilOpts.reasoningEffort, councilOpts.maxOutputTokens, stderr)
 	}
 
-	// --json：无论成败 stdout 恒定输出一个 JSON 对象；rawRep 为全失败时的代表错误。
+	// --json：先于一切参数校验注册；无论成败 stdout 恒定输出一个 JSON 对象；rawRep 为全失败时的代表错误。
 	var (
 		models []string
 		rawRep error
@@ -397,6 +429,7 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 		if !councilOpts.jsonOut {
 			return
 		}
+		jsonWritten = true // 无论如何 stdout 已交付一个对象，前置外壳不再写
 		if retErr != nil {
 			code := exitcode.Usage
 			var ee *exitcode.Error
@@ -488,6 +521,7 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 		}
 	}
 	payload.Models = seatNames
+	councilOpts.order = resolveOrder(councilOpts.order, len(seatNames))
 
 	// 固定上下文：与 ask 同一套装配（-s 不走 assembleMessages，并入议事规则之后）
 	messages, textBytes, err := assembleMessages(args, councilOpts.files, councilOpts.images, nil, cfg.MaxInputBytes)

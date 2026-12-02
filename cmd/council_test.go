@@ -63,7 +63,7 @@ func fakeCouncilGateway(t *testing.T, failFn func(model, body string) int) (*htt
 	return srv, &seen
 }
 
-// golden：C=2 全成功——第 1 轮并行盲评（解析序），第 2 轮蛇形（m-b 先），
+// golden：C=2 全成功——第 1 轮并行盲评（解析序），第 2 轮恒解析序（2 席位默认 fixed），
 // stdout 按发言时间序逐字节等于分隔头拼接；首轮请求互不可见，末轮为收尾指令。
 func TestCouncilStdoutSections(t *testing.T) {
 	srv, seen := fakeCouncilGateway(t, nil)
@@ -75,8 +75,8 @@ func TestCouncilStdoutSections(t *testing.T) {
 	}
 	want := "===== model: m-a | round 1 =====\nreply:m-a\n\n\n" +
 		"===== model: m-b | round 1 =====\nreply:m-b\n\n\n" +
-		"===== model: m-b | round 2 =====\nreply:m-b\n\n\n" +
-		"===== model: m-a | round 2 =====\nreply:m-a\n"
+		"===== model: m-a | round 2 =====\nreply:m-a\n\n\n" +
+		"===== model: m-b | round 2 =====\nreply:m-b\n"
 	if out != want {
 		t.Fatalf("stdout 逐字节不符:\n got %q\nwant %q", out, want)
 	}
@@ -122,8 +122,8 @@ func TestCouncilThreeRounds(t *testing.T) {
 	}
 	want := "===== model: m-a | round 1 =====\nreply:m-a\n\n\n" +
 		"===== model: m-b | round 1 =====\nreply:m-b\n\n\n" +
-		"===== model: m-b | round 2 =====\nreply:m-b\n\n\n" +
 		"===== model: m-a | round 2 =====\nreply:m-a\n\n\n" +
+		"===== model: m-b | round 2 =====\nreply:m-b\n\n\n" +
 		"===== model: m-a | round 3 =====\nreply:m-a\n\n\n" +
 		"===== model: m-b | round 3 =====\nreply:m-b\n"
 	if out != want {
@@ -145,7 +145,7 @@ func TestCouncilThreeRounds(t *testing.T) {
 		}
 	}
 	// 时间序追加：m-a 第 3 轮请求中，第 1 轮条目先于第 2 轮条目、
-	// 第 2 轮内 m-b（蛇形先行）先于 m-a。
+	// 第 2 轮内 m-a（2 席位默认 fixed，解析序先行）先于 m-b。
 	var aR3 string
 	for _, req := range *seen {
 		if req.Model == "m-a" && strings.Contains(req.Body, "这是第 3/3 轮") {
@@ -158,7 +158,7 @@ func TestCouncilThreeRounds(t *testing.T) {
 	iB2 := strings.Index(aR3, `speech seat=\"m-b\" round=\"2\"`)
 	iA2 := strings.Index(aR3, `speech seat=\"m-a\" round=\"2\"`)
 	iA1 := strings.Index(aR3, `speech seat=\"m-a\" round=\"1\"`)
-	if iA1 < 0 || iB2 < 0 || iA2 < 0 || !(iA1 < iB2 && iB2 < iA2) {
+	if iA1 < 0 || iB2 < 0 || iA2 < 0 || !(iA1 < iA2 && iA2 < iB2) {
 		t.Fatalf("发言记录应按时间序追加: iA1=%d iB2=%d iA2=%d", iA1, iB2, iA2)
 	}
 }
@@ -230,9 +230,10 @@ func TestCouncilDropoutEarlyTerm(t *testing.T) {
 }
 
 // 席位中途（第 2 轮）失败：缺席标记进入发言记录，后续发言者可见；议会照常完成。
+// 2 席位默认 fixed：m-a 第 2 轮先行并失败，后发言的 m-b 应在其请求里见到缺席标记。
 func TestCouncilRound2Dropout(t *testing.T) {
 	srv, seen := fakeCouncilGateway(t, func(model, body string) int {
-		if model == "m-b" && strings.Contains(body, "这是第 2/") {
+		if model == "m-a" && strings.Contains(body, "这是第 2/") {
 			return http.StatusInternalServerError
 		}
 		return http.StatusOK
@@ -245,17 +246,16 @@ func TestCouncilRound2Dropout(t *testing.T) {
 	}
 	want := "===== model: m-a | round 1 =====\nreply:m-a\n\n\n" +
 		"===== model: m-b | round 1 =====\nreply:m-b\n\n\n" +
-		"===== model: m-a | round 2 =====\nreply:m-a\n"
+		"===== model: m-b | round 2 =====\nreply:m-b\n"
 	if out != want {
 		t.Fatalf("stdout 逐字节不符:\n got %q\nwant %q", out, want)
 	}
 	if !strings.Contains(errStr, "缺席退出") {
 		t.Fatalf("stderr 应明示缺席: %q", errStr)
 	}
-	// 蛇形序 m-b 先行：其失败发生在 m-a 发言前，m-a 的第 2 轮请求应见缺席标记
 	last := (*seen)[len(*seen)-1]
-	if last.Model != "m-a" || !strings.Contains(last.Body, `status=\"absent\"`) {
-		t.Fatalf("m-a 第 2 轮请求应含 m-b 缺席标记: model=%s", last.Model)
+	if last.Model != "m-b" || !strings.Contains(last.Body, `status=\"absent\"`) {
+		t.Fatalf("m-b 第 2 轮请求应含 m-a 缺席标记: model=%s", last.Model)
 	}
 }
 
@@ -489,7 +489,7 @@ func TestAskDataDeclarationLanguage(t *testing.T) {
 	}
 }
 
-// --dry-run：零请求；输出模型组、轮次调度表（蛇形）、议事规则与首位席位实际 messages。
+// --dry-run：零请求；输出模型组、轮次调度表（2 席位默认 fixed）、议事规则与首位席位实际 messages。
 func TestCouncilDryRun(t *testing.T) {
 	srv, seen := fakeCouncilGateway(t, nil)
 	setupConfig(t, srv.URL+"/v1")
@@ -517,8 +517,8 @@ func TestCouncilDryRun(t *testing.T) {
 		t.Fatalf("models/rounds 不符: %v %d", dr.Models, dr.Rounds)
 	}
 	if len(dr.Schedule) != 2 || len(dr.Schedule[0]) != 2 ||
-		dr.Schedule[0][0] != "m-a" || dr.Schedule[1][0] != "m-b" {
-		t.Fatalf("调度表应为蛇形: %v", dr.Schedule)
+		dr.Schedule[0][0] != "m-a" || dr.Schedule[1][0] != "m-a" || dr.Schedule[1][1] != "m-b" {
+		t.Fatalf("调度表应为恒解析序: %v", dr.Schedule)
 	}
 	if !strings.Contains(dr.System, "议会") {
 		t.Fatalf("system 应含议事规则: %q", dr.System)
@@ -528,14 +528,18 @@ func TestCouncilDryRun(t *testing.T) {
 	}
 }
 
-// --order 三策略的调度表（3 席位 × 3 轮，dry-run 零请求）：snake 默认偶数轮反转、
-// rotate 每轮起始席位前移一位、fixed 恒解析序；非法值 exit 1。
+// --order 调度表（dry-run 零请求）：3 席位默认 rotate、显式 snake 偶数轮反转、fixed 恒解析序；
+// 2 席位默认 fixed（A-B-A-B），显式 snake/rotate 原样生效；非法值 exit 1。
 func TestCouncilOrderStrategies(t *testing.T) {
 	srv, seen := fakeCouncilGateway(t, nil)
 	setupConfig(t, srv.URL+"/v1")
 
-	run := func(order string) (string, [][]string) {
-		args := []string{"council", "-m", "m-a", "-m", "m-b", "-m", "m-c", "-r", "3", "--dry-run", "问"}
+	run := func(seats int, order string) (string, [][]string) {
+		args := []string{"council", "-m", "m-a"}
+		for i := 1; i < seats; i++ {
+			args = append(args, "-m", fmt.Sprintf("m-%c", 'a'+i))
+		}
+		args = append(args, "-r", "3", "--dry-run", "问")
 		if order != "" {
 			args = append(args, "--order", order)
 		}
@@ -553,23 +557,28 @@ func TestCouncilOrderStrategies(t *testing.T) {
 		return dr.Order, dr.Schedule
 	}
 	abc := []string{"m-a", "m-b", "m-c"}
+	ab := []string{"m-a", "m-b"}
+	ba := []string{"m-b", "m-a"}
 	cases := []struct {
-		name  string
-		order string
-		want  [][]string
+		name      string
+		seats     int
+		order     string
+		wantOrder string
+		want      [][]string
 	}{
-		{"默认蛇形", "", [][]string{abc, {"m-c", "m-b", "m-a"}, abc}},
-		{"rotate", "rotate", [][]string{abc, {"m-b", "m-c", "m-a"}, {"m-c", "m-a", "m-b"}}},
-		{"fixed", "fixed", [][]string{abc, abc, abc}},
+		{"3 席位默认 rotate", 3, "", "rotate", [][]string{abc, {"m-b", "m-c", "m-a"}, {"m-c", "m-a", "m-b"}}},
+		{"3 席位显式 snake", 3, "snake", "snake", [][]string{abc, {"m-c", "m-b", "m-a"}, abc}},
+		{"3 席位显式 rotate", 3, "rotate", "rotate", [][]string{abc, {"m-b", "m-c", "m-a"}, {"m-c", "m-a", "m-b"}}},
+		{"3 席位显式 fixed", 3, "fixed", "fixed", [][]string{abc, abc, abc}},
+		{"2 席位默认 fixed（A-B-A-B）", 2, "", "fixed", [][]string{ab, ab, ab}},
+		{"2 席位显式 snake", 2, "snake", "snake", [][]string{ab, ba, ab}},
+		{"2 席位显式 rotate", 2, "rotate", "rotate", [][]string{ab, ba, ab}},
+		{"2 席位显式 fixed", 2, "fixed", "fixed", [][]string{ab, ab, ab}},
 	}
 	for _, c := range cases {
-		gotOrder, sched := run(c.order)
-		wantOrder := c.order
-		if wantOrder == "" {
-			wantOrder = "snake"
-		}
-		if gotOrder != wantOrder {
-			t.Errorf("%s: order 字段=%q want=%q", c.name, gotOrder, wantOrder)
+		gotOrder, sched := run(c.seats, c.order)
+		if gotOrder != c.wantOrder {
+			t.Errorf("%s: order 字段=%q want=%q", c.name, gotOrder, c.wantOrder)
 		}
 		if !reflect.DeepEqual(sched, c.want) {
 			t.Errorf("%s: schedule=%v want=%v", c.name, sched, c.want)
@@ -675,8 +684,8 @@ func TestCouncilBlindEndToEnd(t *testing.T) {
 	}
 	wantOut := "===== model: Model_A | round 1 =====\n观点来自席位\n\n\n" +
 		"===== model: Model_B | round 1 =====\n观点来自席位\n\n\n" +
-		"===== model: Model_B | round 2 =====\n观点来自席位\n\n\n" +
-		"===== model: Model_A | round 2 =====\n观点来自席位\n"
+		"===== model: Model_A | round 2 =====\n观点来自席位\n\n\n" +
+		"===== model: Model_B | round 2 =====\n观点来自席位\n"
 	if out != wantOut {
 		t.Fatalf("blind stdout 不符:\n got %q\nwant %q", out, wantOut)
 	}
