@@ -18,9 +18,9 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | --- | --- | --- | --- | --- | --- |
 | J1 | 全新 Linux/macOS：install.sh → `--version` → ping 报配置缺失并给修复指引 → init → ask 首问成功 | live | 发版冒烟（本地 .env 联调） | ✅ | v0.13.0 |
 | J2 | 全新 Windows Git Bash：同 J1，装 brain.exe、全局 ~/bin、PATH 提示 | dry + live 实机 | 模拟 MINGW 环境（fake uname/curl）+ 用户实机 | ⚠️ 实机止于 v0.10.1，此后仅模拟 | v0.10.5 (dry) |
-| J3 | 存量升级裸跑：四种安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）自动检测、按同模式升级 | live | 发版后本地安装器冒烟（软链形态）；其余形态开发期实测 | ⚠️ 仅软链形态随发版回归 | v0.13.7 |
-| J4 | 升级三方同版本：binary / SKILL.md / install.sh 与 Release 一致 | live | 发版后核对三者版本一致 | ✅ | v0.13.7 |
-| J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.7 |
+| J3 | 存量升级裸跑：四种安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）自动检测、按同模式升级 | live | 发版后本地安装器冒烟（软链形态）；其余形态开发期实测 | ⚠️ 仅软链形态随发版回归 | v0.13.8 |
+| J4 | 升级三方同版本：binary / SKILL.md / install.sh 与 Release 一致 | live | 发版后核对三者版本一致 | ✅ | v0.13.8 |
+| J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.8 |
 | J6 | 旧版环境 wget 最新 install.sh 手动复制一次，此后进入自动升级轨道 | live | 用户 0.10.2 VPS 实操 | ✅ | v0.10.5 |
 | J19 | 卸载：四形态逐一反向拆除 + 空环境幂等 + 悬空软链 + 互斥参数拒绝 + 中英双语 | dry | 沙盒矩阵（BRAIN_INSTALL_DIR/BRAIN_GLOBAL_BIN 重定向） | ✅ | v0.13.2 |
 
@@ -58,11 +58,11 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J29 | 输入上限极值（issue #8）：`--max-input-bytes` 取 int64 最大值时管道 stdin 与 `-f` 附件完整保留（ask `--dry-run` 与真实请求、app 层 Assemble）——此前 limit+1 溢出成负数、静默读成空、exit 0 | dry | 单测矩阵（上限 / 上限+1 字节读出 / int64 最大值）+ cmd 层假网关 | ✅ | v0.13.7 |
 | J30 | 多行 data 事件的拼接顺序（issue #1 第三轮）：事件内嵌套对象那一行单独是合法 JSON（位于事件中部 / 尾部）→ 与单行等价形态结果一致（exit 0、正文与 finish_reason 完整）；「非 JSON 行后无空行接合法块」的既有容忍不变 | dry | httptest 固定报文（`sse_framing_test.go`）；修复前判 incomplete | ✅ | v0.13.7 |
 | J31 | 有界响应读取（issue #4 / #6 及其追加）：models / decide / update 版本查询恰好 1 MiB 合法、1 MiB + 1 字节显式失败；图像下载 128 MiB + 1 字节显式失败；update 读到 Content-Length 不符的截断体 → 不当成查到版本（exit 5、重试后报读取失败） | dry | httptest 恰好上限 / 超一字节对照 + 劫持连接的截断体；修复前四种超限均报成功 | ✅ | v0.13.7 |
-| J32 | council 发言顺序缺省（issue #14，2026-12-02）：2 席位默认 fixed（A-B-A-B，`order` 字段=fixed）、≥3 席位默认 rotate（起始席位逐轮前移、无人连续发言）、显式 `--order snake|rotate|fixed` 原样生效、非法值 exit 1；实弹 2 席位 3 轮（每轮同序）与 3 席位 2 轮（第 3 席为不存在的字面 ID、全程缺席，第 2 轮起始席位前移）的 stdout 分隔头时间序 | live | 单测调度矩阵（`--dry-run` 2/3 席位 × 四种取值）+ 真网关 | ✅ | 待发版 |
-| J33 | `--json` 单对象承诺覆盖参数校验（issue #15）：ask / compare / council × `--max-output-tokens=-1` / `--extra-body=not-json`，council × `--rounds=0` / `--order=invalid`，以及 `--dry-run`、`--stream` 与 `--json` 互斥 → 一律 exit 1、stdout 恰一行 JSON（`error.code=1`、`type=usage`、message 非空）、stderr 保留诊断、零网关请求——此前 stdout 为空 | dry | 单测矩阵（TestJSONErrorEnvelopeEarlyValidation，修复前失败）+ 真机二进制逐条核对 | ✅ | 待发版 |
-| J34 | 数值参数钳制（用户要求，2026-12-02）：ask / compare / council / decide / draw / ping 的 `--timeout`、`--max-input-bytes`、`--max-output-tokens`、`--rounds` 取下界外 / 上界外 → exit 1、stderr 点名 flag 并写明范围、`--json` 输出 `error.code=1` 单对象、零网关请求（此前负数的 `--timeout` / `--max-input-bytes` 被静默忽略）；边界值（0、上限值、`-r 20`）放行且请求形状不变 | dry | 单测矩阵（TestNumericFlagClamps，17 个越界用例 + 边界放行）+ 真机二进制逐条核对 | ✅ | 待发版 |
-| J35 | 盲评诊断脱敏（issue #13）：compare 单腿 / council 单席 404 且响应体点名模型 → `--blind --json` 输出不含真实模型名，`error.message` 以 Model_X 指代出事席位，`code` / `type` / `upstream_status` / `retryable` 不变，stderr 保留真实诊断；非盲评 JSON 原样；短名是长名前缀时长名先替换 | dry | 单测（TestBlindJSONErrorScrub，去掉脱敏即失败）+ 真机二进制核对 | ✅ | 待发版 |
-| J36 | 建议项排序（issue #12）：缓存里前缀命中排在 5 条以上近似项之后时，stderr 提示的第一条仍是前缀命中、总数仍为 5、近似项内部保持遍历序 | dry | 单测（TestSuggestPrefixSurvivesCap） | ✅ | 待发版 |
+| J32 | council 发言顺序缺省（issue #14，2026-12-02）：2 席位默认 fixed（A-B-A-B，`order` 字段=fixed）、≥3 席位默认 rotate（起始席位逐轮前移、无人连续发言）、显式 `--order snake|rotate|fixed` 原样生效、非法值 exit 1；实弹 2 席位 3 轮（每轮同序）与 3 席位 2 轮（第 3 席为不存在的字面 ID、全程缺席，第 2 轮起始席位前移）的 stdout 分隔头时间序 | live | 单测调度矩阵（`--dry-run` 2/3 席位 × 四种取值）+ 真网关 | ✅ | v0.13.8 |
+| J33 | `--json` 单对象承诺覆盖参数校验（issue #15）：ask / compare / council × `--max-output-tokens=-1` / `--extra-body=not-json`，council × `--rounds=0` / `--order=invalid`，以及 `--dry-run`、`--stream` 与 `--json` 互斥 → 一律 exit 1、stdout 恰一行 JSON（`error.code=1`、`type=usage`、message 非空）、stderr 保留诊断、零网关请求——此前 stdout 为空 | dry | 单测矩阵（TestJSONErrorEnvelopeEarlyValidation，修复前失败）+ 真机二进制逐条核对 | ✅ | v0.13.8 |
+| J34 | 数值参数钳制（用户要求，2026-12-02）：ask / compare / council / decide / draw / ping 的 `--timeout`、`--max-input-bytes`、`--max-output-tokens`、`--rounds` 取下界外 / 上界外 → exit 1、stderr 点名 flag 并写明范围、`--json` 输出 `error.code=1` 单对象、零网关请求（此前负数的 `--timeout` / `--max-input-bytes` 被静默忽略）；边界值（0、上限值、`-r 20`）放行且请求形状不变 | dry | 单测矩阵（TestNumericFlagClamps，17 个越界用例 + 边界放行）+ 真机二进制逐条核对 | ✅ | v0.13.8 |
+| J35 | 盲评诊断脱敏（issue #13）：compare 单腿 / council 单席 404 且响应体点名模型 → `--blind --json` 输出不含真实模型名，`error.message` 以 Model_X 指代出事席位，`code` / `type` / `upstream_status` / `retryable` 不变，stderr 保留真实诊断；非盲评 JSON 原样；短名是长名前缀时长名先替换 | dry | 单测（TestBlindJSONErrorScrub，去掉脱敏即失败）+ 真机二进制核对 | ✅ | v0.13.8 |
+| J36 | 建议项排序（issue #12）：缓存里前缀命中排在 5 条以上近似项之后时，stderr 提示的第一条仍是前缀命中、总数仍为 5、近似项内部保持遍历序 | dry | 单测（TestSuggestPrefixSurvivesCap） | ✅ | v0.13.8 |
 | J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）
