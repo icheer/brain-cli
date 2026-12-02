@@ -138,6 +138,26 @@ type askJSONError struct {
 func runAsk(cmd *cobra.Command, args []string, askOpts *askOptions) (retErr error) {
 	stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
 
+	// --json 的失败外壳先于一切参数校验注册（issue #15）：选项语义校验失败也恒定输出一个 JSON 对象；
+	// 下方主 defer 已输出时由 jsonWritten 拦住，避免双写。
+	jsonWritten := false
+	if askOpts.jsonOut {
+		defer func() {
+			if jsonWritten || retErr == nil {
+				return
+			}
+			jsonWritten = true
+			code := exitcode.Usage
+			var ee *exitcode.Error
+			if errors.As(retErr, &ee) {
+				code = ee.Code
+			}
+			typ, retryable := errorTypeForCode(code)
+			b, _ := json.Marshal(map[string]any{"error": &askJSONError{Code: code, Type: typ, Retryable: retryable, Message: retErr.Error()}})
+			fmt.Fprintln(stdout, string(b))
+		}()
+	}
+
 	// --stream 是人类交互模式，--json 是机器解析模式，二者互斥
 	if askOpts.stream && askOpts.jsonOut {
 		return exitcode.Fail(stderr, exitcode.Usage, "%s", i18n.T("--stream 与 --json 互斥", "--stream and --json are mutually exclusive"))
@@ -178,6 +198,7 @@ func runAsk(cmd *cobra.Command, args []string, askOpts *askOptions) (retErr erro
 		if !askOpts.jsonOut {
 			return
 		}
+		jsonWritten = true // 无论如何 stdout 已交付一个对象，前置外壳不再写
 		if retErr != nil {
 			code := exitcode.Usage
 			var ee *exitcode.Error

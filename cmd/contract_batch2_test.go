@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -171,5 +172,60 @@ func TestUpdateCheckBoundedBody(t *testing.T) {
 	}
 	if code, out, errStr := withAPI(serve(padded(1 << 20)).URL); code != 0 || !strings.Contains(out, "v9.9.9") {
 		t.Errorf("恰好 1 MiB 应成功: code=%d out=%s err=%s", code, out, errStr)
+	}
+}
+
+// --json 的单对象承诺覆盖参数语义校验（issue #15）：选项校验失败此前 exit 1 且 stdout 为空，
+// 调用方恰好在改错参数时无法按文档无条件解析。现与配置/输入错误同样输出一个 JSON 对象
+// （error.code=1、type=usage），退出码不变，且零网关请求。
+func TestJSONErrorEnvelopeEarlyValidation(t *testing.T) {
+	srv, seen := fakeCouncilGateway(t, nil)
+	setupConfig(t, srv.URL+"/v1")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"ask --max-output-tokens", []string{"ask", "--json", "--max-output-tokens=-1", "问"}},
+		{"ask --extra-body", []string{"ask", "--json", "--extra-body=not-json", "问"}},
+		{"compare --max-output-tokens", []string{"compare", "-m", "m-a,m-b", "--json", "--max-output-tokens=-1", "问"}},
+		{"compare --extra-body", []string{"compare", "-m", "m-a,m-b", "--json", "--extra-body=not-json", "问"}},
+		{"council --rounds", []string{"council", "-m", "m-a,m-b", "--json", "--rounds=0", "问"}},
+		{"council --order", []string{"council", "-m", "m-a,m-b", "--json", "--order=invalid", "问"}},
+		{"council --max-output-tokens", []string{"council", "-m", "m-a,m-b", "--json", "--max-output-tokens=-1", "问"}},
+		{"council --extra-body", []string{"council", "-m", "m-a,m-b", "--json", "--extra-body=not-json", "问"}},
+		{"ask --stream 与 --json 互斥", []string{"ask", "--json", "--stream", "问"}},
+		{"council --dry-run 与 --json 互斥", []string{"council", "-m", "m-a,m-b", "--json", "--dry-run", "问"}},
+	}
+	for _, c := range cases {
+		code, out, errStr := runBrain(c.args...)
+		if code != 1 {
+			t.Errorf("%s: code=%d want=1 (stderr=%q)", c.name, code, errStr)
+			continue
+		}
+		if strings.Count(strings.TrimSpace(out), "\n") != 0 {
+			t.Errorf("%s: stdout 应恰为一行，got %q", c.name, out)
+			continue
+		}
+		var obj struct {
+			Error *struct {
+				Code int    `json:"code"`
+				Type string `json:"type"`
+				Msg  string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Errorf("%s: stdout 不是 JSON 对象: %v (%q)", c.name, err, out)
+			continue
+		}
+		if obj.Error == nil || obj.Error.Code != 1 || obj.Error.Type != "usage" || obj.Error.Msg == "" {
+			t.Errorf("%s: error 外壳不符: %s", c.name, out)
+		}
+		if errStr == "" {
+			t.Errorf("%s: 诊断仍应走 stderr", c.name)
+		}
+	}
+	if len(*seen) != 0 {
+		t.Fatalf("参数校验失败不应发起请求: %d", len(*seen))
 	}
 }

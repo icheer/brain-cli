@@ -167,6 +167,26 @@ func runCompare(cmd *cobra.Command, args []string, compareOpts *compareOptions) 
 	stdout := cmd.OutOrStdout()
 	stderr := &lockedWriter{w: cmd.ErrOrStderr()}
 
+	// --json 的失败外壳先于一切参数校验注册（issue #15）：选项语义校验失败也恒定输出一个 JSON 对象；
+	// 下方主 defer 已输出时由 jsonWritten 拦住，避免双写。
+	jsonWritten := false
+	if compareOpts.jsonOut {
+		defer func() {
+			if jsonWritten || retErr == nil {
+				return
+			}
+			jsonWritten = true
+			code := exitcode.Usage
+			var ee *exitcode.Error
+			if errors.As(retErr, &ee) {
+				code = ee.Code
+			}
+			typ, retryable := errorTypeForCode(code)
+			b, _ := json.Marshal(map[string]any{"error": &askJSONError{Code: code, Type: typ, Retryable: retryable, Message: retErr.Error()}})
+			fmt.Fprintln(stdout, string(b))
+		}()
+	}
+
 	if compareOpts.dryRun && compareOpts.jsonOut {
 		return exitcode.Fail(stderr, exitcode.Usage, "%s",
 			i18n.T("--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
@@ -200,6 +220,7 @@ func runCompare(cmd *cobra.Command, args []string, compareOpts *compareOptions) 
 		if !compareOpts.jsonOut {
 			return
 		}
+		jsonWritten = true // 无论如何 stdout 已交付一个对象，前置外壳不再写
 		if retErr != nil {
 			code := exitcode.Usage
 			var ee *exitcode.Error
