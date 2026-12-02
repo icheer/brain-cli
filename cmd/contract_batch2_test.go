@@ -302,3 +302,75 @@ func TestNumericFlagClamps(t *testing.T) {
 		t.Errorf("-r 20 应放行: code=%d stderr=%q", code, errStr)
 	}
 }
+
+// 盲评诊断脱敏（issue #13）：网关错误响应体常点名模型（"model xxx is not found"），
+// --blind --json 下 speaker/model 字段已是 Model_B，逐腿 / 逐发言的 error.message 不得把真名带回去；
+// 退出码、error.code / type / upstream_status 与非盲评下的原文均不变，stderr 仍保留真实诊断。
+func TestBlindJSONErrorScrub(t *testing.T) {
+	newSrv := func(t *testing.T, failModel string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var parsed map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&parsed)
+			model, _ := parsed["model"].(string)
+			if model == failModel {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = fmt.Fprintf(w, `{"error":{"message":"model %s is not found or you do not have access (request id: req-1)"}}`, model)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	check := func(t *testing.T, name, out string) {
+		t.Helper()
+		if strings.Contains(out, "m-b") {
+			t.Errorf("%s: --blind JSON 仍含真实模型名: %s", name, out)
+		}
+		if !strings.Contains(out, `"upstream_status":404`) || !strings.Contains(out, `"type":"model_not_found"`) || !strings.Contains(out, `"code":5`) {
+			t.Errorf("%s: 应保留 code/type/upstream_status: %s", name, out)
+		}
+	}
+
+	// council：m-b 全程 404，exit 0 partial
+	setupConfig(t, newSrv(t, "m-b").URL+"/v1")
+	code, out, errStr := runBrain("council", "-m", "m-a,m-b", "--blind", "--json", "问")
+	if code != 0 {
+		t.Fatalf("council code=%d stderr=%s", code, errStr)
+	}
+	check(t, "council", out)
+	if !strings.Contains(out, `Model_B is not found`) {
+		t.Errorf("council: 诊断应以席位名保留（便于定位是哪一席）: %s", out)
+	}
+	if !strings.Contains(errStr, "m-b is not found") {
+		t.Errorf("council: stderr 应保留真实诊断: %q", errStr)
+	}
+	// 对照：非盲评 JSON 原样保留真名
+	if _, out, _ := runBrain("council", "-m", "m-a,m-b", "--json", "问"); !strings.Contains(out, "m-b is not found") {
+		t.Errorf("council 非盲评: 诊断不应被改写: %s", out)
+	}
+
+	// compare：m-b 腿 404，exit 0
+	setupConfig(t, newSrv(t, "m-b").URL+"/v1")
+	code, out, errStr = runBrain("compare", "-m", "m-a,m-b", "--blind", "--json", "问")
+	if code != 0 {
+		t.Fatalf("compare code=%d stderr=%s", code, errStr)
+	}
+	check(t, "compare", out)
+	if !strings.Contains(out, `Model_B is not found`) {
+		t.Errorf("compare: 诊断应以席位名保留: %s", out)
+	}
+	if _, out, _ := runBrain("compare", "-m", "m-a,m-b", "--json", "问"); !strings.Contains(out, "m-b is not found") {
+		t.Errorf("compare 非盲评: 诊断不应被改写: %s", out)
+	}
+
+	// 单元：短名是长名前缀时长名先替换
+	if got := scrubBlind("x gpt-4o-mini and gpt-4", map[string]string{"gpt-4": "Model_B", "gpt-4o-mini": "Model_A"}); got != "x Model_A and Model_B" {
+		t.Errorf("scrubBlind 前缀顺序: %q", got)
+	}
+	if got := scrubBlind("x m-b", nil); got != "x m-b" {
+		t.Errorf("非盲评应原样返回: %q", got)
+	}
+}

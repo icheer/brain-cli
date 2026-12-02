@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -457,7 +458,7 @@ func runCompare(cmd *cobra.Command, args []string, compareOpts *compareOptions) 
 			}
 			if !l.OK {
 				c := exitCodeFor(l.Err)
-				e := &askJSONError{Code: c, Message: firstLine(l.Err.Error())}
+				e := &askJSONError{Code: c, Message: scrubBlind(firstLine(l.Err.Error()), labels)}
 				e.Type, e.Retryable = errorTypeInfo(l.Err)
 				var se *gateway.StatusError
 				if errors.As(l.Err, &se) {
@@ -527,6 +528,32 @@ func compareWorstCode(legs []compareLeg) int {
 		}
 	}
 	return worstErrCode(errs)
+}
+
+// scrubBlind 把逐腿/逐发言诊断里出现的真实模型名替换成盲评席位名（issue #13）：网关的 4xx/5xx
+// 响应体常点名模型（"model xxx not found"），--blind --json 下 speaker 已是 Model_B，
+// error.message 不能把真名带回去。labels 为空（非盲评）时原样返回；长名先替换，防短名是长名的前缀。
+// 顶层 error 的 attempted_models 不在此处理（全失败时无盲评对象可言）。
+func scrubBlind(msg string, labels map[string]string) string {
+	if len(labels) == 0 {
+		return msg
+	}
+	reals := make([]string, 0, len(labels))
+	for real, label := range labels {
+		if real != "" && label != "" && real != label {
+			reals = append(reals, real)
+		}
+	}
+	sort.Slice(reals, func(i, j int) bool {
+		if len(reals[i]) != len(reals[j]) {
+			return len(reals[i]) > len(reals[j])
+		}
+		return reals[i] < reals[j]
+	})
+	for _, real := range reals {
+		msg = strings.ReplaceAll(msg, real, labels[real])
+	}
+	return msg
 }
 
 // firstLine 取错误首行（StatusError 的响应体片段可能含换行，stderr/JSON 里要单行）。

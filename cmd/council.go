@@ -678,7 +678,7 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 			}
 			if !sp.OK {
 				c := exitCodeFor(sp.Err)
-				e := &askJSONError{Code: c, Message: firstLine(sp.Err.Error())}
+				e := &askJSONError{Code: c, Message: scrubBlind(firstLine(sp.Err.Error()), labels)}
 				e.Type, e.Retryable = errorTypeInfo(sp.Err)
 				var se *gateway.StatusError
 				if errors.As(sp.Err, &se) {
