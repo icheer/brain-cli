@@ -169,6 +169,7 @@ type councilJSON struct {
 	Status          string              `json:"status"` // completed | partial | interrupted | failed
 	Models          []string            `json:"models"`
 	Rounds          int                 `json:"rounds"`
+	Order           string              `json:"order"` // 落定后的发言顺序策略，与 --dry-run 的 order 一致
 	RoundsCompleted int                 `json:"rounds_completed"`
 	Usage           *gateway.Usage      `json:"usage"` // 全部成功发言的 usage 合计
 	Transcript      []councilJSONSpeech `json:"transcript"`
@@ -508,6 +509,10 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 				len(models), strings.Join(models, ", ")))
 	}
 
+	// 发言顺序策略在席位展开后落定：--json 与 --dry-run 的 order 字段、实际排程共用同一结果
+	councilOpts.order = resolveOrder(councilOpts.order, len(models))
+	payload.Order = councilOpts.order
+
 	// 盲测映射（--blind）：席位在议事规则、发言记录、stdout 与 --json 中统一用 Model_A/B/…，
 	// 既阻断模型间的厂牌顺从/偏见，也阻断宿主裁决偏见；真名映射仅走 stderr。
 	seatNames := models
@@ -527,7 +532,6 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 		}
 	}
 	payload.Models = seatNames
-	councilOpts.order = resolveOrder(councilOpts.order, len(seatNames))
 
 	// 固定上下文：与 ask 同一套装配（-s 不走 assembleMessages，并入议事规则之后）
 	messages, textBytes, err := assembleMessages(args, councilOpts.files, councilOpts.images, nil, cfg.MaxInputBytes)

@@ -63,6 +63,7 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J34 | 数值参数钳制（用户要求，2026-12-02）：ask / compare / council / decide / draw / ping 的 `--timeout`、`--max-input-bytes`、`--max-output-tokens`、`--rounds` 取下界外 / 上界外 → exit 1、stderr 点名 flag 并写明范围、`--json` 输出 `error.code=1` 单对象、零网关请求（此前负数的 `--timeout` / `--max-input-bytes` 被静默忽略）；边界值（0、上限值、`-r 20`）放行且请求形状不变 | dry | 单测矩阵（TestNumericFlagClamps，17 个越界用例 + 边界放行）+ 真机二进制逐条核对 | ✅ | v0.13.8 |
 | J35 | 盲评诊断脱敏（issue #13）：compare 单腿 / council 单席 404 且响应体点名模型 → `--blind --json` 输出不含真实模型名，`error.message` 以 Model_X 指代出事席位，`code` / `type` / `upstream_status` / `retryable` 不变，stderr 保留真实诊断；非盲评 JSON 原样；短名是长名前缀时长名先替换 | dry | 单测（TestBlindJSONErrorScrub，去掉脱敏即失败）+ 真机二进制核对 | ✅ | v0.13.8 |
 | J36 | 建议项排序（issue #12）：缓存里前缀命中排在 5 条以上近似项之后时，stderr 提示的第一条仍是前缀命中、总数仍为 5、近似项内部保持遍历序 | dry | 单测（TestSuggestPrefixSurvivesCap） | ✅ | v0.13.8 |
+| J37 | council `--json` 的 `order` 字段（issue #14 追加）：与 `--dry-run` 一致，回报落定后的策略——2 席位缺省 fixed、3 席位缺省 rotate、显式 snake/rotate 原样；此前成功响应缺此字段（文档与 issue 回复均声称有） | dry | 单测（TestCouncilJSONOrderField，补字段前失败） | ✅ | 开发期 |
 | J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）

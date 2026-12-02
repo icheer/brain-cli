@@ -594,6 +594,34 @@ func TestCouncilOrderStrategies(t *testing.T) {
 	}
 }
 
+// --json 的 order 字段与 --dry-run 一致，回报落定后的策略（缺省按席位数定，显式指定原样）。
+func TestCouncilJSONOrderField(t *testing.T) {
+	srv, _ := fakeCouncilGateway(t, nil)
+	setupConfig(t, srv.URL+"/v1")
+	cases := []struct {
+		seats, order, want string
+	}{{"m-a,m-b", "", "fixed"}, {"m-a,m-b", "rotate", "rotate"}, {"m-a,m-b,m-c", "", "rotate"}, {"m-a,m-b,m-c", "snake", "snake"}}
+	for _, c := range cases {
+		args := []string{"council"}
+		for _, m := range strings.Split(c.seats, ",") {
+			args = append(args, "-m", m)
+		}
+		if c.order != "" {
+			args = append(args, "--order", c.order)
+		}
+		code, out, errStr := runBrain(append(args, "--json", "-r", "1", "问")...)
+		var js struct {
+			Order string `json:"order"`
+		}
+		if code != 0 || json.Unmarshal([]byte(out), &js) != nil {
+			t.Fatalf("seats=%s order=%q code=%d out=%s err=%s", c.seats, c.order, code, out, errStr)
+		}
+		if js.Order != c.want {
+			t.Errorf("seats=%s order=%q: order 字段=%q want=%q", c.seats, c.order, js.Order, c.want)
+		}
+	}
+}
+
 // rotate 实弹：3 席位 × 2 轮，第 2 轮起始席位前移一位（m-b 先），stdout 时间序逐字节验证。
 func TestCouncilRotateStdout(t *testing.T) {
 	srv, _ := fakeCouncilGateway(t, nil)
