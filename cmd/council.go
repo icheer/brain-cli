@@ -124,10 +124,10 @@ actionable exit code; SIGINT dumps the accumulated speeches and exits 130. Examp
 		i18n.T("追加在议事规则之后的系统提示词，可重复（以空行连接；适合席位-透镜表）",
 			"system prompt appended after the council rules, repeatable (joined by a blank line; good for a seat-to-lens table)"))
 	councilCmd.Flags().IntVar(&opts.timeout, "timeout", 0,
-		i18n.T("单次发言调用的超时秒数（含重试；总墙钟 ≈ 轮次 × 该值；覆盖 config）",
-			"timeout per speech call in seconds, incl. retries (total wall clock ≈ rounds x this; overrides config)"))
+		i18n.T("单次发言调用的超时秒数（含重试；总墙钟 ≈ 轮次 × 该值；覆盖 config；上限 86400）",
+			"timeout per speech call in seconds, incl. retries (total wall clock ≈ rounds x this; overrides config; max 86400)"))
 	councilCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
-		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
+		i18n.T("输入文本上限字节数（覆盖 config；上限 1 GiB）", "input text size limit in bytes (overrides config; max 1 GiB)"))
 	councilCmd.Flags().StringVarP(&opts.reasoningEffort, "reasoning-effort", "e", "",
 		i18n.T("推理深度纯透传（档位因模型而异；不设则用各模型默认）",
 			"reasoning effort, passed through as-is (model-specific tiers; unset = model default)"))

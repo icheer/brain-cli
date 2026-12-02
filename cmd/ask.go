@@ -79,7 +79,7 @@ switches to the next model automatically (noted on stderr). Examples:
 		i18n.T("整体超时秒数（含重试与故障转移，覆盖 config；上限 86400）",
 			"overall timeout in seconds, incl. retries and fallback (overrides config; max 86400)"))
 	askCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
-		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
+		i18n.T("输入文本上限字节数（覆盖 config；上限 1 GiB）", "input text size limit in bytes (overrides config; max 1 GiB)"))
 	askCmd.Flags().StringVarP(&opts.reasoningEffort, "reasoning-effort", "e", "",
 		i18n.T("推理深度纯透传（档位因模型而异，如 low/medium/high/xhigh/max；不设则用各模型默认）",
 			"reasoning effort, passed through as-is (model-specific tiers like low/medium/high/xhigh/max; unset = model default)"))

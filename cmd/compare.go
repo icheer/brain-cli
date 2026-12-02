@@ -87,7 +87,7 @@ are spelled out on stderr and in --json. Examples:
 		i18n.T("整体超时秒数（全部腿共享同一预算，墙钟≈最慢腿；上限 86400）",
 			"overall timeout in seconds (all legs share one budget; wall clock ≈ slowest leg)"))
 	compareCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
-		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
+		i18n.T("输入文本上限字节数（覆盖 config；上限 1 GiB）", "input text size limit in bytes (overrides config; max 1 GiB)"))
 	compareCmd.Flags().StringVarP(&opts.reasoningEffort, "reasoning-effort", "e", "",
 		i18n.T("推理深度纯透传（档位因模型而异；不设则用各模型默认）",
 			"reasoning effort, passed through as-is (model-specific tiers; unset = model default)"))
