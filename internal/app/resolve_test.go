@@ -105,3 +105,18 @@ func TestSuggestMultipleSeeds(t *testing.T) {
 		t.Fatalf("按模型 ID 种子也应给出相近项: %v", got)
 	}
 }
+
+// 截断前先整体排序（issue #12）：前缀命中必须先于全部近似项，即使近似项超过 5 条。
+func TestSuggestPrefixSurvivesCap(t *testing.T) {
+	cached := []string{"gpt-4a", "gpt-4b", "gpt-4c", "gpt-4d", "gpt-4e", "gpt-4o-mini"}
+	got := Suggest([]string{"gpt-4o"}, nil, cached)
+	if len(got) != 5 || got[0] != "gpt-4o-mini" {
+		t.Fatalf("前缀命中应排第一且不被截掉: %v", got)
+	}
+	// 近似项内部保持遍历序
+	for i, want := range []string{"gpt-4a", "gpt-4b", "gpt-4c", "gpt-4d"} {
+		if got[i+1] != want {
+			t.Fatalf("近似项应保持遍历序: %v", got)
+		}
+	}
+}

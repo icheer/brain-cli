@@ -65,10 +65,11 @@ func ResolveModel(name string, aliases map[string]config.Alias) (string, error) 
 
 // Suggest 从候选（本地别名 + 已缓存模型）中挑选相近项，用于模型不可用时的 stderr 提示。
 // names 为触发来源（别名与其解析出的模型 ID 都可作种子）；
-// 前缀命中优先，其次编辑距离 ≤ 2，最多 5 条。
+// 前缀命中优先，其次编辑距离 ≤ 2，最多 5 条（先整体排好前缀命中再截断，issue #12：
+// 此前按遍历序混排后截断，近似项够多时前缀命中反而被挤掉）。
 func Suggest(names []string, aliases map[string]config.Alias, cachedModels []string) []string {
 	seen := map[string]bool{}
-	var out []string
+	var prefixHits, fuzzy []string
 
 	add := func(seed, c string) {
 		if c == "" {
@@ -84,10 +85,10 @@ func Suggest(names []string, aliases map[string]config.Alias, cachedModels []str
 		}
 		if strings.HasPrefix(strings.ToLower(c), strings.ToLower(seed)) {
 			seen[c] = true
-			out = append(out, c)
+			prefixHits = append(prefixHits, c)
 		} else if levenshtein(strings.ToLower(seed), strings.ToLower(c)) <= 2 {
 			seen[c] = true
-			out = append(out, c)
+			fuzzy = append(fuzzy, c)
 		}
 	}
 
@@ -105,6 +106,7 @@ func Suggest(names []string, aliases map[string]config.Alias, cachedModels []str
 		}
 	}
 
+	out := append(prefixHits, fuzzy...)
 	if len(out) > 5 {
 		out = out[:5]
 	}

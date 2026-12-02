@@ -178,7 +178,7 @@ aliases:
 - [x] 双副本（Git Bash 复制形态）与全局副本由 install.sh 形态检测（含 `.old` 识别）处理；SHA256 校验 Fail-Closed 且兼容 `sha256sum` / `shasum -a 256` / `openssl`
 
 ## 4. 模型解析与故障转移
-- [x] `-m` 解析顺序：config.yaml 别名（取 fallback 链首位）→ 视为字面模型 ID → 报错并列出相近可用模型
+- [x] `-m` 解析顺序：config.yaml 别名（取 fallback 链首位）→ 视为字面模型 ID → 报错并列出相近可用模型（前缀命中整体排在编辑距离 ≤ 2 的近似项之前，再截断到 5 条；2026-12-02 修正，issue #12：此前混排后截断，近似项够多时前缀命中被挤掉）
 - [x] `brain models`：合并展示本地别名（含场景标注）+ `/v1/models` 实际可用列表；远端结果按归一 `base_url` 隔离缓存于用户缓存目录（TTL 默认 24h，`--refresh` 强制拉取；离线降级仅用同网关缓存并 stderr 提示）
 - [x] Fallback 规则：仅在**尚未输出任何正文内容**前允许切换（一次性输出天然满足）；切换/重试均 stderr 提示；`--json` 的 model 字段记录最终使用的模型
 - [x] `brain ping`：自检连通性 / 鉴权 / 默认模型可用性（SKILL.md 引导 Agent 第一步先跑它）
