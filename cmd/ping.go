@@ -50,7 +50,7 @@ Results print line by line on stdout; --json emits exactly one object
 			return runPing(cmd, args, opts)
 		},
 	}
-	pingCmd.Flags().IntVar(&opts.timeout, "timeout", 20, i18n.T("每项检查的秒数上限（清单检查与逐模型探测各自独立计时）", "per-check timeout in seconds (list check and each probe are timed independently)"))
+	pingCmd.Flags().IntVar(&opts.timeout, "timeout", 20, i18n.T("每项检查的秒数上限（清单检查与逐模型探测各自独立计时；1–86400）", "per-check timeout in seconds (list check and each probe are timed independently; 1-86400)"))
 	pingCmd.Flags().StringVarP(&opts.model, "model", "m", "", i18n.T("别名或模型 ID：逐个探测其 fallback 链", "alias or model ID: probe each model of its fallback chain"))
 	pingCmd.Flags().BoolVar(&opts.jsonOut, "json", false, i18n.T("单行 JSON 输出（机器可读）", "single-line JSON output (machine-readable)"))
 	return pingCmd
@@ -109,6 +109,9 @@ func runPing(cmd *cobra.Command, _ []string, pingOpts *pingOptions) (retErr erro
 	applyUserAgent(cfg)
 	for _, w := range warnings {
 		fmt.Fprintf(stderr, "brain: %s %s\n", i18n.T("警告:", "warning:"), w)
+	}
+	if err := checkIntRange(stderr, "--timeout", int64(pingOpts.timeout), 1, maxTimeoutSeconds); err != nil {
+		return err
 	}
 	if cfg.BaseURL == "" || cfg.APIKey == "" {
 		return exitcode.Fail(stderr, exitcode.ConfigMissing, "%s", i18n.T("缺少 base_url / api_key，修复：brain config set（brain config path 查看路径）", "missing base_url / api_key; fix with: brain config set (see brain config path)"))

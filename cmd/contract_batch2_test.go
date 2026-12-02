@@ -107,7 +107,9 @@ func (s shortWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
-// --max-input-bytes 取 int64 最大值（issue #8）：limit+1 曾溢出成负数，stdin 被静默读成空、exit 0。
+// --max-input-bytes 取上限值（issue #8）：limit+1 曾溢出成负数，stdin 被静默读成空、exit 0。
+// flag 现钳制在 1 GiB 以内（见 TestNumericFlagClamps），这里取钳制上限；溢出点 int64 最大值
+// 只能经 config 抵达，由 gateway.ReadAllLimited 的单测覆盖。
 func TestMaxInputBytesInt64Max(t *testing.T) {
 	srv, body := fakeGateway(t, 200, "ok")
 	setupConfig(t, srv.URL+"/v1")
@@ -115,13 +117,13 @@ func TestMaxInputBytesInt64Max(t *testing.T) {
 	stdinPiped = true
 	t.Cleanup(func() { stdin = os.Stdin; stdinPiped = false })
 
-	code, out, errStr := runBrain("ask", "-m", "fast", "--dry-run", "--max-input-bytes", "9223372036854775807", "问个问题")
+	code, out, errStr := runBrain("ask", "-m", "fast", "--dry-run", "--max-input-bytes", "1073741824", "问个问题")
 	if code != 0 || !strings.Contains(out, "SECRET_STDIN_TEXT") {
 		t.Fatalf("stdin 应保留: code=%d err=%s out=%s", code, errStr, out)
 	}
 	// 真实请求路径（非 dry-run）同样保留（上面的 dry-run 已读掉 reader，重新灌一份）
 	stdin = strings.NewReader("SECRET_STDIN_TEXT")
-	code, _, errStr = runBrain("ask", "-m", "fast", "--max-input-bytes", "9223372036854775807", "问个问题")
+	code, _, errStr = runBrain("ask", "-m", "fast", "--max-input-bytes", "1073741824", "问个问题")
 	if code != 0 || !strings.Contains(fmt.Sprint(*body), "SECRET_STDIN_TEXT") {
 		t.Fatalf("真实请求应带上 stdin: code=%d err=%s body=%s", code, errStr, *body)
 	}
@@ -227,5 +229,76 @@ func TestJSONErrorEnvelopeEarlyValidation(t *testing.T) {
 	}
 	if len(*seen) != 0 {
 		t.Fatalf("参数校验失败不应发起请求: %d", len(*seen))
+	}
+}
+
+// 数值 flag 钳制：越界一律 exit 1 并写明合法范围（--json 下同样落成单对象）。
+// 此前 --timeout / --max-input-bytes 传负数被静默忽略（按「未设」走 config 默认），其余只拦下限。
+func TestNumericFlagClamps(t *testing.T) {
+	srv, seen := fakeCouncilGateway(t, nil)
+	setupConfig(t, srv.URL+"/v1")
+
+	two := []string{"-m", "m-a,m-b"}
+	cases := []struct {
+		args []string
+		flag string
+	}{
+		{[]string{"ask", "--timeout=-1"}, "--timeout"},
+		{[]string{"ask", "--timeout=86401"}, "--timeout"},
+		{[]string{"ask", "--max-input-bytes=-1"}, "--max-input-bytes"},
+		{[]string{"ask", "--max-input-bytes=1073741825"}, "--max-input-bytes"},
+		{[]string{"ask", "--max-output-tokens=-1"}, "--max-output-tokens"},
+		{[]string{"ask", "--max-output-tokens=1000001"}, "--max-output-tokens"},
+		{append(append([]string{"compare"}, two...), "--timeout=-3"), "--timeout"},
+		{append(append([]string{"compare"}, two...), "--max-output-tokens=-1"), "--max-output-tokens"},
+		{append(append([]string{"council"}, two...), "--rounds=0"), "--rounds"},
+		{append(append([]string{"council"}, two...), "--rounds=21"), "--rounds"},
+		{append(append([]string{"council"}, two...), "--timeout=86401"), "--timeout"},
+		{[]string{"decide", "--timeout=-1"}, "--timeout"},
+		{[]string{"decide", "--max-input-bytes=-1"}, "--max-input-bytes"},
+		{[]string{"draw", "--timeout=-1"}, "--timeout"},
+		{[]string{"draw", "--max-input-bytes=-1"}, "--max-input-bytes"},
+		{[]string{"ping", "--timeout=0"}, "--timeout"},
+		{[]string{"ping", "--timeout=86401"}, "--timeout"},
+	}
+	for _, c := range cases {
+		args := append([]string{}, c.args...)
+		if args[0] != "ping" {
+			args = append(args, "--json", "问")
+		} else {
+			args = append(args, "--json")
+		}
+		code, out, errStr := runBrain(args...)
+		if code != 1 {
+			t.Errorf("%v: code=%d want=1 (stderr=%q)", c.args, code, errStr)
+			continue
+		}
+		if !strings.Contains(errStr, c.flag+" ") {
+			t.Errorf("%v: stderr=%q 应点名 %s", c.args, errStr, c.flag)
+		}
+		var obj struct {
+			Error struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(out), &obj); err != nil || obj.Error.Code != 1 {
+			t.Errorf("%v: --json 应输出 error.code=1 的单对象，got %q", c.args, out)
+		}
+	}
+	if len(*seen) != 0 {
+		t.Fatalf("参数越界不应发起请求: %d", len(*seen))
+	}
+
+	// 边界内放行：ask 的三个上限值经 --dry-run 核对请求形状（max_tokens 透传）
+	for _, args := range [][]string{
+		{"ask", "--max-output-tokens=1000000", "--max-input-bytes=1073741824", "--dry-run", "问"},
+		{"ask", "--max-output-tokens=0", "--max-input-bytes=0", "--timeout=86400", "--dry-run", "问"},
+	} {
+		if code, out, errStr := runBrain(args...); code != 0 || !strings.Contains(out, `"messages"`) {
+			t.Errorf("%v: 边界内应放行: code=%d stderr=%q", args, code, errStr)
+		}
+	}
+	if code, _, errStr := runBrain("council", "-m", "m-a,m-b", "-r", "20", "--dry-run", "问"); code != 0 {
+		t.Errorf("-r 20 应放行: code=%d stderr=%q", code, errStr)
 	}
 }

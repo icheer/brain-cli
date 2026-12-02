@@ -76,16 +76,16 @@ switches to the next model automatically (noted on stderr). Examples:
 	askCmd.Flags().StringArrayVarP(&opts.system, "system", "s", nil,
 		i18n.T("系统提示词，可重复（以空行连接）", "system prompt, repeatable (joined by a blank line)"))
 	askCmd.Flags().IntVar(&opts.timeout, "timeout", 0,
-		i18n.T("整体超时秒数（含重试与故障转移，覆盖 config）",
-			"overall timeout in seconds, incl. retries and fallback (overrides config)"))
+		i18n.T("整体超时秒数（含重试与故障转移，覆盖 config；上限 86400）",
+			"overall timeout in seconds, incl. retries and fallback (overrides config; max 86400)"))
 	askCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
 		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
 	askCmd.Flags().StringVarP(&opts.reasoningEffort, "reasoning-effort", "e", "",
 		i18n.T("推理深度纯透传（档位因模型而异，如 low/medium/high/xhigh/max；不设则用各模型默认）",
 			"reasoning effort, passed through as-is (model-specific tiers like low/medium/high/xhigh/max; unset = model default)"))
 	askCmd.Flags().IntVar(&opts.maxOutputTokens, "max-output-tokens", 0,
-		i18n.T("输出预算（max_tokens）纯透传：防思维链吃满输出预算、限制长输出；0=不传用网关默认",
-			"output budget (max_tokens), passed through as-is: guards against thinking eating the whole budget, caps long output; 0 = omit, gateway default"))
+		i18n.T("输出预算（max_tokens）纯透传：防思维链吃满输出预算、限制长输出；0=不传用网关默认；上限 1000000",
+			"output budget (max_tokens), passed through as-is: guards against thinking eating the whole budget, caps long output; 0 = omit, gateway default; max 1000000"))
 	askCmd.Flags().StringArrayVar(&opts.extraBody, "extra-body", nil, extraBodyFlagsHelp())
 	askCmd.Flags().StringArrayVar(&opts.extraHeaders, "extra-headers", nil, extraHeadersFlagsHelp())
 	askCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false,
@@ -170,9 +170,6 @@ func runAsk(cmd *cobra.Command, args []string, askOpts *askOptions) (retErr erro
 		return exitcode.Fail(stderr, exitcode.Usage, "%s",
 			i18n.T("--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）", "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)"))
 	}
-	if askOpts.maxOutputTokens < 0 {
-		return exitcode.Fail(stderr, exitcode.Usage, "%s", i18n.T("--max-output-tokens 应为正整数", "--max-output-tokens must be a positive integer"))
-	}
 
 	// --extra-body / --extra-headers：通用透传口（保留字拒绝见 extras.go）
 	var extraBody map[string]any
@@ -236,6 +233,16 @@ func runAsk(cmd *cobra.Command, args []string, askOpts *askOptions) (retErr erro
 	}
 
 	// CLI flags 最后覆盖（优先级：flags > 环境变量 > config.yaml > 默认值）
+	// 数值 flag 钳制（越界 exit 1，而不是静默忽略负数或放行溢出值）
+	if err := checkIntRange(stderr, "--timeout", int64(askOpts.timeout), 0, maxTimeoutSeconds); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-input-bytes", askOpts.maxInputBytes, 0, maxInputBytesLimit); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-output-tokens", int64(askOpts.maxOutputTokens), 0, maxOutputTokens); err != nil {
+		return err
+	}
 	if askOpts.timeout > 0 {
 		cfg.TimeoutSeconds = askOpts.timeout
 	}

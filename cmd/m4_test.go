@@ -62,7 +62,7 @@ func TestMaxOutputTokensDryRunEcho(t *testing.T) {
 func TestMaxOutputTokensNegativeExit1(t *testing.T) {
 	srv, _ := fakeGateway(t, 200, "ok")
 	setupConfig(t, srv.URL+"/v1")
-	if code, _, errStr := runBrain("ask", "-m", "fast", "--max-output-tokens", "-1", "q"); code != 1 || !strings.Contains(errStr, "正整数") {
+	if code, _, errStr := runBrain("ask", "-m", "fast", "--max-output-tokens", "-1", "q"); code != 1 || !strings.Contains(errStr, "--max-output-tokens") {
 		t.Fatalf("code=%d stderr=%s", code, errStr)
 	}
 }

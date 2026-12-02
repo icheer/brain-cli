@@ -114,7 +114,7 @@ built-in syntax: escape hatch --extra-body '{"assets":…}' +
 		i18n.T("state 附件（可重复；与 ask 同款 <attachment> XML 组装）",
 			"state attachments (repeatable; assembled into <attachment> XML like ask)"))
 	decideCmd.Flags().IntVar(&opts.timeout, "timeout", 0,
-		i18n.T("秒数上限（缺省用 timeout_seconds）", "timeout in seconds (defaults to timeout_seconds)"))
+		i18n.T("秒数上限（缺省用 timeout_seconds；上限 86400）", "timeout in seconds (defaults to timeout_seconds; max 86400)"))
 	decideCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
 		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
 	decideCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false,
@@ -189,6 +189,13 @@ func runDecide(cmd *cobra.Command, args []string, decideOpts *decideOptions) (re
 	applyUserAgent(cfg)
 	for _, w := range warnings {
 		fmt.Fprintf(stderr, "brain: %s %s\n", i18n.T("警告:", "warning:"), w)
+	}
+	// 数值 flag 钳制（越界 exit 1，而不是静默忽略负数或放行溢出值）
+	if err := checkIntRange(stderr, "--timeout", int64(decideOpts.timeout), 0, maxTimeoutSeconds); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-input-bytes", decideOpts.maxInputBytes, 0, maxInputBytesLimit); err != nil {
+		return err
 	}
 	if decideOpts.timeout > 0 {
 		cfg.TimeoutSeconds = decideOpts.timeout

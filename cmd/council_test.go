@@ -170,7 +170,7 @@ func TestCouncilValidation(t *testing.T) {
 	if code, _, errStr := runBrain("council", "-m", "fast", "--dry-run", "--json", "问"); code != 1 || !strings.Contains(errStr, "互斥") {
 		t.Fatalf("--dry-run 与 --json 应互斥: code=%d stderr=%q", code, errStr)
 	}
-	if code, _, errStr := runBrain("council", "-m", "fast", "-r", "0", "问"); code != 1 || !strings.Contains(errStr, "≥1") {
+	if code, _, errStr := runBrain("council", "-m", "fast", "-r", "0", "问"); code != 1 || !strings.Contains(errStr, "--rounds") {
 		t.Fatalf("-r 0 应 exit 1: code=%d stderr=%q", code, errStr)
 	}
 	if code, _, errStr := runBrain("council", "-m", "m-a", "问"); code != 1 || !strings.Contains(errStr, "≥2") {

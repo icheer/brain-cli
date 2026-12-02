@@ -83,7 +83,7 @@ are spelled out on stderr and in --json. Examples:
 	compareCmd.Flags().StringArrayVarP(&opts.system, "system", "s", nil,
 		i18n.T("系统提示词，可重复（以空行连接）", "system prompt, repeatable (joined by a blank line)"))
 	compareCmd.Flags().IntVar(&opts.timeout, "timeout", 0,
-		i18n.T("整体超时秒数（全部腿共享同一预算，墙钟≈最慢腿）",
+		i18n.T("整体超时秒数（全部腿共享同一预算，墙钟≈最慢腿；上限 86400）",
 			"overall timeout in seconds (all legs share one budget; wall clock ≈ slowest leg)"))
 	compareCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
 		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
@@ -91,8 +91,8 @@ are spelled out on stderr and in --json. Examples:
 		i18n.T("推理深度纯透传（档位因模型而异；不设则用各模型默认）",
 			"reasoning effort, passed through as-is (model-specific tiers; unset = model default)"))
 	compareCmd.Flags().IntVar(&opts.maxOutputTokens, "max-output-tokens", 0,
-		i18n.T("输出预算（max_tokens）纯透传；0=不传用网关默认",
-			"output budget (max_tokens), passed through as-is; 0 = omit, gateway default"))
+		i18n.T("输出预算（max_tokens）纯透传；0=不传用网关默认；上限 1000000",
+			"output budget (max_tokens), passed through as-is; 0 = omit, gateway default; max 1000000"))
 	compareCmd.Flags().StringArrayVar(&opts.extraBody, "extra-body", nil, extraBodyFlagsHelp())
 	compareCmd.Flags().StringArrayVar(&opts.extraHeaders, "extra-headers", nil, extraHeadersFlagsHelp())
 	compareCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false,
@@ -192,9 +192,6 @@ func runCompare(cmd *cobra.Command, args []string, compareOpts *compareOptions) 
 			i18n.T("--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
 				"--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)"))
 	}
-	if compareOpts.maxOutputTokens < 0 {
-		return exitcode.Fail(stderr, exitcode.Usage, "%s", i18n.T("--max-output-tokens 应为正整数", "--max-output-tokens must be a positive integer"))
-	}
 
 	// --extra-body / --extra-headers：通用透传口（保留字拒绝见 extras.go），全腿共用
 	var extraBody map[string]any
@@ -255,6 +252,16 @@ func runCompare(cmd *cobra.Command, args []string, compareOpts *compareOptions) 
 		fmt.Fprintf(stderr, "brain: %s %s\n", i18n.T("警告:", "warning:"), w)
 	}
 
+	// 数值 flag 钳制（越界 exit 1，而不是静默忽略负数或放行溢出值）
+	if err := checkIntRange(stderr, "--timeout", int64(compareOpts.timeout), 0, maxTimeoutSeconds); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-input-bytes", compareOpts.maxInputBytes, 0, maxInputBytesLimit); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-output-tokens", int64(compareOpts.maxOutputTokens), 0, maxOutputTokens); err != nil {
+		return err
+	}
 	if compareOpts.timeout > 0 {
 		cfg.TimeoutSeconds = compareOpts.timeout
 	}

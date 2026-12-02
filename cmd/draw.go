@@ -124,7 +124,7 @@ Gemini side-text (model commentary) goes to stderr. Exit codes match ask (0-7/13
 	drawCmd.Flags().StringVar(&opts.res, "res", "auto",
 		i18n.T("分辨率：auto|1K|2K|4K", "resolution: auto|1K|2K|4K"))
 	drawCmd.Flags().IntVar(&opts.timeout, "timeout", 0,
-		i18n.T("秒数上限（缺省用 timeout_seconds）", "timeout in seconds (defaults to timeout_seconds)"))
+		i18n.T("秒数上限（缺省用 timeout_seconds；上限 86400）", "timeout in seconds (defaults to timeout_seconds; max 86400)"))
 	drawCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
 		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
 	drawCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false,
@@ -215,6 +215,13 @@ func runDraw(cmd *cobra.Command, args []string, drawOpts *drawOptions) (retErr e
 	applyUserAgent(cfg)
 	for _, w := range warnings {
 		fmt.Fprintf(stderr, "brain: %s %s\n", i18n.T("警告:", "warning:"), w)
+	}
+	// 数值 flag 钳制（越界 exit 1，而不是静默忽略负数或放行溢出值）
+	if err := checkIntRange(stderr, "--timeout", int64(drawOpts.timeout), 0, maxTimeoutSeconds); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-input-bytes", drawOpts.maxInputBytes, 0, maxInputBytesLimit); err != nil {
+		return err
 	}
 	if drawOpts.timeout > 0 {
 		cfg.TimeoutSeconds = drawOpts.timeout

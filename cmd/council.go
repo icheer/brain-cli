@@ -111,8 +111,8 @@ actionable exit code; SIGINT dumps the accumulated speeches and exits 130. Examp
 		i18n.T("模型别名（展开为整组）或字面模型 ID，可重复且支持逗号分隔；至少展开出 2 个模型",
 			"model alias (expands to its whole group) or literal model ID; repeatable, comma-separated; must resolve to >= 2 models"))
 	councilCmd.Flags().IntVarP(&opts.rounds, "rounds", "r", 2,
-		i18n.T("轮次预算，每席位每轮发言一次（默认 2：并行立论 + 串行交锋收尾；1=单轮并行盲评，等价 compare）",
-			"round budget; each seat speaks once per round (default 2: blind-parallel opening + a serial closing round; 1 = a single blind-parallel round, equivalent to compare)"))
+		i18n.T("轮次预算，每席位每轮发言一次（默认 2：并行立论 + 串行交锋收尾；1=单轮并行盲评，等价 compare；1–20）",
+			"round budget; each seat speaks once per round (default 2: blind-parallel opening + a serial closing round; 1 = a single blind-parallel round, equivalent to compare; 1-20)"))
 	councilCmd.Flags().StringVar(&opts.order, "order", "",
 		i18n.T("第 2 轮起的发言顺序排布（默认按席位数定：2 席位=fixed，≥3 席位=rotate）：rotate=轮转（每轮起始席位前移一位，无人连续发言）；fixed=恒解析序；snake=蛇形（偶数轮反转，轮次衔接处同一席位连续发言）",
 			"speaking-order layout from round 2 on (default depends on seat count: 2 seats = fixed, >=3 seats = rotate): rotate = starting seat advances one per round (no back-to-back speakers); fixed = resolution order; snake = reversed on even rounds (one seat speaks twice in a row across round boundaries)"))
@@ -132,8 +132,8 @@ actionable exit code; SIGINT dumps the accumulated speeches and exits 130. Examp
 		i18n.T("推理深度纯透传（档位因模型而异；不设则用各模型默认）",
 			"reasoning effort, passed through as-is (model-specific tiers; unset = model default)"))
 	councilCmd.Flags().IntVar(&opts.maxOutputTokens, "max-output-tokens", 0,
-		i18n.T("输出预算（max_tokens）纯透传：约束单次发言长度；0=不传用网关默认",
-			"output budget (max_tokens), passed through as-is: caps each speech; 0 = omit, gateway default"))
+		i18n.T("输出预算（max_tokens）纯透传：约束单次发言长度；0=不传用网关默认；上限 1000000",
+			"output budget (max_tokens), passed through as-is: caps each speech; 0 = omit, gateway default; max 1000000"))
 	councilCmd.Flags().StringArrayVar(&opts.extraBody, "extra-body", nil, extraBodyFlagsHelp())
 	councilCmd.Flags().StringArrayVar(&opts.extraHeaders, "extra-headers", nil, extraHeadersFlagsHelp())
 	councilCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false,
@@ -391,19 +391,12 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 			i18n.T("--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
 				"--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)"))
 	}
-	if councilOpts.rounds < 1 {
-		return exitcode.Fail(stderr, exitcode.Usage, "%s",
-			i18n.T("--rounds 应为 ≥1（默认 2）", "--rounds must be >= 1 (default 2)"))
-	}
 	switch councilOpts.order {
 	case "", "snake", "rotate", "fixed":
 		// 空串=按席位数取默认，席位展开去重后在 resolveOrder 落定
 	default:
 		return exitcode.Fail(stderr, exitcode.Usage, "%s",
 			i18n.Tf("--order 仅支持 snake/rotate/fixed（当前 %s）", "--order accepts only snake/rotate/fixed (got %s)", councilOpts.order))
-	}
-	if councilOpts.maxOutputTokens < 0 {
-		return exitcode.Fail(stderr, exitcode.Usage, "%s", i18n.T("--max-output-tokens 应为正整数", "--max-output-tokens must be a positive integer"))
 	}
 
 	// --extra-body / --extra-headers：通用透传口（保留字拒绝见 extras.go），每次发言共用
@@ -463,6 +456,19 @@ func runCouncil(cmd *cobra.Command, args []string, councilOpts *councilOptions) 
 		fmt.Fprintf(stderr, "brain: %s %s\n", i18n.T("警告:", "warning:"), w)
 	}
 
+	// 数值 flag 钳制（越界 exit 1，而不是静默忽略负数或放行溢出值）
+	if err := checkIntRange(stderr, "--timeout", int64(councilOpts.timeout), 0, maxTimeoutSeconds); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-input-bytes", councilOpts.maxInputBytes, 0, maxInputBytesLimit); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--max-output-tokens", int64(councilOpts.maxOutputTokens), 0, maxOutputTokens); err != nil {
+		return err
+	}
+	if err := checkIntRange(stderr, "--rounds", int64(councilOpts.rounds), 1, maxRounds); err != nil {
+		return err
+	}
 	if councilOpts.timeout > 0 {
 		cfg.TimeoutSeconds = councilOpts.timeout
 	}
