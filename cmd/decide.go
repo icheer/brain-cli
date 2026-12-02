@@ -116,7 +116,7 @@ built-in syntax: escape hatch --extra-body '{"assets":…}' +
 	decideCmd.Flags().IntVar(&opts.timeout, "timeout", 0,
 		i18n.T("秒数上限（缺省用 timeout_seconds；上限 86400）", "timeout in seconds (defaults to timeout_seconds; max 86400)"))
 	decideCmd.Flags().Int64Var(&opts.maxInputBytes, "max-input-bytes", 0,
-		i18n.T("输入文本上限字节数（覆盖 config）", "input text size limit in bytes (overrides config)"))
+		i18n.T("输入文本上限字节数（覆盖 config；上限 1 GiB）", "input text size limit in bytes (overrides config; max 1 GiB)"))
 	decideCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false,
 		i18n.T("关闭计时行等非必要 stderr（警告与错误保留）", "silence non-essential stderr like the timing line (warnings and errors stay)"))
 	decideCmd.Flags().BoolVar(&opts.jsonOut, "json", false,
