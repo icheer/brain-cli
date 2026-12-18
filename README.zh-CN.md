@@ -278,7 +278,7 @@ brain draw --dry-run --aspect 1:1 --res 2K "单色命令行工具图标"
 
 ## 版本状态
 
-当前版本：**v0.13.8**（提供 macOS、Linux、Windows 的 `amd64` / `arm64` 静态编译 Go 二进制）。发布记录与安装包见 [GitHub Releases](https://github.com/icheer/brain-cli/releases)，架构决策见 [DESIGN.md](DESIGN.md) 第 0 节，里程碑历史（M0–M13）见第 7 节。
+当前版本：**v0.13.9**（提供 macOS、Linux、Windows 的 `amd64` / `arm64` 静态编译 Go 二进制）。发布记录与安装包见 [GitHub Releases](https://github.com/icheer/brain-cli/releases)，架构决策见 [DESIGN.md](DESIGN.md) 第 0 节，里程碑历史（M0–M13）见第 7 节。
 
 ## 灵感来源
 

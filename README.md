@@ -279,7 +279,7 @@ A single `config.yaml` points top-level chat calls at one `base_url` (with optio
 
 ## Status
 
-Current release: **v0.13.8** (static Go binaries for macOS, Linux, and Windows on `amd64` / `arm64`). Release notes and binaries are on [GitHub Releases](https://github.com/icheer/brain-cli/releases); architecture decisions (Section 0) and milestone history, M0–M13 (Section 7), are documented in [DESIGN.md](DESIGN.md) (in Chinese).
+Current release: **v0.13.9** (static Go binaries for macOS, Linux, and Windows on `amd64` / `arm64`). Release notes and binaries are on [GitHub Releases](https://github.com/icheer/brain-cli/releases); architecture decisions (Section 0) and milestone history, M0–M13 (Section 7), are documented in [DESIGN.md](DESIGN.md) (in Chinese).
 
 ## Inspiration
 
