@@ -18,9 +18,9 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | --- | --- | --- | --- | --- | --- |
 | J1 | 全新 Linux/macOS：install.sh → `--version` → ping 报配置缺失并给修复指引 → init → ask 首问成功 | live | 发版冒烟（本地 .env 联调） | ✅ | v0.13.0 |
 | J2 | 全新 Windows Git Bash：同 J1，装 brain.exe、全局 ~/bin、PATH 提示 | dry + live 实机 | 模拟 MINGW 环境（fake uname/curl）+ 用户实机 | ⚠️ 实机止于 v0.10.1，此后仅模拟 | v0.10.5 (dry) |
-| J3 | 存量升级裸跑：四种安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）自动检测、按同模式升级 | live | 发版后本地安装器冒烟（软链形态）；其余形态开发期实测 | ⚠️ 仅软链形态随发版回归 | v0.13.8 |
-| J4 | 升级三方同版本：binary / SKILL.md / install.sh 与 Release 一致 | live | 发版后核对三者版本一致 | ✅ | v0.13.8 |
-| J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.8 |
+| J3 | 存量升级裸跑：四种安装形态（全局软链 / 全局二进制 / 双副本 / 仅技能目录）自动检测、按同模式升级 | live | 发版后本地安装器冒烟（软链形态）；其余形态开发期实测 | ⚠️ 仅软链形态随发版回归 | v0.13.9 |
+| J4 | 升级三方同版本：binary / SKILL.md / install.sh 与 Release 一致 | live | 发版后核对三者版本一致 | ✅ | v0.13.9 |
+| J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.9 |
 | J6 | 旧版环境 wget 最新 install.sh 手动复制一次，此后进入自动升级轨道 | live | 用户 0.10.2 VPS 实操 | ✅ | v0.10.5 |
 | J19 | 卸载：四形态逐一反向拆除 + 空环境幂等 + 悬空软链 + 互斥参数拒绝 + 中英双语 | dry | 沙盒矩阵（BRAIN_INSTALL_DIR/BRAIN_GLOBAL_BIN 重定向） | ✅ | v0.13.2 |
 
@@ -63,7 +63,7 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J34 | 数值参数钳制（用户要求，2026-12-02）：ask / compare / council / decide / draw / ping 的 `--timeout`、`--max-input-bytes`、`--max-output-tokens`、`--rounds` 取下界外 / 上界外 → exit 1、stderr 点名 flag 并写明范围、`--json` 输出 `error.code=1` 单对象、零网关请求（此前负数的 `--timeout` / `--max-input-bytes` 被静默忽略）；边界值（0、上限值、`-r 20`）放行且请求形状不变 | dry | 单测矩阵（TestNumericFlagClamps，17 个越界用例 + 边界放行）+ 真机二进制逐条核对 | ✅ | v0.13.8 |
 | J35 | 盲评诊断脱敏（issue #13）：compare 单腿 / council 单席 404 且响应体点名模型 → `--blind --json` 输出不含真实模型名，`error.message` 以 Model_X 指代出事席位，`code` / `type` / `upstream_status` / `retryable` 不变，stderr 保留真实诊断；非盲评 JSON 原样；短名是长名前缀时长名先替换 | dry | 单测（TestBlindJSONErrorScrub，去掉脱敏即失败）+ 真机二进制核对 | ✅ | v0.13.8 |
 | J36 | 建议项排序（issue #12）：缓存里前缀命中排在 5 条以上近似项之后时，stderr 提示的第一条仍是前缀命中、总数仍为 5、近似项内部保持遍历序 | dry | 单测（TestSuggestPrefixSurvivesCap） | ✅ | v0.13.8 |
-| J37 | council `--json` 的 `order` 字段（issue #14 追加）：与 `--dry-run` 一致，回报落定后的策略——2 席位缺省 fixed、3 席位缺省 rotate、显式 snake/rotate 原样；此前成功响应缺此字段（文档与 issue 回复均声称有） | dry | 单测（TestCouncilJSONOrderField，补字段前失败） | ✅ | 开发期 |
+| J37 | council `--json` 的 `order` 字段（issue #14 追加）：与 `--dry-run` 一致，回报落定后的策略——2 席位缺省 fixed、3 席位缺省 rotate、显式 snake/rotate 原样；此前成功响应缺此字段（文档与 issue 回复均声称有） | dry | 单测（TestCouncilJSONOrderField，补字段前失败）+ v0.13.9 发布二进制对本地假网关核对（2 席位 fixed / 3 席位 rotate / 显式 snake，与 `--dry-run` 一致） | ✅ | v0.13.9 |
 | J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）
@@ -71,7 +71,7 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | # | 旅程 | 变体 | 验证方式 | 状态 | 最近验证 |
 | --- | --- | --- | --- | --- | --- |
 | J16 | 宿主 Agent 仅凭 SKILL.md 自主决定**是否**调用 brain（该调调、不该调不调、一次任务节流 ≤3 次） | live | 真实任务 trace 复盘触发率 | ⬜ | — |
-| J17 | 宿主检索 SKILL.md 能找到 council 章节并正确计算席位×轮次预算；frontmatter 合法且代码块子命令与 CLI 注册表零漂移 | dry | 单测静态守卫（`skill_test.go`）+ grep 探针 | ✅ | v0.13.2 |
+| J17 | 宿主检索 SKILL.md 能找到 council 章节并正确计算席位×轮次预算；frontmatter 合法且代码块子命令与 CLI 注册表零漂移 | dry | 单测静态守卫（`skill_test.go`）+ grep 探针；v0.13.9 新增四条宿主规则后复核（章节标题、关键标记、四条规则在发布包与安装后的 SKILL.md 中均在） | ✅ | v0.13.9 |
 | J18 | 超时协作：宿主 Bash 超时 > brain --timeout，长 council 不被宿主先杀 | live | 真宿主跑长 council | ⚠️ 开发期实弹过，未做专项 | — |
 
 ## 事故登记（本表存在的理由）
