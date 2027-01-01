@@ -22,7 +22,8 @@ pub struct ChatResult {
     pub content: str,
     pub thinking: str,
     pub finish_reason: str,
-    pub usage: Option<Usage>,
+    pub incomplete: bool = false,
+    pub usage: Option<Usage> = .None,
 }
 
 // SSE 流收尾判定结果：成功 / 流内错误 / 缺 finish_reason 截断 / 空响应 / 行超限中断。
@@ -52,7 +53,6 @@ priv struct ParsedChunk {
     usage: Option<Usage>,
 }
 
-// 将流内 error 的字符串 code/type 归一为 HTTP 状态语义（对齐 Go 版 mapErrorCodeString）。
 priv fn map_error_code_string(s: str) -> u64 {
     let lower = std.text.ascii_lower_str(s.trim())
     match lower {
@@ -65,7 +65,6 @@ priv fn map_error_code_string(s: str) -> u64 {
     }
 }
 
-// 将流内 error 事件的 code/type 归一为 HTTP 状态码；无法解析时兜底 502。
 priv fn err_event_code(e: ParsedStreamError) -> u64 {
     if e.code_num is .Some(n) {
         if n >= 100i64 && n < 600i64 {
@@ -154,8 +153,6 @@ priv fn extract_stream_error(ev: view std.json.Value) -> Option<ParsedStreamErro
     })
 }
 
-// 解析单条 SSE data 负载：仅当包含 error / choices(非空) / usage 之一时视为有效块；
-// 空 JSON 对象（如 {} 或多行缩进中单独成行的嵌套对象）返回 None，留给后续片段拼接。
 priv fn parse_chunk(payload: str) -> Option<ParsedChunk> {
     let val: std.json.Value = try {
         std.json.Value.parse(payload)?
@@ -193,7 +190,6 @@ priv fn parse_chunk(payload: str) -> Option<ParsedChunk> {
                             if dv.get_view("content") is .Some(v) {
                                 content = v.as_str() ?? ""
                             }
-                            // 优先读取 reasoning_content（DeepSeek/one-api），否则回退 reasoning（OpenRouter）
                             let rc: str = if dv.get_view("reasoning_content") is .Some(v) {
                                 v.as_str() ?? ""
                             } else {
@@ -238,7 +234,6 @@ priv fn parse_chunk(payload: str) -> Option<ParsedChunk> {
     })
 }
 
-// 统计有效 UTF-8 字节串的 Unicode 标量数（对应 Go 版 len([]rune(...))）。
 priv fn count_utf8_chars(bytes: [u8]) -> u64 {
     let count: u64 = 0u64
     let i: u64 = 0u64
@@ -288,12 +283,10 @@ pub fn SseParser.is_stopped(p: SseParser) -> bool {
     p.saw_done || p.stream_error.is_some() || p.line_overflow
 }
 
-// 处理一行完整文本（不含 LF）：剥离首行 UTF-8 BOM 与行尾 CR，再按 WHATWG SSE 规则拼接解析。
 priv fn process_line(mut p: SseParser, raw_line: [u8], mut deltas: Vec<Delta>) {
     let start: u64 = 0u64
     if p.first_line {
         p.first_line = false
-        // 剥离代理可能注入的流首 UTF-8 BOM（EF BB BF），避免首块正文丢失。
         if raw_line.len >= 3u64 && raw_line[0u64] == 0xEFu8 && raw_line[1u64] == 0xBBu8 && raw_line[2u64] == 0xBFu8 {
             start = 3u64
         }
@@ -304,16 +297,13 @@ priv fn process_line(mut p: SseParser, raw_line: [u8], mut deltas: Vec<Delta>) {
     }
     let line = raw_line[start..end]
     if line.len == 0u64 {
-        // 空行是事件边界：未闭合的多行片段作废。
         p.fragment.clear()
         return
     }
     if line[0u64] == 58u8 {
-        // 网关 keep-alive 注释行（以 ':' 开头）。
         return
     }
     if !std.bytes.starts_with(line, "data:") {
-        // 兜底缓存前 4 KiB 非 SSE 行，用于识别 HTTP 200 下网关直出的普通 JSON 错误体。
         if !p.saw_sse_data && p.non_sse_buf.len() < MAX_NON_SSE_BYTES {
             p.non_sse_buf.push_bytes(line)
             p.non_sse_buf.push_byte(10u8)
@@ -332,7 +322,6 @@ priv fn process_line(mut p: SseParser, raw_line: [u8], mut deltas: Vec<Delta>) {
         std.Malformed { .. } => return,
     }
 
-    // 跨多行 data 事件按 LF 拼接；若已有 '{' 开头的片段，先拼接再解析，防止嵌套对象行被提前误派发。
     let payload: str = payload_str
     if p.fragment.len() > 0u64 {
         let frag_str = p.fragment.to_str() ?? ""
@@ -376,7 +365,6 @@ priv fn process_line(mut p: SseParser, raw_line: [u8], mut deltas: Vec<Delta>) {
     }
 }
 
-/// 增量喂入原始响应体字节分片，每遇到完整 LF 行立即解析并返回本批产出的增量。
 pub fn SseParser.feed_bytes(mut p: SseParser, chunk: [u8]) -> Vec<Delta> {
     let deltas: Vec<Delta> = []
     if p.is_stopped() || chunk.len == 0u64 {
@@ -404,8 +392,8 @@ pub fn SseParser.feed_bytes(mut p: SseParser, chunk: [u8]) -> Vec<Delta> {
     deltas
 }
 
-/// 在流结束（EOF 或 [DONE]）时刷出尾部未换行残留，并校验 finish_reason 完整性。
-pub fn SseParser.finish(mut p: SseParser, mut trailing_deltas: Vec<Delta>) -> StreamFinish {
+/// 在流结束（EOF 或 [DONE]）时刷出尾部未换行残留，并按 `allow_incomplete` 判定完整性。
+pub fn SseParser.finish(mut p: SseParser, allow_incomplete: bool, mut trailing_deltas: Vec<Delta>) -> StreamFinish {
     if p.line_overflow {
         return StreamFinish.Interrupted { detail: "stream interrupted: SSE line exceeds 1 MiB limit" }
     }
@@ -449,17 +437,28 @@ pub fn SseParser.finish(mut p: SseParser, mut trailing_deltas: Vec<Delta>) -> St
             detail: "stream produced no content (gateway misbehaving)",
         }
     }
-    // 严格要求以非空 finish_reason 收尾，防止中转站补发 [DONE] 掩盖截断（exit 5 / incomplete）。
     if p.finish_reason.len() == 0u64 {
-        let end = if p.saw_done { "done" } else { "eof" }
-        let chars = count_utf8_chars(p.content.view_of()) + count_utf8_chars(p.thinking.view_of())
-        return StreamFinish.Incomplete { end, chars }
+        if !allow_incomplete {
+            let end = if p.saw_done { "done" } else { "eof" }
+            let chars = count_utf8_chars(p.content.view_of()) + count_utf8_chars(p.thinking.view_of())
+            return StreamFinish.Incomplete { end, chars }
+        }
+        return StreamFinish.Ok {
+            result: ChatResult {
+                content: content_str,
+                thinking: thinking_str,
+                finish_reason: "",
+                incomplete: true,
+                usage: p.usage,
+            },
+        }
     }
     StreamFinish.Ok {
         result: ChatResult {
             content: content_str,
             thinking: thinking_str,
             finish_reason: p.finish_reason.clone(),
+            incomplete: false,
             usage: p.usage,
         },
     }

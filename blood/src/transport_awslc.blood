@@ -1,0 +1,221 @@
+namespace brain
+
+// 默认构建专用的 AWS-LC + Blood http.Client.Reactor 传输适配器。
+// 所有 http.* 与 tls.* 类型依赖均收敛在此文件，不渗透进共享配置/业务模块。
+
+const MAX_ERROR_BODY_BYTES: u64 = 1048576u64
+const READ_CHUNK_BYTES: u64 = 4096u64
+
+/// 按目标协议构造 http.Client.Reactor 配置：
+/// - HTTPS 目标强制 `allow_http: false`，杜绝任何明文连接或降级；
+/// - 仅显式 `http://127.0.0.1:PORT` 目标开启 `allow_http: true`；
+/// - 不挂载 http.Client.Redirects，确保绝不跟随重定向。
+pub fn reactor_config_for_target(target: BaseUrlTarget) -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: !target.is_https,
+        allow_private_ips: true,
+        max_idle_per_host: 0u64,
+        max_idle_total: 0u64,
+    }
+}
+
+priv fn classify_http_client_error(err: http.ClientError) -> TransportError {
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => {
+            TransportError.Timeout { detail: "" }
+        },
+        _ => {
+            let detail = err.describe()
+            TransportError.Network { detail: "network error: $detail" }
+        },
+    }
+}
+
+// 经由已提供的 http.Client 执行单次流式 POST（生产由 Client.Reactor 提供，单测可注入 Client.Stub）。
+pub fn stream_chat_via_http_client(
+    call: ChatCall,
+    mut streamed_out: bool,
+) -> TransportResult needs { http.Client, std.sys.Stdio } {
+    let url = call.base_url.clone()
+    url.push("/chat/completions")
+    let req_body = encode_chat_request(call.model, call.prompt)
+    let budget_ms = std.num.max(call.timeout_ms, 1u64)
+    let connect_ms = std.num.min(10_000u64, budget_ms)
+    let timeout_cfg = http.ClientTimeout {
+        connect_ms,
+        headers_ms: budget_ms,
+        total_ms: budget_ms,
+        idle_ms: budget_ms,
+    }
+
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post(url)
+            .with_json_body(req_body)
+            .with_bearer(call.api_key)?
+            .with_header("Accept", "text/event-stream")?
+            .with_header("User-Agent", call.user_agent)?
+            .with_timeout(timeout_cfg)
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => {
+            return TransportResult.Err {
+                err: TransportError.InvalidHeader { detail: "invalid HTTP header (check api_key)" },
+            }
+        },
+    }
+
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        e => return TransportResult.Err { err: classify_http_client_error(e) },
+    }
+
+    let (status, hdrs, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    // 非 2xx（含 3xx 重定向）一律不跟随，提取 Retry-After 与截断错误体返回给引擎判定。
+    if status < 200u16 || status >= 300u16 {
+        let retry_after_ms: u64 = if hdrs.get("retry-after") is .Some(ra) {
+            parse_retry_after_ms(ra)
+        } else {
+            0u64
+        }
+        let err_buf = std.bytes.Bytes.new()
+        loop {
+            let chunk_res: Option<http.ClientBodyChunk> = try {
+                let c = http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+                .Some(c)
+            } catch {
+                http.ClientError.Request { .. } => .None,
+                http.ClientError.Response { .. } => .None,
+            }
+            let .Some(c) = chunk_res else { break }
+            if c.data.len() > 0u64 {
+                let remaining = MAX_ERROR_BODY_BYTES - err_buf.len()
+                if remaining > 0u64 {
+                    let take = std.num.min(remaining, c.data.len())
+                    err_buf.push_bytes(c.data.view_of()[0u64..take])
+                }
+            }
+            if c.done || err_buf.len() >= MAX_ERROR_BODY_BYTES {
+                break
+            }
+        }
+        let body_text = truncate_utf8(bytes_to_valid_utf8_lossy(err_buf.view_of()), 400u64)
+        return TransportResult.Err {
+            err: TransportError.Status {
+                status: status.to_u64(),
+                body: body_text,
+                retry_after_ms,
+            },
+        }
+    }
+
+    let parser = SseParser.new()
+    let write_failed: Option<str> = .None
+    loop {
+        let c: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+        } catch {
+            e => return TransportResult.Err { err: classify_http_client_error(e) },
+        }
+        if c.data.len() > 0u64 {
+            let deltas = parser.feed_bytes(c.data.view_of())
+            if call.stream_stdout && write_failed.is_none() {
+                for d in deltas {
+                    if d.content.len() > 0u64 {
+                        try {
+                            std.sys.Stdio.write_out(d.content)?
+                            streamed_out = true
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                write_failed = .Some("failed writing streamed output to stdout")
+                                break
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        if c.done || parser.is_stopped() || write_failed.is_some() {
+            break
+        }
+    }
+
+    let trailing: Vec<Delta> = []
+    let outcome = parser.finish(call.allow_incomplete, mut trailing)
+    if call.stream_stdout && write_failed.is_none() {
+        for d in trailing {
+            if d.content.len() > 0u64 {
+                try {
+                    std.sys.Stdio.write_out(d.content)?
+                    streamed_out = true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        write_failed = .Some("failed writing streamed output to stdout")
+                        break
+                    },
+                }
+            }
+        }
+    }
+
+    if write_failed is .Some(detail) {
+        return TransportResult.Err { err: TransportError.StdoutWriteFailed { detail } }
+    }
+
+    match outcome {
+        StreamFinish.Ok { result } => TransportResult.Ok { result },
+        StreamFinish.StatusError { err } => {
+            TransportResult.Err {
+                err: TransportError.Status {
+                    status: err.status,
+                    body: err.body,
+                    retry_after_ms: 0u64,
+                },
+            }
+        },
+        StreamFinish.Incomplete { end, chars } => {
+            TransportResult.Err { err: TransportError.Incomplete { end, chars } }
+        },
+        StreamFinish.Empty { detail } => {
+            TransportResult.Err { err: TransportError.Network { detail } }
+        },
+        StreamFinish.Interrupted { detail } => {
+            TransportResult.Err { err: TransportError.Network { detail } }
+        },
+    }
+}
+
+// 生产 AWS-LC 传输层：每次调用按 allow_http 构造严格隔离的 http.Client.Reactor。
+pub layer TransportAwsLc: ChatTransport needs {
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult {
+        let target = BaseUrlTarget {
+            base_url: call.base_url.clone(),
+            is_https: !call.allow_http,
+        }
+        let cfg = reactor_config_for_target(target)
+        provide { http.Client.Reactor(cfg) } {
+            stream_chat_via_http_client(call, mut streamed_out)
+        }
+    }
+}
+
+// 单测桥接层：将已提供的 http.Client（如 http.Client.Stub）适配为 ChatTransport。
+pub layer TransportHttpClient: ChatTransport needs { http.Client, std.sys.Stdio } {
+    fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult {
+        stream_chat_via_http_client(call, mut streamed_out)
+    }
+}

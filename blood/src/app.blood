@@ -1,0 +1,238 @@
+namespace brain
+
+// 统一 CLI 业务编排层（AWS-LC 默认构建与 slim libcurl 构建共用此唯一实现）：
+// 负责参数校验、配置加载（YAML + 环境变量覆盖）、别名链展开、--dry-run、引擎调用与输出渲染。
+
+const DEFAULT_USER_AGENT: str = "brain/blood-0.0.30-exp"
+
+priv fn write_stdout_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// 早期互斥标志失败：对齐 Go 版 runAsk 前置 defer 的精简 --json 错误外壳。
+priv fn fail_early(json_out: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("brain: $message")
+    if json_out {
+        let e = make_code_error(code, message)
+        let out = encode_early_error_json(e)
+        out.push("\n")
+        let _ok = write_stdout_checked(out)
+    }
+    code
+}
+
+// 完整失败外壳：stderr 输出单行诊断，--json 时在 stdout 输出恒定单对象。
+priv fn fail_full(json_out: bool, requested: str, latency_ms: u64, err: ErrorInfo) -> u8 needs { std.sys.Stdio } {
+    let code = err.code
+    std.sys.Stdio.eprintln("brain: ${err.message}")
+    if json_out {
+        let out = encode_ask_json(AskJsonPayload {
+            requested_model: requested.clone(),
+            latency_ms,
+            error: .Some(err.clone()),
+        })
+        out.push("\n")
+        let _ok = write_stdout_checked(out)
+    }
+    code
+}
+
+priv fn run_ask(opts: AskOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ChatTransport } {
+    if opts.stream && opts.json_out {
+        return fail_early(opts.json_out, EXIT_USAGE, "--stream and --json are mutually exclusive")
+    }
+    if opts.dry_run && opts.stream {
+        return fail_early(opts.json_out, EXIT_USAGE, "--dry-run and --stream are mutually exclusive")
+    }
+    if opts.dry_run && opts.json_out {
+        return fail_early(
+            opts.json_out,
+            EXIT_USAGE,
+            "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+        )
+    }
+
+    // 加载 config.yaml + 环境变量覆盖（配置损坏或不可读按 exit 7 报告，对齐 Go 版）。
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            return fail_full(
+                opts.json_out,
+                "",
+                0u64,
+                make_code_error(EXIT_CONFIG_MISSING, "$message (fix config.yaml)"),
+            )
+        },
+    }
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln("brain: warning: $w")
+    }
+    let cfg = loaded.cfg
+
+    // 数值型 flag 范围校验（0..=86400；0 表示保留配置值）。
+    if opts.timeout < 0i64 || opts.timeout > MAX_TIMEOUT_SECS {
+        let msg = "--timeout must be an integer between 0 and $MAX_TIMEOUT_SECS (got ${opts.timeout})"
+        return fail_full(opts.json_out, "", 0u64, make_code_error(EXIT_USAGE, msg))
+    }
+    if opts.timeout > 0i64 {
+        cfg.timeout_seconds = opts.timeout
+    }
+
+    let target: BaseUrlTarget = try {
+        validate_and_normalize_base_url(cfg.base_url)?
+    } catch {
+        BaseUrlError.Missing => {
+            return fail_full(
+                opts.json_out,
+                "",
+                0u64,
+                make_code_error(
+                    EXIT_CONFIG_MISSING,
+                    "missing base_url; set base_url in config.yaml or BRAIN_BASE_URL",
+                ),
+            )
+        },
+        BaseUrlError.Disallowed { detail } => {
+            return fail_full(opts.json_out, "", 0u64, make_code_error(EXIT_USAGE, detail))
+        },
+    }
+
+    if cfg.api_key.len() == 0u64 {
+        return fail_full(
+            opts.json_out,
+            "",
+            0u64,
+            make_code_error(EXIT_CONFIG_MISSING, "missing api_key; set api_key in config.yaml or BRAIN_API_KEY"),
+        )
+    }
+
+    let requested = if opts.model.len() > 0u64 { opts.model.clone() } else { cfg.default_model.clone() }
+    if requested.len() == 0u64 {
+        return fail_full(
+            opts.json_out,
+            "",
+            0u64,
+            make_code_error(EXIT_CONFIG_MISSING, "no model specified; pass -m <model> or set default_model"),
+        )
+    }
+
+    let chain: Vec<str> = try {
+        resolve_model_chain(requested, cfg.aliases)?
+    } catch {
+        AliasError { message } => {
+            return fail_full(opts.json_out, requested, 0u64, make_code_error(EXIT_USAGE, message))
+        },
+    }
+
+    let prompt = std.text.join(opts.prompts, "\n\n")
+    if prompt.len() == 0u64 {
+        return fail_full(
+            opts.json_out,
+            requested,
+            0u64,
+            make_code_error(EXIT_USAGE, "no input: provide a PROMPT positional argument"),
+        )
+    }
+
+    // --dry-run 零网络请求，输出展开后的完整别名链与请求形状。
+    if opts.dry_run {
+        let out = encode_dry_run(requested, chain.view_of(), prompt)
+        out.push("\n")
+        if !write_stdout_checked(out) {
+            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            return EXIT_USAGE
+        }
+        return EXIT_OK
+    }
+
+    let user_agent = if cfg.user_agent.len() > 0u64 { cfg.user_agent.clone() } else { DEFAULT_USER_AGENT }
+    let budget_ms: u64 = cfg.timeout_seconds.to_u64() * 1000u64
+    let retry_max: u64 = cfg.retry_max.to_u64()
+
+    let timer = std.time.Timer.start()
+    let streamed_out: bool = false
+    let eng_req = EngineRequest {
+        base_url: target.base_url,
+        api_key: cfg.api_key,
+        user_agent,
+        prompt,
+        budget_ms,
+        retry_max,
+        allow_http: !target.is_https,
+        stream_stdout: opts.stream,
+        allow_incomplete: !cfg.require_finish_reason,
+    }
+    let outcome = ask_with_engine(eng_req, chain.view_of(), mut streamed_out)
+    let latency_ms = timer.elapsed_ms()
+
+    match outcome {
+        EngineOutcome.StdoutWriteFailed { detail } => {
+            std.sys.Stdio.eprintln("brain: $detail")
+            EXIT_USAGE
+        },
+        EngineOutcome.Err { err, attempted } => {
+            let info = transport_error_to_info(err, move attempted)
+            fail_full(opts.json_out, requested, latency_ms, info)
+        },
+        EngineOutcome.Ok { result, used_model, attempted: _ } => {
+            if result.content.len() == 0u64 {
+                std.sys.Stdio.eprintln("brain: warning: model returned empty content (finish_reason=${result.finish_reason})")
+            }
+            let write_ok: bool = true
+            if opts.stream {
+                if streamed_out && !result.content.ends_with("\n") {
+                    write_ok = write_stdout_checked("\n")
+                }
+            } else if opts.json_out {
+                let out = encode_ask_json(AskJsonPayload {
+                    content: result.content.clone(),
+                    thinking: result.thinking.clone(),
+                    model: used_model.clone(),
+                    requested_model: requested.clone(),
+                    usage: result.usage,
+                    latency_ms,
+                    finish_reason: result.finish_reason.clone(),
+                    error: .None,
+                })
+                out.push("\n")
+                write_ok = write_stdout_checked(out)
+            } else if result.content.len() > 0u64 {
+                write_ok = write_stdout_checked(ensure_single_newline(result.content))
+            }
+            if !write_ok {
+                std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+                return EXIT_USAGE
+            }
+            let failover_note = if chain.len() > 0u64 && used_model != chain[0u64] {
+                " (failed over)"
+            } else {
+                ""
+            }
+            std.sys.Stdio.eprintln("brain: ${latency_ms}ms | model $used_model$failover_note")
+            EXIT_OK
+        },
+    }
+}
+
+// 统一 CLI 入口函数：由 AWS-LC main.blood、slim main_slim.blood 与单元测试共同调用。
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ChatTransport } {
+    match parse_cli(args) {
+        CliAction.ShowRootHelp => {
+            if write_stdout_checked(root_help_text()) { EXIT_OK } else { EXIT_USAGE }
+        },
+        CliAction.ShowAskHelp => {
+            if write_stdout_checked(ask_help_text()) { EXIT_OK } else { EXIT_USAGE }
+        },
+        CliAction.ParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            EXIT_USAGE
+        },
+        CliAction.RunAsk { opts } => run_ask(opts),
+    }
+}

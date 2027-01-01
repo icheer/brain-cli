@@ -1,0 +1,162 @@
+namespace brain
+
+// 统一流式传输抽象（纯 Blood 定义，零 http/tls/libcurl 依赖）：
+// AWS-LC 构建通过 TransportAwsLc 实现，slim 构建通过 TransportCurl 实现，
+// 单测可注入 TransportHttpClient 或自定义桩层，彻底消除两套业务代码重复。
+
+@derive(std.Eq)
+pub struct ChatCall {
+    pub base_url: str,
+    pub api_key: str,
+    pub user_agent: str,
+    pub model: str,
+    pub prompt: str,
+    pub timeout_ms: u64,
+    pub allow_http: bool,
+    pub stream_stdout: bool,
+    pub allow_incomplete: bool,
+}
+
+@derive(std.Eq)
+pub enum TransportError {
+    Status { status: u64, body: str, retry_after_ms: u64 },
+    Incomplete { end: str, chars: u64 },
+    Timeout { detail: str },
+    Network { detail: str },
+    InvalidHeader { detail: str },
+    StdoutWriteFailed { detail: str },
+}
+
+@derive(std.Eq)
+pub enum TransportResult {
+    Ok { result: ChatResult },
+    Err { err: TransportError },
+}
+
+// 单次流式调用服务接口：由各构建的传输适配器提供具体 layer。
+pub service ChatTransport {
+    fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult
+}
+
+// 解析 Retry-After 响应头（支持非负整数秒；非法或空串返回 0）。
+pub fn parse_retry_after_ms(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        return 0u64
+    }
+    let parsed: Option<i64> = try {
+        let secs = std.num.parse_i64(trimmed)?
+        .Some(secs)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(secs) = parsed else {
+        return 0u64
+    }
+    if secs <= 0i64 {
+        return 0u64
+    }
+    // 上限钳制到 86400s，避免乘法溢出
+    let clamped = std.num.min(secs.to_u64(), 86400u64)
+    clamped * 1000u64
+}
+
+// 将字节切片容错转为有效 UTF-8 字符串，用于错误体展示。
+pub fn bytes_to_valid_utf8_lossy(bs: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => {
+            let out = std.bytes.Bytes.with_capacity(bs.len)
+            let i: u64 = 0u64
+            while i < bs.len {
+                let b = bs[i]
+                if b < 128u8 {
+                    out.push_byte(b)
+                }
+                i += 1u64
+            }
+            out.to_str() ?? ""
+        },
+    }
+}
+
+// 将 TransportError 转为可读诊断文案（供 stderr 与 --json error.message 使用）。
+pub fn transport_error_message(err: TransportError) -> str {
+    match err {
+        TransportError.Status { status, body, .. } => "gateway returned HTTP $status: $body",
+        TransportError.Incomplete { end, chars } => {
+            "stream ended without finish_reason ($end, $chars chars received) - the answer may be truncated; if your gateway never sends finish_reason, set require_finish_reason: false in config.yaml"
+        },
+        TransportError.Timeout { detail } => {
+            if detail.len() == 0u64 {
+                "request timeout"
+            } else {
+                "request timeout: $detail"
+            }
+        },
+        TransportError.Network { detail } => detail.clone(),
+        TransportError.InvalidHeader { detail } => detail.clone(),
+        TransportError.StdoutWriteFailed { detail } => detail.clone(),
+    }
+}
+
+// 将最终的 TransportError 归一为统一的 ErrorInfo（携带 attempted_models 与 upstream_status）。
+pub fn transport_error_to_info(err: TransportError, move attempted: Vec<str>) -> ErrorInfo {
+    match err {
+        TransportError.Status { status, body, .. } => {
+            classify_status_error(status, body, move attempted)
+        },
+        TransportError.Incomplete { end, chars } => {
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "incomplete",
+                message: transport_error_message(TransportError.Incomplete { end: end.clone(), chars }),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: move attempted,
+            }
+        },
+        TransportError.Timeout { detail } => {
+            ErrorInfo {
+                code: EXIT_TIMEOUT,
+                kind: "timeout",
+                message: transport_error_message(TransportError.Timeout { detail: detail.clone() }),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: move attempted,
+            }
+        },
+        TransportError.Network { detail } => {
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "network",
+                message: detail.clone(),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: move attempted,
+            }
+        },
+        TransportError.InvalidHeader { detail } => {
+            ErrorInfo {
+                code: EXIT_USAGE,
+                kind: "usage",
+                message: detail.clone(),
+                retryable: false,
+                upstream_status: 0u64,
+                attempted_models: [],
+            }
+        },
+        TransportError.StdoutWriteFailed { detail } => {
+            ErrorInfo {
+                code: EXIT_USAGE,
+                kind: "usage",
+                message: detail.clone(),
+                retryable: false,
+                upstream_status: 0u64,
+                attempted_models: [],
+            }
+        },
+    }
+}

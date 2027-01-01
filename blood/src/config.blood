@@ -1,0 +1,673 @@
+namespace brain
+
+// 默认整体超时 300 秒、上限 86400 秒、默认重试上限 2 次（与 Go 版 internal/config/config.go 对齐）。
+pub const DEFAULT_TIMEOUT_SECS: i64 = 300i64
+pub const MAX_TIMEOUT_SECS: i64 = 86400i64
+pub const DEFAULT_RETRY_MAX: i64 = 2i64
+const MAX_CONFIG_FILE_BYTES: u64 = 1048576u64
+
+// config.yaml aliases 段中的一个别名条目：真实模型 fallback 链 + 场景标注。
+@derive(std.Eq)
+pub struct Alias {
+    pub models: Vec<str> = [],
+    pub use_case: str = "",
+}
+
+// 与 Go 版 config.Config 对齐的运行时配置结构（默认值 < config.yaml < 环境变量 < CLI flags）。
+@derive(std.Eq)
+pub struct Config {
+    pub base_url: str = "",
+    pub api_key: str = "",
+    pub default_model: str = "",
+    pub timeout_seconds: i64 = DEFAULT_TIMEOUT_SECS,
+    pub retry_max: i64 = DEFAULT_RETRY_MAX,
+    pub user_agent: str = "",
+    pub require_finish_reason: bool = true,
+    pub aliases: Map<str, Alias> = Map.new(),
+}
+
+@derive(std.Eq)
+pub struct LoadedConfig {
+    pub cfg: Config,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Eq)
+pub struct ConfigLoadError {
+    pub message: str,
+}
+
+@derive(std.Eq)
+pub struct AliasError {
+    pub message: str,
+}
+
+// 校验并归一化后的网关目标，显式区分明文回环与 HTTPS。
+// 本模块仅依赖 std 与 yaml，不含任何 http/tls 传输依赖，供 AWS-LC 与 slim 构建共同复用。
+@derive(std.Eq)
+pub struct BaseUrlTarget {
+    pub base_url: str,
+    pub is_https: bool,
+}
+
+@derive(std.Eq)
+pub enum BaseUrlError {
+    Missing,
+    Disallowed { detail: str },
+}
+
+pub fn default_config() -> Config {
+    Config {
+        base_url: "",
+        api_key: "",
+        default_model: "",
+        timeout_seconds: DEFAULT_TIMEOUT_SECS,
+        retry_max: DEFAULT_RETRY_MAX,
+        user_agent: "",
+        require_finish_reason: true,
+        aliases: Map.new(),
+    }
+}
+
+// 按目标操作系统定位 config.yaml 路径（与 Go 版 os.UserConfigDir + brain/config.yaml 一致）：
+// 1. 优先 BRAIN_CONFIG；
+// 2. Windows: APPDATA/brain/config.yaml；
+// 3. macOS:   HOME/Library/Application Support/brain/config.yaml；
+// 4. Linux 等: XDG_CONFIG_HOME/brain/config.yaml，否则 HOME/.config/brain/config.yaml。
+pub fn resolve_config_path_for(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BRAIN_CONFIG") is .Some(p) {
+        if p.len() > 0u64 {
+            return .Some(p)
+        }
+    }
+    match os {
+        std.os.Os.Windows => {
+            if std.sys.Env.var("APPDATA") is .Some(appdata) {
+                if appdata.len() > 0u64 {
+                    return .Some(std.path.join(std.path.join(appdata, "brain"), "config.yaml"))
+                }
+            }
+            .None
+        },
+        std.os.Os.MacOs => {
+            if std.sys.Env.var("HOME") is .Some(home) {
+                if home.len() > 0u64 {
+                    let app_sup = std.path.join(std.path.join(home, "Library"), "Application Support")
+                    return .Some(std.path.join(std.path.join(app_sup, "brain"), "config.yaml"))
+                }
+            }
+            .None
+        },
+        std.os.Os.Linux | std.os.Os.Wasm => {
+            if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+                if xdg.len() > 0u64 {
+                    return .Some(std.path.join(std.path.join(xdg, "brain"), "config.yaml"))
+                }
+            }
+            if std.sys.Env.var("HOME") is .Some(home) {
+                if home.len() > 0u64 {
+                    let cfg_dir = std.path.join(std.path.join(home, ".config"), "brain")
+                    return .Some(std.path.join(cfg_dir, "config.yaml"))
+                }
+            }
+            .None
+        },
+    }
+}
+
+pub fn resolve_config_path() -> Option<str> needs { std.sys.Env } {
+    resolve_config_path_for(std.os.target())
+}
+
+// 将 POSIX 权限低 12 位格式化为 4 位八进制字符串（如 0644），供权限告警提示。
+priv fn format_octal_perm(perm: u16) -> str {
+    let p = perm & 0o7777u16
+    let d3 = ((p >> 9u16) & 7u16).to_u8() + 48u8
+    let d2 = ((p >> 6u16) & 7u16).to_u8() + 48u8
+    let d1 = ((p >> 3u16) & 7u16).to_u8() + 48u8
+    let d0 = (p & 7u16).to_u8() + 48u8
+    let bs = std.bytes.Bytes.with_capacity(4u64)
+    bs.push_byte(d3)
+    bs.push_byte(d2)
+    bs.push_byte(d1)
+    bs.push_byte(d0)
+    bs.to_str() ?? "0000"
+}
+
+priv fn yaml_str_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> fails { ConfigLoadError } {
+    let .Some(vid) = doc.get(map_id, key) else {
+        return .None
+    }
+    let resolved = doc.resolve(vid) ?? vid
+    if doc.is_null(resolved) {
+        return .Some("")
+    }
+    if doc.kind(resolved) != yaml.NodeKind.Scalar {
+        fail ConfigLoadError { message: "config.yaml field \"$key\" must be a string" }
+    }
+    let .Some(s) = doc.as_str(resolved) else {
+        fail ConfigLoadError { message: "config.yaml field \"$key\" must be valid UTF-8 string" }
+    }
+    .Some(s)
+}
+
+priv fn yaml_i64_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<i64> fails { ConfigLoadError } {
+    let .Some(vid) = doc.get(map_id, key) else {
+        return .None
+    }
+    let resolved = doc.resolve(vid) ?? vid
+    if doc.is_null(resolved) {
+        return .None
+    }
+    let .Some(n) = doc.as_i64(resolved) else {
+        fail ConfigLoadError { message: "config.yaml field \"$key\" must be an integer" }
+    }
+    .Some(n)
+}
+
+priv fn yaml_bool_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<bool> fails { ConfigLoadError } {
+    let .Some(vid) = doc.get(map_id, key) else {
+        return .None
+    }
+    let resolved = doc.resolve(vid) ?? vid
+    if doc.is_null(resolved) {
+        return .None
+    }
+    let .Some(b) = doc.as_bool(resolved) else {
+        fail ConfigLoadError { message: "config.yaml field \"$key\" must be a boolean" }
+    }
+    .Some(b)
+}
+
+// 解析 aliases 映射段：每个条目包含 models（字符串数组）与可选 use 标注。
+priv fn parse_aliases(doc: yaml.Doc, aliases_id: yaml.NodeId) -> Map<str, Alias> fails { ConfigLoadError } {
+    let out: Map<str, Alias> = Map.new()
+    let resolved = doc.resolve(aliases_id) ?? aliases_id
+    if doc.is_null(resolved) {
+        return out
+    }
+    if doc.kind(resolved) != yaml.NodeKind.Map {
+        fail ConfigLoadError { message: "config.yaml field \"aliases\" must be a mapping" }
+    }
+    let pairs = doc.pair_count(resolved)
+    let i: u64 = 0u64
+    while i < pairs {
+        let .Some(kid) = doc.at(resolved, i * 2u64) else { break }
+        let .Some(vid) = doc.at(resolved, i * 2u64 + 1u64) else { break }
+        let rk = doc.resolve(kid) ?? kid
+        let rv = doc.resolve(vid) ?? vid
+        let .Some(name) = doc.as_str(rk) else {
+            fail ConfigLoadError { message: "config.yaml aliases key must be a string" }
+        }
+        let alias = Alias {}
+        if !doc.is_null(rv) {
+            if doc.kind(rv) != yaml.NodeKind.Map {
+                fail ConfigLoadError { message: "config.yaml alias \"$name\" must be a mapping" }
+            }
+            if doc.get(rv, "use") is .Some(uid) {
+                let ru = doc.resolve(uid) ?? uid
+                if !doc.is_null(ru) {
+                    if doc.as_str(ru) is .Some(u) {
+                        alias.use_case = u
+                    }
+                }
+            }
+            if doc.get(rv, "models") is .Some(mid) {
+                let rm = doc.resolve(mid) ?? mid
+                if !doc.is_null(rm) {
+                    if doc.kind(rm) != yaml.NodeKind.Seq {
+                        fail ConfigLoadError { message: "config.yaml alias \"$name\".models must be a list" }
+                    }
+                    let count = doc.child_count(rm)
+                    let j: u64 = 0u64
+                    while j < count {
+                        if doc.at(rm, j) is .Some(elem_id) {
+                            let re = doc.resolve(elem_id) ?? elem_id
+                            let .Some(m) = doc.as_str(re) else {
+                                fail ConfigLoadError { message: "config.yaml alias \"$name\".models entries must be strings" }
+                            }
+                            alias.models.push(move m)
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+        }
+        out.insert(move name, move alias)
+        i += 1u64
+    }
+    out
+}
+
+// 从 YAML 字节串解析配置并覆盖到默认值之上；空文件/纯注释文件合法（保持默认值）。
+pub fn parse_config_yaml(data: [u8]) -> Config fails { ConfigLoadError } {
+    let cfg = default_config()
+    let doc: yaml.Doc = try {
+        yaml.Doc.parse(data)?
+    } catch {
+        e => {
+            fail ConfigLoadError { message: "YAML parse failed (line ${e.line}, col ${e.col}): ${e.msg}" }
+        },
+    }
+    let .Some(root_raw) = doc.root_id() else {
+        return cfg
+    }
+    let root = doc.resolve(root_raw) ?? root_raw
+    if doc.is_null(root) {
+        return cfg
+    }
+    if doc.kind(root) != yaml.NodeKind.Map {
+        fail ConfigLoadError { message: "YAML parse failed: root document must be a mapping" }
+    }
+    if yaml_str_field(doc, root, "base_url")? is .Some(v) {
+        cfg.base_url = v
+    }
+    if yaml_str_field(doc, root, "api_key")? is .Some(v) {
+        cfg.api_key = v
+    }
+    if yaml_str_field(doc, root, "default_model")? is .Some(v) {
+        cfg.default_model = v
+    }
+    if yaml_str_field(doc, root, "user_agent")? is .Some(v) {
+        cfg.user_agent = v
+    }
+    if yaml_i64_field(doc, root, "timeout_seconds")? is .Some(v) {
+        cfg.timeout_seconds = v
+    }
+    if yaml_i64_field(doc, root, "retry_max")? is .Some(v) {
+        cfg.retry_max = v
+    }
+    if yaml_bool_field(doc, root, "require_finish_reason")? is .Some(v) {
+        cfg.require_finish_reason = v
+    }
+    if doc.get(root, "aliases") is .Some(aid) {
+        cfg.aliases = parse_aliases(doc, aid)?
+    }
+    cfg
+}
+
+// 按「代码默认值 < config.yaml < 环境变量」加载配置：
+// - 配置文件不存在不算错误（保留纯环境变量测试可直接运行）；
+// - 配置文件存在但不可读/损坏时返回 ConfigLoadError（由上层映射 exit 7）；
+// - 权限非 0600 时仅输出告警，不阻断执行。
+pub fn load_config() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigLoadError } {
+    let cfg = default_config()
+    let warnings: Vec<str> = []
+
+    if resolve_config_path() is .Some(path) {
+        let read_res: Option<std.bytes.Bytes> = try {
+            let bs = std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_FILE_BYTES)?
+            .Some(move bs)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+            std.sys.IoError { path: err_path, .. } => {
+                fail ConfigLoadError { message: "failed to read config file $err_path" }
+            },
+        }
+        if read_res is .Some(bs) {
+            cfg = parse_config_yaml(bs.view_of())?
+            // 权限检查：非 Windows 平台下含密钥的 config.yaml 建议保持 0600（与 Go 版一致，仅告警不失败）
+            if std.os.target() != std.os.Os.Windows {
+                let st_opt: Option<std.sys.Stat> = try {
+                    let st = std.sys.Fs.stat(path)?
+                    .Some(st)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if st_opt is .Some(st) {
+                    if st.mode != 0u16 {
+                        let perm = st.mode & 0o777u16
+                        if perm != 0o600u16 {
+                            let oct = format_octal_perm(perm)
+                            warnings.push("config.yaml permission is $oct (should be 0600); fix: chmod 600 $path")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 环境变量覆盖（不引入自定义 CA 环境变量；require_finish_reason 无环境变量覆盖，与 Go 版一致）
+    if std.sys.Env.var("BRAIN_BASE_URL") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.base_url = v
+        }
+    }
+    if std.sys.Env.var("BRAIN_API_KEY") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.api_key = v
+        }
+    }
+    if std.sys.Env.var("BRAIN_DEFAULT_MODEL") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.default_model = v
+        }
+    }
+    if std.sys.Env.var("BRAIN_USER_AGENT") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.user_agent = v
+        }
+    }
+    if std.sys.Env.var("BRAIN_TIMEOUT") is .Some(v) {
+        if v.len() > 0u64 {
+            let n: i64 = try {
+                std.num.parse_i64(v)?
+            } catch {
+                std.Malformed { .. } => {
+                    fail ConfigLoadError { message: "BRAIN_TIMEOUT should be seconds (got \"$v\")" }
+                },
+                std.Overflow { .. } => {
+                    fail ConfigLoadError { message: "BRAIN_TIMEOUT out of range (got \"$v\")" }
+                },
+            }
+            cfg.timeout_seconds = n
+        }
+    }
+
+    // 字段缺失/非法时回退安全默认值（与 Go 版 config.go 一致）
+    if cfg.timeout_seconds <= 0i64 {
+        cfg.timeout_seconds = DEFAULT_TIMEOUT_SECS
+    }
+    if cfg.retry_max < 0i64 {
+        cfg.retry_max = 0i64
+    }
+
+    LoadedConfig { cfg, warnings }
+}
+
+// 展开 -m / default_model 为尝试链：命中别名则返回其 models 顺序链，否则按字面模型 ID 返回单元素链。
+pub fn resolve_model_chain(name: str, aliases: Map<str, Alias>) -> Vec<str> fails { AliasError } {
+    if aliases.get_view(name) is .Some(alias) {
+        if alias.models.len() == 0u64 {
+            fail AliasError { message: "alias \"$name\" in config.yaml has an empty models list" }
+        }
+        let out: Vec<str> = []
+        let i: u64 = 0u64
+        while i < alias.models.len() {
+            out.push(alias.models[i].clone())
+            i += 1u64
+        }
+        return out
+    }
+    [name.clone()]
+}
+
+// ── 严格 URL 校验与 OpenAI 版本段归一化（纯 Blood 实现，两种构建共用，不依赖假桩）──
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let end: u64 = bs.len
+    while end > 0u64 && bs[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn is_ascii_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_port_bytes(bs: [u8]) -> Option<u16> {
+    if bs.len == 0u64 || bs.len > 5u64 || !is_ascii_digits(bs) {
+        return .None
+    }
+    let port: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        port = port * 10u64 + (bs[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    if port == 0u64 || port > 65535u64 {
+        return .None
+    }
+    .Some(port.to_u16())
+}
+
+// 校验 HTTPS 主机名：允许合法 DNS 主机名（含 localhost）、IPv4 或方括号 IPv6 字面量。
+priv fn is_valid_https_host(host: [u8]) -> bool {
+    if host.len == 0u64 || host.len > 253u64 {
+        return false
+    }
+    // 方括号包裹的 IPv6 字面量，例如 [::1]
+    if host[0u64] == 91u8 {
+        if host.len < 4u64 || host[host.len - 1u64] != 93u8 {
+            return false
+        }
+        let inner = host[1u64..host.len - 1u64]
+        let has_colon: bool = false
+        let i: u64 = 0u64
+        while i < inner.len {
+            let b = inner[i]
+            let is_hex = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 70u8)
+                || (b >= 97u8 && b <= 102u8)
+            if b == 58u8 {
+                has_colon = true
+            } else if !is_hex && b != 46u8 {
+                return false
+            }
+            i += 1u64
+        }
+        return has_colon
+    }
+    if host[0u64] == 46u8 || host[host.len - 1u64] == 46u8 {
+        return false
+    }
+    let label_count: u64 = 0u64
+    let all_numeric_labels: bool = true
+    let ipv4_valid: bool = true
+    let pos: u64 = 0u64
+    while pos < host.len {
+        let dot = std.bytes.find_byte(host, pos, host.len, 46u8)
+        let label = host[pos..dot]
+        if label.len == 0u64 || label.len > 63u64 {
+            return false
+        }
+        if label[0u64] == 45u8 || label[label.len - 1u64] == 45u8 {
+            return false
+        }
+        let label_digits: bool = true
+        let octet: u64 = 0u64
+        let j: u64 = 0u64
+        while j < label.len {
+            let b = label[j]
+            let is_digit = b >= 48u8 && b <= 57u8
+            let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if !is_digit && !is_alpha && b != 45u8 {
+                return false
+            }
+            if is_digit {
+                if octet <= 255u64 {
+                    octet = octet * 10u64 + (b - 48u8).to_u64()
+                }
+            } else {
+                label_digits = false
+            }
+            j += 1u64
+        }
+        if !label_digits {
+            all_numeric_labels = false
+        } else if label.len > 3u64 || octet > 255u64 {
+            ipv4_valid = false
+        }
+        label_count += 1u64
+        if dot < host.len {
+            pos = dot + 1u64
+        } else {
+            pos = host.len
+        }
+    }
+    if all_numeric_labels {
+        return label_count == 4u64 && ipv4_valid
+    }
+    true
+}
+
+priv fn is_valid_https_authority(auth: [u8]) -> bool {
+    if auth.len == 0u64 {
+        return false
+    }
+    if auth[0u64] == 91u8 {
+        let close = std.bytes.find_byte(auth, 0u64, auth.len, 93u8)
+        if close >= auth.len {
+            return false
+        }
+        let host = auth[0u64..close + 1u64]
+        if !is_valid_https_host(host) {
+            return false
+        }
+        if close + 1u64 == auth.len {
+            return true
+        }
+        if auth[close + 1u64] != 58u8 {
+            return false
+        }
+        return parse_port_bytes(auth[close + 2u64..]).is_some()
+    }
+    let colon = std.bytes.find_byte(auth, 0u64, auth.len, 58u8)
+    if colon < auth.len {
+        let host = auth[0u64..colon]
+        let port = auth[colon + 1u64..]
+        if std.bytes.find_byte(port, 0u64, port.len, 58u8) < port.len {
+            return false
+        }
+        return is_valid_https_host(host) && parse_port_bytes(port).is_some()
+    }
+    is_valid_https_host(auth)
+}
+
+// 校验路径前缀字符集（RFC 3986 pchar / '/'，禁止非 ASCII、引号、尖括号与空白）。
+priv fn is_valid_url_path(path: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < path.len {
+        let b = path[i]
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// 判断 base_url 是否已含 OpenAI 兼容版本段（/v<数字> 或 /v<数字>beta/openai）。
+priv fn has_openai_version_suffix(base: str) -> bool {
+    let bs: [u8] = base
+    let n: u64 = bs.len
+    if base.ends_with("beta/openai") {
+        let prefix_len = n - 11u64
+        let slash = prefix_len
+        while slash > 0u64 && bs[slash - 1u64] != 47u8 {
+            slash -= 1u64
+        }
+        if slash > 0u64 && prefix_len >= slash + 2u64 && bs[slash] == 118u8 {
+            if is_ascii_digits(bs[slash + 1u64..prefix_len]) {
+                return true
+            }
+        }
+    }
+    let slash = n
+    while slash > 0u64 && bs[slash - 1u64] != 47u8 {
+        slash -= 1u64
+    }
+    if slash > 0u64 && n >= slash + 2u64 && bs[slash] == 118u8 {
+        if is_ascii_digits(bs[slash + 1u64..n]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_v1_if_needed(trimmed: str) -> str {
+    if has_openai_version_suffix(trimmed) {
+        trimmed
+    } else {
+        let out = trimmed.clone()
+        out.push("/v1")
+        out
+    }
+}
+
+/// 校验并归一化 base_url（纯 Blood 真实校验，两种构建共用）：
+/// - 明文 HTTP 仅允许显式本机回环 `http://127.0.0.1:PORT[/prefix]`；
+/// - HTTPS 允许 `https://<有效主机>[:PORT][/prefix]`；
+/// - 禁止 URL 凭据（@）、查询串（?）、fragment（#）、空白、反斜杠与非法路径字符；
+/// - 末尾未带 `/v<数字>` 或 `/v<数字>beta/openai` 时自动补全 `/v1`。
+pub fn validate_and_normalize_base_url(raw: str) -> BaseUrlTarget fails { BaseUrlError } {
+    let trimmed = trim_trailing_slashes(raw.trim())
+    if trimmed.len() == 0u64 {
+        fail BaseUrlError.Missing
+    }
+    let bs: [u8] = trimmed
+    let n: u64 = bs.len
+    let k: u64 = 0u64
+    while k < n {
+        let b = bs[k]
+        if b <= 32u8 || b >= 127u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            fail BaseUrlError.Disallowed {
+                detail: "base_url must not contain credentials, query, fragment, or whitespace",
+            }
+        }
+        k += 1u64
+    }
+
+    if trimmed.starts_with("http://") {
+        let prefix = "http://127.0.0.1:"
+        if !trimmed.starts_with(prefix) {
+            fail BaseUrlError.Disallowed {
+                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT; use https:// for other hosts",
+            }
+        }
+        let p0: u64 = prefix.len()
+        let slash = std.bytes.find_byte(bs, p0, n, 47u8)
+        let port_slice = bs[p0..slash]
+        if parse_port_bytes(port_slice).is_none() {
+            fail BaseUrlError.Disallowed {
+                detail: "base_url must specify a valid port in http://127.0.0.1:PORT",
+            }
+        }
+        if slash < n && !is_valid_url_path(bs[slash..n]) {
+            fail BaseUrlError.Disallowed {
+                detail: "base_url contains invalid path characters",
+            }
+        }
+        return BaseUrlTarget {
+            base_url: append_v1_if_needed(trimmed),
+            is_https: false,
+        }
+    }
+
+    if trimmed.starts_with("https://") {
+        let auth_start: u64 = 8u64
+        let slash = std.bytes.find_byte(bs, auth_start, n, 47u8)
+        let auth = bs[auth_start..slash]
+        if !is_valid_https_authority(auth) {
+            fail BaseUrlError.Disallowed {
+                detail: "base_url https:// must have a valid host and optional :PORT",
+            }
+        }
+        if slash < n && !is_valid_url_path(bs[slash..n]) {
+            fail BaseUrlError.Disallowed {
+                detail: "base_url contains invalid path characters",
+            }
+        }
+        return BaseUrlTarget {
+            base_url: append_v1_if_needed(trimmed),
+            is_https: true,
+        }
+    }
+
+    fail BaseUrlError.Disallowed {
+        detail: "base_url must be https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]",
+    }
+}

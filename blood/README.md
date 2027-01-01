@@ -4,9 +4,10 @@
 
 ## 当前边界
 
-- 支持单次文本 `ask`、`-m/--model`、`--timeout` 和互斥的 `--json`、`--stream`、`--dry-run`。通过环境变量 `BRAIN_BASE_URL`、`BRAIN_API_KEY`、`BRAIN_DEFAULT_MODEL` 配置。只使用测试网关、测试数据和临时凭据。
-- 测试端点支持 HTTPS（AWS-LC，TLS 1.3），使用系统信任根且不跟随重定向。明文只接受显式的 `http://127.0.0.1:端口`。允许访问私网测试网关，请自行指定可信的测试地址。
-- 尚未接入 YAML、stdin、附件、别名、故障转移、重试、心跳和中断恢复。其他命令及正式安装升级路径继续使用 Go 版。
+- 支持文本 `ask`、`-m/--model`、`--timeout` 和互斥的 `--json`、`--stream`、`--dry-run`。两种构建共用 YAML 配置、别名、重试和故障转移逻辑。优先读取 `BRAIN_CONFIG` 指定的配置文件，否则读取系统用户配置目录下的 `brain/config.yaml`。环境变量覆盖文件，命令行参数优先。
+- **仅用临时配置和测试凭据**。启动时会查找现有 Go 版配置，试用时请显式指定测试文件。明文只允许 `http://127.0.0.1:端口`。HTTPS 使用系统信任根，不跟随重定向。
+- 默认构建采用 Blood HTTP 与 AWS-LC。精简构建通过 C 接口复用 libcurl 或 Windows WinHTTP，具体要求及六平台结果见[体积与依赖](docs/size.md)。
+- 尚未接入 stdin、附件、心跳和中断恢复。其他命令及正式安装升级路径继续使用 Go 版。
 - 使用 [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) 的实验工具链。上游尚未保证向后兼容，且明确警告 TLS 和加密绑定未经审计。请勿用于生产。
 
 ## 构建和验收
@@ -17,6 +18,10 @@
 
 ```sh
 ./blood/verify.sh
+# 同时验证 Linux amd64 精简版，需 libcurl 开发头文件和运行库
+BRAIN_TEST_SLIM=1 ./blood/verify.sh
+# 已准备交叉编译 SDK 时可运行
+./blood/tools/cross.sh
 ```
 
 脚本检查 Blood 源码、运行单测、构建两个 CLI，然后用同一个本机假网关分别调用它们。产物放在 `blood/bin/`，不会覆盖已安装的 brain。只构建 Blood 版可在本目录执行以下命令。
@@ -33,18 +38,25 @@ mkdir -p bin
 只用测试占位值。下面的干跑只展示消息，不发送请求。
 
 ```sh
-BRAIN_BASE_URL=http://127.0.0.1:8080 BRAIN_API_KEY=test-only \
+tmp=$(mktemp -d)
+touch "$tmp/config.yaml"
+chmod 600 "$tmp/config.yaml"
+BRAIN_CONFIG="$tmp/config.yaml" BRAIN_BASE_URL=http://127.0.0.1:8080 BRAIN_API_KEY=test-only \
   ./bin/brain ask -m vendor/test --dry-run '你好'
+rm -f "$tmp/config.yaml"
+rmdir "$tmp"
 ```
 
 ## 黑盒验收
 
-[测试程序](tests/contract.py) 用临时 HOME 和空白凭据环境启动 CLI，注入假密钥和本机随机端口，Go 版通过临时配置关闭重试。请求按路径、头和解析后的 JSON 比较。响应按退出码、正文换行和 JSON 比较，耗时只校验类型和范围，错误消息只检查非空。两版都不能输出测试密钥。
+[测试程序](tests/contract.py) 用临时 HOME 和空白凭据环境启动 CLI，注入假密钥和本机随机端口，两版均通过临时配置关闭重试。请求按路径、头和解析后的 JSON 比较。响应按退出码、正文换行和 JSON 比较，耗时只校验类型和范围，错误消息只检查非空。两版都不能输出测试密钥。
 
 - 17 种 SSE 正例，包括 BOM、CRLF、无空行、多行嵌套对象和末事件直接 EOF。假网关按 7 字节发送 HTTP 分块。
 - 首段输出交付后才允许网关发送结束块。缺少 finish_reason 时，默认输出丢弃半截正文，流式输出保留已经交付的部分。
 - 测试鉴权失败、限流、上游错误、流内错误、超时，以及参数错误和干跑零请求。在 Linux 下另用 /dev/full 检查 stdout 写失败时的退出码。
 - 单独复跑某项可在本目录执行 `python3 tests/contract.py bin/brain-go bin/brain Contract.test_incremental`。当前脚本依赖可监听管道的 POSIX 环境。
+
+[故障转移测试](tests/fallback.py) 另行开启重试并记录每次请求的真实模型、路径和鉴权头。逐项对照配置覆盖、错误 YAML、404 切换、500 退避、429 超预算、鉴权中止和流式输出后禁止重放。
 
 ## TLS 1.3 验收
 

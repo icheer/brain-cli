@@ -65,13 +65,20 @@ pub fn encode_chat_request(model: str, prompt: str) -> str {
     out.to_str() ?? ""
 }
 
-// 序列化 --dry-run 单行 JSON（与 Go 版 dryRunOut 核对字段一致，零网络请求）。
-pub fn encode_dry_run(model: str, prompt: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(prompt.len() + model.len() + 128u64)
+// 序列化 --dry-run 单行 JSON（输出展开后的完整别名链 chain，零网络请求）。
+pub fn encode_dry_run(requested_model: str, chain: [str], prompt: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prompt.len() + requested_model.len() + 128u64)
     out.push_str("{\"requested_model\":")
-    std.json.push_str(mut out, model)
+    std.json.push_str(mut out, requested_model)
     out.push_str(",\"chain\":[")
-    std.json.push_str(mut out, model)
+    let i: u64 = 0u64
+    while i < chain.len {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, chain[i])
+        i += 1u64
+    }
     out.push_str("],\"text_bytes\":")
     out.push_u64(prompt.len())
     out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")

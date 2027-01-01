@@ -1,6 +1,6 @@
 namespace brain
 
-// ask 子命令的解析结果（阶段 1-2 仅开放声明范围内的标志，其余显式报错）。
+// ask 子命令的解析结果（与 Go 版一致：不设 --config，配置路径通过 BRAIN_CONFIG 或默认用户配置目录）。
 @derive(std.Eq)
 pub struct AskOpts {
     pub model: str = "",
@@ -21,12 +21,12 @@ pub enum CliAction {
 
 // 根帮助文案：明确标注实验版、blood 0.0.30 与仅限测试数据使用。
 pub fn root_help_text() -> str {
-    "brain (experimental / blood 0.0.30, test data only) - OpenAI-compatible LLM CLI\n\nNotice:\n  Experimental Blood 0.0.30 build for local/test gateways and test data only.\n  Do not use real production API keys or sensitive data.\n\nUsage:\n  brain ask [-m MODEL] [--json|--stream|--dry-run] [--timeout N] PROMPT\n\nEnvironment:\n  BRAIN_BASE_URL       https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]\n  BRAIN_API_KEY        Bearer token (test key only)\n  BRAIN_DEFAULT_MODEL  Default model ID when -m is omitted\n"
+    "brain (experimental / blood 0.0.30, test data only) - OpenAI-compatible LLM CLI\n\nNotice:\n  Experimental Blood 0.0.30 build for local/test gateways and test data only.\n  Do not use real production API keys or sensitive data.\n\nUsage:\n  brain ask [-m MODEL] [--json|--stream|--dry-run] [--timeout N] PROMPT\n\nConfiguration:\n  BRAIN_CONFIG         Path to config.yaml (default: brain/config.yaml under the user config directory)\n  BRAIN_BASE_URL       https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]\n  BRAIN_API_KEY        Bearer token (test key only)\n  BRAIN_DEFAULT_MODEL  Default model or alias when -m is omitted\n  BRAIN_TIMEOUT        Overall timeout in seconds (overrides config.yaml)\n"
 }
 
 // ask 子命令帮助文案：同样显式声明实验版/blood 0.0.30/仅测试数据及支持标志范围。
 pub fn ask_help_text() -> str {
-    "brain ask (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain ask [-m MODEL] [--json|--stream|--dry-run] [--timeout N] PROMPT\n\nFlags:\n  -m, --model MODEL    model ID (defaults to BRAIN_DEFAULT_MODEL)\n  --json               single-line JSON output\n  --stream             stream content deltas to stdout incrementally\n  --dry-run            print assembled request shape as single-line JSON (zero network)\n  --timeout N          timeout in seconds (0-86400; default 300)\n  -h, --help           help for ask\n"
+    "brain ask (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain ask [-m MODEL] [--json|--stream|--dry-run] [--timeout N] PROMPT\n\nFlags:\n  -m, --model MODEL    model alias or literal model ID (defaults to default_model)\n  --json               single-line JSON output\n  --stream             stream content deltas to stdout incrementally\n  --dry-run            print assembled request shape as single-line JSON (zero network)\n  --timeout N          overall timeout in seconds incl. retries/failover (0-86400; default 300)\n  -h, --help           help for ask\n"
 }
 
 priv fn parse_timeout_i64(raw: str) -> Option<i64> {
