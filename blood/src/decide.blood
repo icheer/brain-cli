@@ -1,0 +1,832 @@
+namespace brain
+
+// brain decide 子命令完整实现（M12，TypeSafe wire POST {base}/v1/systemone）：
+// - 统一对外入口：pub fn run_decide_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport }
+// - 严格对齐 DESIGN.md 第 0 节 / 3.6 与 Go 版 cmd/decide.go + internal/decide/decide.go：
+//   * state = 位置参数 + -f 多文件 + 管道 stdin（ask 同款 XML 区隔与保留标签转义、有界读取）
+//   * questions = -Q <json|@file>（原键序保真）+ --noul <id>=<指令>（首 = 切分），ID 冲突 exit 1
+//   * extras = --extra-body / --extra-headers（保留字拒绝 + CRLF 注入校验）
+//   * 同模型重试（429/5xx/网络，总预算内），不做跨模型故障转移
+//   * 默认 stdout = 紧凑单行 answers JSON；--json = 恒定单对象外壳；--dry-run = 单行请求形状零网络
+//   * 退出码 0/1/2/3/4/5/6/7 与 stdout 写失败裁决（exit 1）
+
+@derive(std.Eq)
+priv struct DecideOpts {
+    model: str = "",
+    questions: Vec<str> = [],
+    nouls: Vec<str> = [],
+    files: Vec<str> = [],
+    timeout: i64 = 0i64,
+    max_input_bytes: i64 = 0i64,
+    quiet: bool = false,
+    json_out: bool = false,
+    dry_run: bool = false,
+    extra_body: Vec<str> = [],
+    extra_headers: Vec<str> = [],
+    prompts: Vec<str> = [],
+}
+
+@derive(std.Eq)
+priv enum DecideCliAction {
+    ShowHelp,
+    Run { opts: DecideOpts },
+    ParseError { message: str },
+}
+
+@derive(std.Eq)
+priv enum DecideCallOutcome {
+    Ok { res: DecideResponse },
+    Err { err: TransportError, retryable_override: Option<bool> = .None },
+}
+
+priv fn decide_help_text() -> str {
+    "brain decide - decision primitive: System One typed judgments (yes/no, choice, score)\n\nUsage:\n  brain decide [state] [-Q <json|@file>] [--noul <id>=<instruction>] [flags]\n\nFlags:\n  -m, --model MODEL         decision model ID or alias (defaults to decide.model; never falls back to default_model)\n  -Q, --questions SPEC      questions JSON object (inline or @file, repeatable, preserves key order)\n      --noul ID=INSTR       yes/no question shorthand (repeatable, split on first =)\n  -f, --file PATH           state attachment file (repeatable, assembled into <attachment> XML)\n      --timeout N           timeout in seconds (0-86400; defaults to timeout_seconds)\n      --max-input-bytes N   input text size limit in bytes (0-1073741824; overrides config)\n  -q, --quiet               silence timing line on stderr (warnings and errors stay)\n      --json                constant single-object envelope output\n      --dry-run             print final request shape as single-line JSON (zero network)\n      --extra-body SPEC     extra request-body JSON object (inline or @file; reserved: state/questions/model)\n      --extra-headers SPEC  extra HTTP headers JSON object (inline or @file; reserved: Authorization/Content-Type/Accept)\n  -h, --help                help for decide\n"
+}
+
+priv fn decide_parse_i64(raw: str) -> Option<i64> {
+    try {
+        let v = std.num.parse_i64(raw)?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn decide_parse_bool_suffix(raw: str) -> Option<bool> {
+    if raw == "true" || raw == "1" {
+        .Some(true)
+    } else if raw == "false" || raw == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+// 解析 decide 子命令之后的参数列表（不含 "decide" 本身）。
+priv fn decide_parse_args(args: [str]) -> DecideCliAction {
+    let opts = DecideOpts {}
+    let i: u64 = 0u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            opts.prompts.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            end_of_flags = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            return DecideCliAction.ShowHelp
+        }
+        if arg == "-q" || arg == "--quiet" {
+            opts.quiet = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--quiet=") {
+            let .Some(b) = decide_parse_bool_suffix(arg[8u64..].clone()) else {
+                return DecideCliAction.ParseError { message: "invalid boolean value for --quiet: $arg" }
+            }
+            opts.quiet = b
+            i += 1u64
+            continue
+        }
+        if arg == "--json" {
+            opts.json_out = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--json=") {
+            let .Some(b) = decide_parse_bool_suffix(arg[7u64..].clone()) else {
+                return DecideCliAction.ParseError { message: "invalid boolean value for --json: $arg" }
+            }
+            opts.json_out = b
+            i += 1u64
+            continue
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--dry-run=") {
+            let .Some(b) = decide_parse_bool_suffix(arg[10u64..].clone()) else {
+                return DecideCliAction.ParseError { message: "invalid boolean value for --dry-run: $arg" }
+            }
+            opts.dry_run = b
+            i += 1u64
+            continue
+        }
+        if arg == "-m" || arg == "--model" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.model = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--model=") {
+            opts.model = arg[8u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-m=") {
+            opts.model = arg[3u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "-Q" || arg == "--questions" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.questions.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--questions=") {
+            opts.questions.push(arg[12u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-Q=") {
+            opts.questions.push(arg[3u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--noul" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: --noul" }
+            }
+            opts.nouls.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--noul=") {
+            opts.nouls.push(arg[7u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "-f" || arg == "--file" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.files.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--file=") {
+            opts.files.push(arg[7u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-f=") {
+            opts.files.push(arg[3u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--extra-body" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: --extra-body" }
+            }
+            opts.extra_body.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--extra-body=") {
+            opts.extra_body.push(arg[13u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--extra-headers" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: --extra-headers" }
+            }
+            opts.extra_headers.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--extra-headers=") {
+            opts.extra_headers.push(arg[16u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--timeout" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: --timeout" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = decide_parse_i64(raw) else {
+                return DecideCliAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--timeout=") {
+            let raw = arg[10u64..].clone()
+            let .Some(v) = decide_parse_i64(raw) else {
+                return DecideCliAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 1u64
+            continue
+        }
+        if arg == "--max-input-bytes" {
+            if i + 1u64 >= args.len {
+                return DecideCliAction.ParseError { message: "flag needs an argument: --max-input-bytes" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = decide_parse_i64(raw) else {
+                return DecideCliAction.ParseError { message: "invalid argument \"$raw\" for \"--max-input-bytes\" flag" }
+            }
+            opts.max_input_bytes = v
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--max-input-bytes=") {
+            let raw = arg[18u64..].clone()
+            let .Some(v) = decide_parse_i64(raw) else {
+                return DecideCliAction.ParseError { message: "invalid argument \"$raw\" for \"--max-input-bytes\" flag" }
+            }
+            opts.max_input_bytes = v
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            return DecideCliAction.ParseError { message: "unknown flag: $arg" }
+        }
+        opts.prompts.push(arg.clone())
+        i += 1u64
+    }
+    DecideCliAction.Run { opts }
+}
+
+// ── 输出与失败收口 ──
+
+priv fn decide_write_stdout_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn decide_fail(
+    json_out: bool,
+    requested: str,
+    model: str,
+    latency_ms: u64,
+    err: ErrorInfo,
+) -> u8 needs { std.sys.Stdio } {
+    let code = err.code
+    std.sys.Stdio.eprintln("brain: ${err.message}")
+    if json_out {
+        let out = decide_encode_json_envelope(DecideJsonPayload {
+            requested_model: requested.clone(),
+            model: model.clone(),
+            latency_ms,
+            error: .Some(err.clone()),
+        })
+        out.push("\n")
+        let _ok = decide_write_stdout_checked(out)
+    }
+    code
+}
+
+// ── RawTransport 调用与同模型重试（总预算内，不跨模型故障转移）──
+
+priv fn decide_is_retryable(err: TransportError, retryable_override: Option<bool>) -> bool {
+    if retryable_override is .Some(v) {
+        return v
+    }
+    match err {
+        TransportError.Status { status, .. } => status == 429u64 || status >= 500u64,
+        TransportError.Network { .. } => true,
+        TransportError.Incomplete { .. } => true,
+        TransportError.Timeout { .. } => false,
+        TransportError.InvalidHeader { .. } => false,
+        TransportError.StdoutWriteFailed { .. } => false,
+    }
+}
+
+priv fn decide_post_once(
+    url: str,
+    headers: str,
+    body: [u8],
+    timeout_ms: u64,
+) -> DecideCallOutcome needs { RawTransport } {
+    let body_vec = body.to_vec()
+    let req = RawRequest {
+        url: url.clone(),
+        method: "POST",
+        headers: headers.clone(),
+        body: move body_vec,
+        timeout_ms: std.num.max(timeout_ms, 1u64),
+        // 请求 limit+1 字节以显式检测 >1 MiB 超限，不将截断前缀当完整响应（DESIGN.md 第 0 节）
+        max_bytes: DECIDE_MAX_RESPONSE_BYTES + 1u64,
+        capture_retry_after: true,
+    }
+    match RawTransport.request(req) {
+        RawResult.Err { err } => DecideCallOutcome.Err { err, retryable_override: .None },
+        RawResult.Ok { status, body: resp_body } => {
+            if resp_body.len() > DECIDE_MAX_RESPONSE_BYTES {
+                return DecideCallOutcome.Err {
+                    err: TransportError.Network { detail: "response exceeds the 1 MiB limit" },
+                    retryable_override: .Some(false),
+                }
+            }
+            if status < 200u64 || status >= 300u64 {
+                let snip = decide_snippet_bytes(resp_body.view_of(), 400u64)
+                return DecideCallOutcome.Err {
+                    err: TransportError.Status { status, body: snip, retry_after_ms: 0u64 },
+                    retryable_override: .None,
+                }
+            }
+            try {
+                let parsed = decide_parse_response_body(resp_body.view_of())?
+                DecideCallOutcome.Ok { res: parsed }
+            } catch {
+                DecideResponseError.Status { status: ecode, body: emsg } => {
+                    DecideCallOutcome.Err {
+                        err: TransportError.Status { status: ecode, body: emsg, retry_after_ms: 0u64 },
+                        retryable_override: .Some(false),
+                    }
+                },
+                DecideResponseError.Upstream { message } => {
+                    DecideCallOutcome.Err {
+                        err: TransportError.Network { detail: message },
+                        retryable_override: .Some(false),
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn decide_execute_with_retry(
+    url: str,
+    headers: str,
+    body: [u8],
+    budget_ms: u64,
+    retry_max: u64,
+) -> (DecideCallOutcome, u64) needs { std.sys.Clock, RawTransport } {
+    let timer = std.time.Timer.start()
+    let attempt: u64 = 0u64
+    let last_cause: str = ""
+    loop {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= budget_ms {
+            let detail = if last_cause.len() > 0u64 { last_cause } else { "deadline exceeded" }
+            return (
+                DecideCallOutcome.Err {
+                    err: TransportError.Timeout { detail },
+                    retryable_override: .Some(false),
+                },
+                elapsed,
+            )
+        }
+        let remaining_ms = budget_ms - elapsed
+        let outcome = decide_post_once(url, headers, body, remaining_ms)
+        match outcome {
+            DecideCallOutcome.Ok { res } => {
+                return (DecideCallOutcome.Ok { res }, timer.elapsed_ms())
+            },
+            DecideCallOutcome.Err { err, retryable_override } => {
+                let elapsed_after = timer.elapsed_ms()
+                if attempt >= retry_max || !decide_is_retryable(err, retryable_override) {
+                    return (DecideCallOutcome.Err { err, retryable_override }, elapsed_after)
+                }
+                last_cause = transport_error_message(err)
+                if elapsed_after >= budget_ms {
+                    return (
+                        DecideCallOutcome.Err {
+                            err: TransportError.Timeout { detail: last_cause },
+                            retryable_override: .Some(false),
+                        },
+                        elapsed_after,
+                    )
+                }
+                let rem_now = budget_ms - elapsed_after
+                let .Some(wait_ms) = compute_backoff_ms(err, attempt, rem_now) else {
+                    return (
+                        DecideCallOutcome.Err {
+                            err: TransportError.Timeout {
+                                detail: "remaining time budget is too short for the next retry: $last_cause",
+                            },
+                            retryable_override: .Some(false),
+                        },
+                        elapsed_after,
+                    )
+                }
+                std.time.sleep(std.time.millis(wait_ms.to_i64()))
+                if timer.elapsed_ms() >= budget_ms {
+                    return (
+                        DecideCallOutcome.Err {
+                            err: TransportError.Timeout { detail: last_cause },
+                            retryable_override: .Some(false),
+                        },
+                        timer.elapsed_ms(),
+                    )
+                }
+                attempt += 1u64
+            },
+        }
+    }
+}
+
+priv fn decide_error_info(err: TransportError) -> ErrorInfo {
+    match err {
+        TransportError.Status { status, body, .. } => {
+            classify_status_error(status, body, [])
+        },
+        TransportError.Timeout { detail } => {
+            ErrorInfo {
+                code: EXIT_TIMEOUT,
+                kind: "timeout",
+                message: transport_error_message(TransportError.Timeout { detail: detail.clone() }),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: [],
+            }
+        },
+        TransportError.Network { detail } => {
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "network",
+                message: detail.clone(),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: [],
+            }
+        },
+        TransportError.Incomplete { end, chars } => {
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "incomplete",
+                message: transport_error_message(TransportError.Incomplete { end: end.clone(), chars }),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: [],
+            }
+        },
+        TransportError.InvalidHeader { detail } => {
+            make_code_error(EXIT_USAGE, detail)
+        },
+        TransportError.StdoutWriteFailed { detail } => {
+            make_code_error(EXIT_USAGE, detail)
+        },
+    }
+}
+
+// ── 对外统一子命令入口 ──
+
+pub fn run_decide_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport } {
+    let opts: DecideOpts = match decide_parse_args(args) {
+        DecideCliAction.ShowHelp => {
+            if decide_write_stdout_checked(decide_help_text()) {
+                return EXIT_OK
+            }
+            std.sys.Stdio.eprintln("brain: failed writing help output to stdout")
+            return EXIT_USAGE
+        },
+        DecideCliAction.ParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        DecideCliAction.Run { opts } => opts,
+    }
+
+    if opts.dry_run && opts.json_out {
+        return decide_fail(
+            opts.json_out,
+            "",
+            "",
+            0u64,
+            make_code_error(
+                EXIT_USAGE,
+                "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            ),
+        )
+    }
+
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            return decide_fail(
+                opts.json_out,
+                "",
+                "",
+                0u64,
+                make_code_error(EXIT_CONFIG_MISSING, "$message (fix with: brain config edit)"),
+            )
+        },
+    }
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln("brain: warning: $w")
+    }
+    let cfg = loaded.cfg
+
+    // 数值型 flag 钳制（0 表示保留配置值；越界 exit 1 并在 --json 下输出恒定单对象）
+    if opts.timeout < 0i64 || opts.timeout > MAX_TIMEOUT_SECS {
+        let msg = "--timeout must be an integer between 0 and $MAX_TIMEOUT_SECS (got ${opts.timeout})"
+        return decide_fail(opts.json_out, "", "", 0u64, make_code_error(EXIT_USAGE, msg))
+    }
+    if opts.max_input_bytes < 0i64 || opts.max_input_bytes > DECIDE_MAX_INPUT_BYTES_LIMIT {
+        let msg = "--max-input-bytes must be an integer between 0 and $DECIDE_MAX_INPUT_BYTES_LIMIT (got ${opts.max_input_bytes})"
+        return decide_fail(opts.json_out, "", "", 0u64, make_code_error(EXIT_USAGE, msg))
+    }
+
+    let timeout_seconds: i64 = if opts.timeout > 0i64 {
+        opts.timeout
+    } else if cfg.timeout_seconds > 0i64 {
+        cfg.timeout_seconds
+    } else {
+        DEFAULT_TIMEOUT_SECS
+    }
+    let max_input_bytes: i64 = if opts.max_input_bytes > 0i64 {
+        opts.max_input_bytes
+    } else if cfg.max_input_bytes > 0i64 {
+        cfg.max_input_bytes
+    } else {
+        DECIDE_DEFAULT_MAX_INPUT_BYTES
+    }
+
+    // decide 配置段与环境变量（model 必填不回退 default_model；base_url/api_key 缺省兜底顶层）
+    let sec = cfg.decide
+    let requested = if opts.model.len() > 0u64 { opts.model.clone() } else { sec.model.clone() }
+    if requested.len() == 0u64 {
+        return decide_fail(
+            opts.json_out,
+            "",
+            "",
+            0u64,
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                "no decision model set; fix: brain config set decide.model <model-id> (or pass -m <model-id>); decide never falls back to default_model",
+            ),
+        )
+    }
+
+    // 别名解析仅取首位，不做跨模型故障转移
+    let chain: Vec<str> = try {
+        resolve_model_chain(requested, cfg.aliases)?
+    } catch {
+        AliasError { message } => {
+            return decide_fail(opts.json_out, requested, "", 0u64, make_code_error(EXIT_USAGE, message))
+        },
+    }
+    let model = chain[0u64].clone()
+
+    let raw_base_url = if sec.base_url.len() > 0u64 { sec.base_url.clone() } else { cfg.base_url.clone() }
+    let target: BaseUrlTarget = try {
+        validate_and_normalize_base_url(raw_base_url)?
+    } catch {
+        BaseUrlError.Missing => {
+            return decide_fail(
+                opts.json_out,
+                requested,
+                model,
+                0u64,
+                make_code_error(
+                    EXIT_CONFIG_MISSING,
+                    "missing base_url; fix: brain config set decide.base_url <https://...> (falls back to top-level base_url)",
+                ),
+            )
+        },
+        BaseUrlError.Disallowed { detail } => {
+            return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, detail))
+        },
+    }
+
+    let api_key = if sec.api_key.len() > 0u64 { sec.api_key.clone() } else { cfg.api_key.clone() }
+    if api_key.len() == 0u64 {
+        return decide_fail(
+            opts.json_out,
+            requested,
+            model,
+            0u64,
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                "missing api_key; fix: brain config set decide.api_key <sk-...> (falls back to top-level api_key)",
+            ),
+        )
+    }
+
+    // ---- state 装配（positional -> -f -> stdin）----
+    let state: str = try {
+        decide_assemble_state(opts.prompts.view_of(), opts.files.view_of(), max_input_bytes)?
+    } catch {
+        DecideInputError.TooLarge { size, limit, capped } => {
+            return decide_fail(
+                opts.json_out,
+                requested,
+                model,
+                0u64,
+                make_code_error(EXIT_INPUT_TOO_LARGE, decide_too_large_msg(size, limit, capped)),
+            )
+        },
+        DecideInputError.Input { message } => {
+            return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, message))
+        },
+    }
+    if state.len() == 0u64 {
+        return decide_fail(
+            opts.json_out,
+            requested,
+            model,
+            0u64,
+            make_code_error(
+                EXIT_USAGE,
+                "missing state: provide at least one of positional args, -f files, or piped stdin (state is the evidence being judged; questions go in -Q/--noul)",
+            ),
+        )
+    }
+
+    // ---- questions 装配（-Q 保序合并 + --noul 速记，ID 冲突 exit 1）----
+    let qb = decide_qb_new()
+    let qi: u64 = 0u64
+    while qi < opts.questions.len() {
+        let qspec = opts.questions[qi]
+        let qbytes: std.bytes.Bytes = try {
+            decide_read_inline_or_file(qspec, "questions file")?
+        } catch {
+            DecideInputError.Input { message } => {
+                return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, message))
+            },
+            DecideInputError.TooLarge { size, limit, capped } => {
+                return decide_fail(
+                    opts.json_out,
+                    requested,
+                    model,
+                    0u64,
+                    make_code_error(EXIT_INPUT_TOO_LARGE, decide_too_large_msg(size, limit, capped)),
+                )
+            },
+        }
+        try {
+            decide_qb_add_json(mut qb, qbytes.view_of())?
+        } catch {
+            DecideInputError.Input { message } => {
+                return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, message))
+            },
+            DecideInputError.TooLarge { size, limit, capped } => {
+                return decide_fail(
+                    opts.json_out,
+                    requested,
+                    model,
+                    0u64,
+                    make_code_error(EXIT_INPUT_TOO_LARGE, decide_too_large_msg(size, limit, capped)),
+                )
+            },
+        }
+        qi += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < opts.nouls.len() {
+        let nspec = opts.nouls[ni]
+        try {
+            decide_qb_add_noul(mut qb, nspec)?
+        } catch {
+            DecideInputError.Input { message } => {
+                return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, message))
+            },
+            DecideInputError.TooLarge { size, limit, capped } => {
+                return decide_fail(
+                    opts.json_out,
+                    requested,
+                    model,
+                    0u64,
+                    make_code_error(EXIT_INPUT_TOO_LARGE, decide_too_large_msg(size, limit, capped)),
+                )
+            },
+        }
+        ni += 1u64
+    }
+    let .Some(questions_raw) = decide_qb_raw(qb) else {
+        return decide_fail(
+            opts.json_out,
+            requested,
+            model,
+            0u64,
+            make_code_error(
+                EXIT_USAGE,
+                "missing questions: provide at least one of -Q <json|@file> or --noul <id>=<instruction>",
+            ),
+        )
+    }
+
+    // ---- extras 解析与保留字/防注入校验 ----
+    let extras: DecideExtras = try {
+        decide_parse_extras(opts.extra_body.view_of(), opts.extra_headers.view_of())?
+    } catch {
+        DecideInputError.Input { message } => {
+            return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, message))
+        },
+        DecideInputError.TooLarge { size, limit, capped } => {
+            return decide_fail(
+                opts.json_out,
+                requested,
+                model,
+                0u64,
+                make_code_error(EXIT_INPUT_TOO_LARGE, decide_too_large_msg(size, limit, capped)),
+            )
+        },
+    }
+
+    let endpoint = target.base_url.clone()
+    endpoint.push("/systemone")
+
+    // --dry-run：输出最终请求形状（单行 JSON，endpoint 不含鉴权参数），零网络请求
+    if opts.dry_run {
+        let out = decide_encode_dry_run(DecideDryRunPayload {
+            requested_model: requested,
+            model,
+            endpoint,
+            state,
+            questions: questions_raw,
+            extra_body: extras.body,
+            extra_headers: extras.headers,
+        })
+        out.push("\n")
+        if !decide_write_stdout_checked(out) {
+            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            return EXIT_USAGE
+        }
+        return EXIT_OK
+    }
+
+    // 组装最终请求头（所有行含 CRLF 结尾，防 CRLF 注入）与请求体
+    let user_agent = if cfg.user_agent.len() > 0u64 { cfg.user_agent.clone() } else { DECIDE_DEFAULT_USER_AGENT }
+    let wire_headers: str = try {
+        decide_build_wire_headers(api_key, user_agent, extras.headers.view_of())?
+    } catch {
+        DecideInputError.Input { message } => {
+            return decide_fail(opts.json_out, requested, model, 0u64, make_code_error(EXIT_USAGE, message))
+        },
+        DecideInputError.TooLarge { size, limit, capped } => {
+            return decide_fail(
+                opts.json_out,
+                requested,
+                model,
+                0u64,
+                make_code_error(EXIT_INPUT_TOO_LARGE, decide_too_large_msg(size, limit, capped)),
+            )
+        },
+    }
+
+    let req_body = decide_encode_request_body(model, state, questions_raw, extras.body.view_of())
+    let clamped_secs = std.num.min(timeout_seconds.to_u64(), 86400000u64)
+    let budget_ms = clamped_secs * 1000u64
+    // System One 最多三次尝试，独立于聊天的 retry_max。
+    let retry_max: u64 = 2u64
+
+    let (outcome, latency_ms) = decide_execute_with_retry(
+        endpoint,
+        wire_headers,
+        req_body.view_of(),
+        budget_ms,
+        retry_max,
+    )
+
+    match outcome {
+        DecideCallOutcome.Err { err, .. } => {
+            let info = decide_error_info(err)
+            decide_fail(opts.json_out, requested, model, latency_ms, info)
+        },
+        DecideCallOutcome.Ok { res } => {
+            let used_model = if res.model.len() > 0u64 { res.model.clone() } else { model.clone() }
+            let write_ok = if opts.json_out {
+                let out = decide_encode_json_envelope(DecideJsonPayload {
+                    requested_model: requested,
+                    model: used_model.clone(),
+                    answers: res.answers,
+                    usage: res.usage,
+                    latency_ms,
+                    error: .None,
+                })
+                out.push("\n")
+                decide_write_stdout_checked(out)
+            } else {
+                let out = res.answers.clone()
+                out.push("\n")
+                decide_write_stdout_checked(out)
+            }
+            if !write_ok {
+                std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+                return EXIT_USAGE
+            }
+            if !opts.quiet {
+                let dur = decide_human_millis(latency_ms)
+                std.sys.Stdio.eprintln("brain: $dur | model $used_model")
+            }
+            EXIT_OK
+        },
+    }
+}

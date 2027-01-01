@@ -1,0 +1,1081 @@
+namespace brain
+
+// decide 命令的输入装配、questions 保序构建、extras 解析与防注入头构造、
+// TypeSafe wire 请求/响应编解码与 --dry-run / --json 序列化（纯 Blood 实现，零 http/tls 依赖）。
+
+const DECIDE_DEFAULT_MAX_INPUT_BYTES: i64 = 1048576i64
+const DECIDE_MAX_INPUT_BYTES_LIMIT: i64 = 1073741824i64
+const DECIDE_MAX_RESPONSE_BYTES: u64 = 1048576u64
+const DECIDE_MAX_AUX_FILE_BYTES: u64 = 16777216u64
+const DECIDE_READ_CHUNK_BYTES: u64 = 65536u64
+const DECIDE_DEFAULT_USER_AGENT: str = BRAIN_USER_AGENT
+
+@derive(std.Eq)
+priv enum DecideInputError {
+    Input { message: str },
+    TooLarge { size: u64, limit: u64, capped: bool },
+}
+
+@derive(std.Eq)
+priv struct DecideAttachment {
+    path: str,
+    content: str,
+}
+
+@derive(std.Eq)
+priv struct DecideQuestionEntry {
+    id: str,
+    raw_json: str,
+}
+
+@derive(std.Eq)
+priv struct DecideQuestionBuilder {
+    entries: Vec<DecideQuestionEntry> = [],
+}
+
+@derive(std.Eq)
+priv struct DecideKv {
+    key: str,
+    val: str,
+}
+
+@derive(std.Eq)
+priv struct DecideExtras {
+    body: Vec<DecideKv> = [],
+    headers: Vec<DecideKv> = [],
+}
+
+@derive(std.Eq)
+priv struct DecideResponse {
+    model: str = "",
+    answers: str = "",
+    usage: str = "",
+}
+
+@derive(std.Eq)
+priv enum DecideResponseError {
+    Status { status: u64, body: str },
+    Upstream { message: str },
+}
+
+@derive(std.Eq)
+priv struct DecideJsonPayload {
+    requested_model: str = "",
+    model: str = "",
+    answers: str = "",
+    usage: str = "",
+    latency_ms: u64 = 0u64,
+    error: Option<ErrorInfo> = .None,
+}
+
+@derive(std.Eq)
+priv struct DecideDryRunPayload {
+    requested_model: str = "",
+    model: str = "",
+    endpoint: str = "",
+    state: str = "",
+    questions: str = "",
+    extra_body: Vec<DecideKv> = [],
+    extra_headers: Vec<DecideKv> = [],
+}
+
+// ── 通用字符串与 JSON 紧凑化工具 ──
+
+// 去除 JSON 字符串外层的无意义空白，保证单行紧凑输出，同时严格保留原始键序与数值字面量。
+priv fn decide_compact_json_bytes(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if in_str {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+                out.push_byte(b)
+            } else if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+                out.push_byte(b)
+            }
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn decide_human_millis(ms: u64) -> str {
+    if ms < 1000u64 {
+        return "${ms}ms"
+    }
+    let tenths = (ms + 50u64) / 100u64
+    let secs = tenths / 10u64
+    let frac = tenths % 10u64
+    "${secs}.${frac}s"
+}
+
+priv fn decide_too_large_msg(size: u64, limit: u64, capped: bool) -> str {
+    if capped {
+        "input exceeds limit of $limit bytes (at least $size bytes); increase with --max-input-bytes or max_input_bytes in config.yaml"
+    } else {
+        "input of $size bytes exceeds limit of $limit bytes; increase with --max-input-bytes or max_input_bytes in config.yaml"
+    }
+}
+
+priv fn decide_snippet_bytes(data: [u8], max_bytes: u64) -> str {
+    let text = bytes_to_valid_utf8_lossy(data)
+    truncate_utf8(text.trim().clone(), max_bytes)
+}
+
+// ── State 装配（与 Go internal/app/input.go 完全对齐）──
+
+priv fn decide_xml_attr_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+}
+
+priv fn decide_slice_matches_ascii(bs: [u8], pos: u64, lit: str) -> bool {
+    let lit_bs: [u8] = lit
+    if pos + lit_bs.len > bs.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit_bs.len {
+        if bs[pos + i] != lit_bs[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn decide_match_reserved_tag(bs: [u8], pos: u64) -> u64 {
+    if decide_slice_matches_ascii(bs, pos, "user_message") {
+        return 12u64
+    }
+    if decide_slice_matches_ascii(bs, pos, "attachment") {
+        return 10u64
+    }
+    if decide_slice_matches_ascii(bs, pos, "transcript") {
+        return 10u64
+    }
+    if decide_slice_matches_ascii(bs, pos, "speech") {
+        return 6u64
+    }
+    if decide_slice_matches_ascii(bs, pos, "stdin") {
+        return 5u64
+    }
+    0u64
+}
+
+priv fn decide_is_tag_boundary(bs: [u8], pos: u64) -> bool {
+    if pos >= bs.len {
+        return true
+    }
+    let b = bs[pos]
+    b == 62u8 || b == 47u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+// 不可信内容（-f 附件正文与多来源 <stdin>）做保留结构标签最小转义：
+// 匹配 `<(/?)(user_message|attachment|stdin|transcript|speech)([>\s/]|$)`，仅将 `<` 转为 `&lt;`。
+priv fn decide_escape_structural(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 60u8 {
+            let j = i + 1u64
+            if j < n && bs[j] == 47u8 {
+                j += 1u64
+            }
+            let tag_len = decide_match_reserved_tag(bs, j)
+            if tag_len > 0u64 && decide_is_tag_boundary(bs, j + tag_len) {
+                out.push_str("&lt;")
+                i += 1u64
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+// 判定 stdin 是否为真实管道或重定向常规文件（排除 TTY、/dev/null 与后台任务 socket，防挂死）。
+priv fn decide_is_stdin_piped() -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if std.sys.Stdio.is_tty(0i32) {
+        return false
+    }
+    match std.sys.Stdio.stdin_stat() {
+        .Some(st) => {
+            if st.kind == std.sys.FileKind.File {
+                return true
+            }
+            let ftype = st.mode & 0o170000u16
+            if ftype == 0o010000u16 || ftype == 0o100000u16 {
+                return true
+            }
+            st.mode == 0u16 && std.os.target() == std.os.Os.Windows
+        },
+        // 单元测试 Stdio.Capture + MemFs 下 fd 0 无 stat，非 TTY 视为可读（空捕获立即 EOF）。
+        .None => true,
+    }
+}
+
+priv fn decide_safe_read_cap(limit: u64) -> u64 {
+    if limit < 18446744073709551615u64 {
+        limit + 1u64
+    } else {
+        limit
+    }
+}
+
+// 流式有界读取 stdin（最多读 limit+1 字节，防溢出与恶意管道 OOM）。
+priv fn decide_read_stdin_limited(limit: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let read_cap = decide_safe_read_cap(limit)
+    let out = std.bytes.Bytes.new()
+    while out.len() < read_cap {
+        let want = std.num.min(DECIDE_READ_CHUNK_BYTES, read_cap - out.len())
+        let n_res: Option<u64> = try {
+            let n = std.sys.Stdio.read_in_max(mut out, want)?
+            .Some(n)
+        } catch {
+            e => {
+                if e.is_interrupted() {
+                    .None
+                } else {
+                    fail e
+                }
+            },
+        }
+        let .Some(n) = n_res else { continue }
+        if n == 0u64 {
+            break
+        }
+    }
+    out
+}
+
+// 流式有界读取已打开的文件描述符（最多读 limit+1 字节，防 /dev/zero 等特殊文件 OOM）。
+priv fn decide_read_fd_limited(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let read_cap = decide_safe_read_cap(limit)
+    let out = std.bytes.Bytes.new()
+    while out.len() < read_cap {
+        let want = std.num.min(DECIDE_READ_CHUNK_BYTES, read_cap - out.len())
+        let n_res: Option<u64> = try {
+            let n = std.sys.Fs.read_some_max(fd, mut out, want)?
+            .Some(n)
+        } catch {
+            e => {
+                if e.is_interrupted() {
+                    .None
+                } else {
+                    fail e
+                }
+            },
+        }
+        let .Some(n) = n_res else { continue }
+        if n == 0u64 {
+            break
+        }
+    }
+    out
+}
+
+// 读取单个 -f 文本文件：目录拒绝、常规文件 Stat 快速精确超限判定、流式 limit+1 读取、UTF-8 校验。
+priv fn decide_read_text_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails { DecideInputError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st)
+    } catch {
+        e => {
+            let msg = e.kind.message()
+            fail DecideInputError.Input { message: "failed to read file $path: $msg" }
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            fail DecideInputError.Input { message: "-f points to a directory: $path" }
+        }
+        if st.kind == std.sys.FileKind.File && st.len > limit {
+            fail DecideInputError.TooLarge { size: st.len, limit, capped: false }
+        }
+    }
+
+    let fd_res: Option<std.os.Fd> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        .Some(move fd)
+    } catch {
+        e => {
+            let msg = e.kind.message()
+            fail DecideInputError.Input { message: "failed to read file $path: $msg" }
+        },
+    }
+    let data: std.bytes.Bytes = match move fd_res {
+        .Some(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            try {
+                decide_read_fd_limited(fd, limit)?
+            } catch {
+                e => {
+                    let msg = e.kind.message()
+                    fail DecideInputError.Input { message: "failed to read file $path: $msg" }
+                },
+            }
+        },
+        .None => fail DecideInputError.Input { message: "failed to read file $path" },
+    }
+
+    if data.len() > limit {
+        fail DecideInputError.TooLarge { size: data.len(), limit, capped: true }
+    }
+    try {
+        std.text.from_utf8_slice(data.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            fail DecideInputError.Input {
+                message: "file is not UTF-8 text (convert PDF/binary first): $path",
+            }
+        },
+    }
+}
+
+// 组装 state 文本：位置参数 -> -f（按序）-> 管道 stdin；多来源 XML 区隔与保留标签转义。
+priv fn decide_assemble_state(
+    prompts: [str],
+    files: [str],
+    limit: i64,
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { DecideInputError } {
+    let limit_u64: u64 = if limit > 0i64 { limit.to_u64() } else { DECIDE_DEFAULT_MAX_INPUT_BYTES.to_u64() }
+    let question = if prompts.len > 0u64 {
+        let joined = std.text.with_capacity(64u64)
+        let i: u64 = 0u64
+        while i < prompts.len {
+            if i > 0u64 {
+                joined.push("\n\n")
+            }
+            joined.push(prompts[i])
+            i += 1u64
+        }
+        joined
+    } else {
+        ""
+    }
+
+    let attachments: Vec<DecideAttachment> = []
+    let fi: u64 = 0u64
+    while fi < files.len {
+        let p = files[fi]
+        let content = decide_read_text_file(p, limit_u64)?
+        attachments.push(DecideAttachment { path: p.clone(), content })
+        fi += 1u64
+    }
+
+    let piped_text: str = ""
+    if decide_is_stdin_piped() {
+        let data: std.bytes.Bytes = try {
+            decide_read_stdin_limited(limit_u64)?
+        } catch {
+            e => {
+                let msg = e.kind.message()
+                fail DecideInputError.Input { message: "failed to read piped stdin: $msg" }
+            },
+        }
+        if data.len() > limit_u64 {
+            fail DecideInputError.TooLarge { size: data.len(), limit: limit_u64, capped: true }
+        }
+        if data.len() > 0u64 {
+            piped_text = try {
+                std.text.from_utf8_slice(data.view_of())?
+            } catch {
+                std.Malformed { .. } => {
+                    fail DecideInputError.Input {
+                        message: "piped stdin is not UTF-8 text (convert PDF/binary first)",
+                    }
+                },
+            }
+        }
+    }
+
+    let blocks: u64 = attachments.len()
+    if question.len() > 0u64 {
+        blocks += 1u64
+    }
+    if piped_text.len() > 0u64 {
+        blocks += 1u64
+    }
+
+    let parts: Vec<str> = []
+    if question.len() > 0u64 {
+        if blocks >= 2u64 {
+            parts.push("<user_message>\n$question\n</user_message>")
+        } else {
+            parts.push(question)
+        }
+    }
+    let ai: u64 = 0u64
+    while ai < attachments.len() {
+        let a = attachments[ai]
+        let id = ai + 1u64
+        let esc_path = decide_xml_attr_escape(a.path)
+        let esc_body = decide_escape_structural(a.content)
+        parts.push("<attachment id=$id path=\"$esc_path\">\n$esc_body\n</attachment>")
+        ai += 1u64
+    }
+    if piped_text.len() > 0u64 {
+        if blocks >= 2u64 {
+            let esc_stdin = decide_escape_structural(piped_text)
+            parts.push("<stdin>\n$esc_stdin\n</stdin>")
+        } else {
+            parts.push(piped_text)
+        }
+    }
+
+    let text = std.text.join(parts, "\n\n")
+    if text.len() > limit_u64 {
+        fail DecideInputError.TooLarge { size: text.len(), limit: limit_u64, capped: false }
+    }
+    text
+}
+
+// ── 辅助文件读取（-Q @file / --extra-body @file / --extra-headers @file）──
+
+priv fn decide_read_inline_or_file(spec: str, label: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { DecideInputError } {
+    if !spec.starts_with("@") {
+        let bs = std.bytes.of_str(spec)
+        return std.bytes.Bytes.from_vec(move bs)
+    }
+    let path = spec[1u64..].clone()
+    if path.len() == 0u64 {
+        fail DecideInputError.Input { message: "failed to read $label: empty file path after @" }
+    }
+    let st_res: Option<std.sys.Stat> = try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st)
+    } catch {
+        e => {
+            let msg = e.kind.message()
+            fail DecideInputError.Input { message: "failed to read $label ($spec): $msg" }
+        },
+    }
+    if st_res is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            fail DecideInputError.Input { message: "failed to read $label ($spec): path is a directory" }
+        }
+    }
+    let fd_res: Option<std.os.Fd> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        .Some(move fd)
+    } catch {
+        e => {
+            let msg = e.kind.message()
+            fail DecideInputError.Input { message: "failed to read $label ($spec): $msg" }
+        },
+    }
+    let data: std.bytes.Bytes = match move fd_res {
+        .Some(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            try {
+                decide_read_fd_limited(fd, DECIDE_MAX_AUX_FILE_BYTES)?
+            } catch {
+                e => {
+                    let msg = e.kind.message()
+                    fail DecideInputError.Input { message: "failed to read $label ($spec): $msg" }
+                },
+            }
+        },
+        .None => fail DecideInputError.Input { message: "failed to read $label ($spec)" },
+    }
+    if data.len() > DECIDE_MAX_AUX_FILE_BYTES {
+        fail DecideInputError.Input { message: "failed to read $label ($spec): file exceeds 16 MiB limit" }
+    }
+    data
+}
+
+// ── QuestionBuilder：严格保序合并 -Q 与 --noul，重复 ID 即报 exit 1 ──
+
+priv fn decide_qb_new() -> DecideQuestionBuilder {
+    DecideQuestionBuilder { entries: [] }
+}
+
+priv fn decide_qb_has_id(qb: DecideQuestionBuilder, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < qb.entries.len() {
+        if qb.entries[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn decide_qb_add(mut qb: DecideQuestionBuilder, id: str, raw_json: str) fails { DecideInputError } {
+    if decide_qb_has_id(qb, id) {
+        fail DecideInputError.Input { message: "duplicate question ID: $id" }
+    }
+    qb.entries.push(DecideQuestionEntry { id: id.clone(), raw_json: raw_json.clone() })
+}
+
+// 按原始文档键序解析 JSON 对象并保留每个问题值的原始字节（不重排内部键序）。
+priv fn decide_qb_add_json(mut qb: DecideQuestionBuilder, raw: [u8]) fails { DecideInputError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(raw)?
+    } catch {
+        e => {
+            let detail = e.format()
+            fail DecideInputError.Input { message: "not a valid JSON object: $detail" }
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail DecideInputError.Input { message: "questions must be a JSON object (map id->question)" }
+    }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        let val_compact = decide_compact_json_bytes(f.value.raw_bytes())
+        decide_qb_add(mut qb, key, val_compact)?
+    }
+}
+
+// 追加 --noul <id>=<指令> 速记（按首个 = 切分；type 字段前置，不经 map 重排）。
+priv fn decide_qb_add_noul(mut qb: DecideQuestionBuilder, spec: str) fails { DecideInputError } {
+    let bs: [u8] = spec
+    let eq = std.bytes.find_byte(bs, 0u64, bs.len, 61u8)
+    if eq >= bs.len {
+        fail DecideInputError.Input {
+            message: "--noul expects <id>=<instruction>: \"$spec\" (split on the first =; both id and instruction non-empty)",
+        }
+    }
+    let id = spec[0u64..eq].clone()
+    let instr = spec[eq + 1u64..].clone()
+    if id.trim().len() == 0u64 || instr.trim().len() == 0u64 {
+        fail DecideInputError.Input {
+            message: "--noul expects <id>=<instruction>: \"$spec\" (split on the first =; both id and instruction non-empty)",
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(instr.len() + 40u64)
+    out.push_str("{\"type\":\"noul\",\"instructions\":")
+    std.json.push_str(mut out, instr)
+    out.push_byte(125u8)
+    let raw_val = out.to_str() ?? ""
+    decide_qb_add(mut qb, id, raw_val)?
+}
+
+priv fn decide_qb_raw(qb: DecideQuestionBuilder) -> Option<str> {
+    if qb.entries.len() == 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < qb.entries.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, qb.entries[i].id)
+        out.push_byte(58u8)
+        out.push_str(qb.entries[i].raw_json)
+        i += 1u64
+    }
+    out.push_byte(125u8)
+    .Some(out.to_str() ?? "{}")
+}
+
+// ── Extras 解析（--extra-body / --extra-headers）与 HTTP 头防 CRLF 注入校验 ──
+
+priv fn decide_kv_upsert(mut items: Vec<DecideKv>, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].key == key {
+            items[i].val = val.clone()
+            return
+        }
+        i += 1u64
+    }
+    items.push(DecideKv { key: key.clone(), val: val.clone() })
+}
+
+// 校验 RFC 9110 HTTP Header Name（token: 1*tchar；拒绝空白、冒号、CRLF 与控制字符）。
+priv fn decide_is_valid_header_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        let is_alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        let is_tchar_sym = b == 33u8
+            || b == 35u8
+            || b == 36u8
+            || b == 37u8
+            || b == 38u8
+            || b == 39u8
+            || b == 42u8
+            || b == 43u8
+            || b == 45u8
+            || b == 46u8
+            || b == 94u8
+            || b == 95u8
+            || b == 96u8
+            || b == 124u8
+            || b == 126u8
+        if !is_alnum && !is_tchar_sym {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// 校验 HTTP Header Value：严格禁止 CR/LF/NUL/CTL（允许 HTAB 0x09 与可打印 ASCII/obs-text，防 CRLF 注入）。
+priv fn decide_is_valid_header_value(val: str) -> bool {
+    let bs: [u8] = val
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 10u8 || b == 13u8 || b == 0u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn decide_is_reserved_body_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower == "state" || lower == "questions" || lower == "model"
+}
+
+priv fn decide_is_reserved_header_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower == "authorization" || lower == "content-type" || lower == "accept"
+}
+
+priv fn decide_parse_extras(
+    body_specs: [str],
+    header_specs: [str],
+) -> DecideExtras needs { std.sys.Fs } fails { DecideInputError } {
+    let body_items: Vec<DecideKv> = []
+    let bi: u64 = 0u64
+    while bi < body_specs.len {
+        let spec = body_specs[bi]
+        let raw = decide_read_inline_or_file(spec, "--extra-body")?
+        let doc: std.json.Doc = try {
+            std.json.Doc.parse_bytes(raw.view_of())?
+        } catch {
+            e => {
+                let detail = e.format()
+                fail DecideInputError.Input { message: "$spec is not a valid JSON object: $detail" }
+            },
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail DecideInputError.Input { message: "$spec is not a valid JSON object" }
+        }
+        let it = root.fields()
+        while it.next(root) is .Some(f) {
+            let key = f.key_str()
+            let val_compact = decide_compact_json_bytes(f.value.raw_bytes())
+            decide_kv_upsert(mut body_items, key, val_compact)
+        }
+        bi += 1u64
+    }
+
+    // 检查 --extra-body 保留字（大小写不敏感，对齐 Go rejectReservedHint）
+    let body_hits: Vec<str> = []
+    let bcheck: u64 = 0u64
+    while bcheck < body_items.len() {
+        let k = body_items[bcheck].key
+        if decide_is_reserved_body_key(k) {
+            body_hits.push(k.clone())
+        }
+        bcheck += 1u64
+    }
+    if body_hits.len() > 0u64 {
+        let joined = std.text.join(body_hits, ", ")
+        fail DecideInputError.Input {
+            message: "--extra-body contains reserved keys ($joined) — these fields belong to brain's own mechanisms: model/questions/state; use positional/-f/pipe for state, -Q/--noul for questions, and -m/decide.model for the model",
+        }
+    }
+
+    let header_items: Vec<DecideKv> = []
+    let hi: u64 = 0u64
+    while hi < header_specs.len {
+        let spec = header_specs[hi]
+        let raw = decide_read_inline_or_file(spec, "--extra-headers")?
+        let doc: std.json.Doc = try {
+            std.json.Doc.parse_bytes(raw.view_of())?
+        } catch {
+            e => {
+                let detail = e.format()
+                fail DecideInputError.Input { message: "$spec is not a valid JSON object: $detail" }
+            },
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail DecideInputError.Input { message: "$spec is not a valid JSON object" }
+        }
+        let it = root.fields()
+        while it.next(root) is .Some(f) {
+            let key = f.key_str()
+            if !f.value.is_str() {
+                fail DecideInputError.Input {
+                    message: "value of \"$key\" in --extra-headers must be a string",
+                }
+            }
+            let val = f.value.as_str() ?? ""
+            decide_kv_upsert(mut header_items, key, val)
+        }
+        hi += 1u64
+    }
+
+    // 检查 --extra-headers 保留字（Authorization / Content-Type / Accept）与防 CRLF 注入校验
+    let hdr_hits: Vec<str> = []
+    let hcheck: u64 = 0u64
+    while hcheck < header_items.len() {
+        let k = header_items[hcheck].key
+        if decide_is_reserved_header_key(k) {
+            hdr_hits.push(k.clone())
+        }
+        hcheck += 1u64
+    }
+    if hdr_hits.len() > 0u64 {
+        let joined = std.text.join(hdr_hits, ", ")
+        fail DecideInputError.Input {
+            message: "--extra-headers contains reserved keys ($joined) — these fields belong to brain's own mechanisms: accept/authorization/content-type; use the api_key config for Authorization",
+        }
+    }
+
+    let hval: u64 = 0u64
+    while hval < header_items.len() {
+        let item = header_items[hval]
+        if !decide_is_valid_header_name(item.key) {
+            fail DecideInputError.Input {
+                message: "invalid HTTP header name in --extra-headers: \"${item.key}\"",
+            }
+        }
+        if !decide_is_valid_header_value(item.val) {
+            fail DecideInputError.Input {
+                message: "invalid HTTP header value for \"${item.key}\" in --extra-headers (CR/LF/control bytes forbidden)",
+            }
+        }
+        hval += 1u64
+    }
+
+    DecideExtras { body: body_items, headers: header_items }
+}
+
+// 构造 RawRequest.headers：每行 `Name: value\r\n`（末尾必含 CRLF），
+// 包含 User-Agent、Accept、Content-Type、Authorization 与所有 extra headers（User-Agent 允许覆盖，防 CRLF 注入）。
+priv fn decide_build_wire_headers(
+    api_key: str,
+    user_agent: str,
+    extra_headers: [DecideKv],
+) -> str fails { DecideInputError } {
+    if !decide_is_valid_header_value(api_key) {
+        fail DecideInputError.Input { message: "invalid HTTP header (check api_key for CR/LF or control bytes)" }
+    }
+    let effective_ua = user_agent.clone()
+    // 收集去重（大小写不敏感，后者覆盖前者）的附加头，同时提取 User-Agent 覆盖
+    let merged_names: Vec<str> = []
+    let merged_lowers: Vec<str> = []
+    let merged_vals: Vec<str> = []
+    let i: u64 = 0u64
+    while i < extra_headers.len {
+        let item = extra_headers[i]
+        if !decide_is_valid_header_name(item.key) {
+            fail DecideInputError.Input { message: "invalid HTTP header name: \"${item.key}\"" }
+        }
+        if !decide_is_valid_header_value(item.val) {
+            fail DecideInputError.Input { message: "invalid HTTP header value for \"${item.key}\"" }
+        }
+        let lower = std.text.ascii_lower_str(item.key)
+        if lower == "user-agent" {
+            effective_ua = item.val.clone()
+        } else {
+            let found: bool = false
+            let j: u64 = 0u64
+            while j < merged_lowers.len() {
+                if merged_lowers[j] == lower {
+                    merged_names[j] = item.key.clone()
+                    merged_vals[j] = item.val.clone()
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found {
+                merged_names.push(item.key.clone())
+                merged_lowers.push(lower)
+                merged_vals.push(item.val.clone())
+            }
+        }
+        i += 1u64
+    }
+
+    if !decide_is_valid_header_value(effective_ua) {
+        fail DecideInputError.Input { message: "invalid HTTP User-Agent header (CR/LF or control bytes forbidden)" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("User-Agent: ")
+    out.push_str(effective_ua)
+    out.push_str("\r\n")
+    out.push_str("Accept: application/json\r\n")
+    out.push_str("Content-Type: application/json\r\n")
+    out.push_str("Authorization: Bearer ")
+    out.push_str(api_key)
+    out.push_str("\r\n")
+
+    let k: u64 = 0u64
+    while k < merged_names.len() {
+        out.push_str(merged_names[k])
+        out.push_str(": ")
+        out.push_str(merged_vals[k])
+        out.push_str("\r\n")
+        k += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// ── TypeSafe wire 请求体序列化与响应体解析校验 ──
+
+// 序列化 POST /v1/systemone 请求体：保留 questions 原始键序并顶层并入 extra_body。
+priv fn decide_encode_request_body(
+    model: str,
+    state: str,
+    questions_raw: str,
+    extra_body: [DecideKv],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(model.len() + state.len() + questions_raw.len() + 128u64)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, state)
+    out.push_str(",\"questions\":")
+    out.push_str(questions_raw)
+    let i: u64 = 0u64
+    while i < extra_body.len {
+        out.push_byte(44u8)
+        std.json.push_str(mut out, extra_body[i].key)
+        out.push_byte(58u8)
+        out.push_str(extra_body[i].val)
+        i += 1u64
+    }
+    out.push_byte(125u8)
+    out.into_vec()
+}
+
+// 解析 2xx 响应 JSON：检查 200 夹带 error 体、answers 非空对象，answers/usage 原样紧凑保留键序。
+priv fn decide_parse_response_body(body: [u8]) -> DecideResponse fails { DecideResponseError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        e => {
+            let detail = e.format()
+            let snip = decide_snippet_bytes(body, 200u64)
+            fail DecideResponseError.Upstream {
+                message: "failed to parse gateway response: $detail (response snippet: $snip)",
+            }
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        let snip = decide_snippet_bytes(body, 200u64)
+        fail DecideResponseError.Upstream {
+            message: "failed to parse gateway response: root must be a JSON object (response snippet: $snip)",
+        }
+    }
+
+    // 兼容 one-api 系 200 夹带 error 体
+    if root.get("error") is .Some(ev) {
+        if !ev.is_null() {
+            if ev.is_object() {
+                let code: u64 = 0u64
+                if ev.get("code") is .Some(cv) {
+                    if cv.as_u64() is .Some(n) {
+                        code = n
+                    } else if cv.as_i64() is .Some(n) {
+                        if n > 0i64 {
+                            code = n.to_u64()
+                        }
+                    } else if cv.as_str() is .Some(cs) {
+                        let parsed: Option<i64> = try {
+                            let n = std.num.parse_i64(cs.trim())?
+                            .Some(n)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
+                        }
+                        if parsed is .Some(n) {
+                            if n > 0i64 {
+                                code = n.to_u64()
+                            }
+                        }
+                    }
+                }
+                let msg = if ev.get("message") is .Some(mv) {
+                    mv.as_str() ?? ""
+                } else {
+                    ""
+                }
+                let final_msg = if msg.len() > 0u64 {
+                    truncate_utf8(msg, 400u64)
+                } else {
+                    decide_snippet_bytes(ev.raw_bytes(), 400u64)
+                }
+                fail DecideResponseError.Status { status: code, body: final_msg }
+            }
+            let snip = decide_snippet_bytes(ev.raw_bytes(), 400u64)
+            fail DecideResponseError.Status { status: 0u64, body: snip }
+        }
+    }
+
+    // answers 必须为非空 JSON 对象（单答案缺 confidence 不补不合成）
+    let .Some(av) = root.get("answers") else {
+        let snip = decide_snippet_bytes(body, 200u64)
+        fail DecideResponseError.Upstream { message: "upstream response has no valid answers: $snip" }
+    }
+    if !av.is_object() {
+        let snip = decide_snippet_bytes(body, 200u64)
+        fail DecideResponseError.Upstream { message: "upstream response has no valid answers: $snip" }
+    }
+    let af = av.fields()
+    if af.next(av).is_none() {
+        let snip = decide_snippet_bytes(body, 200u64)
+        fail DecideResponseError.Upstream { message: "upstream response has no valid answers: $snip" }
+    }
+
+    let answers_raw = decide_compact_json_bytes(av.raw_bytes())
+    let model = if root.get("model") is .Some(mv) {
+        mv.as_str() ?? ""
+    } else {
+        ""
+    }
+    let usage_raw = if root.get("usage") is .Some(uv) {
+        decide_compact_json_bytes(uv.raw_bytes())
+    } else {
+        ""
+    }
+
+    DecideResponse {
+        model,
+        answers: answers_raw,
+        usage: usage_raw,
+    }
+}
+
+// ── --dry-run 与 --json 外壳编码 ──
+
+priv fn decide_push_json_error(mut out: std.bytes.Bytes, e: ErrorInfo) {
+    out.push_str("{\"code\":")
+    out.push_u64(e.code.to_u64())
+    out.push_str(",\"type\":")
+    std.json.push_str(mut out, e.kind)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"retryable\":")
+    if e.retryable {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    if e.upstream_status > 0u64 {
+        out.push_str(",\"upstream_status\":")
+        out.push_u64(e.upstream_status)
+    }
+    if e.attempted_models.len() > 0u64 {
+        out.push_str(",\"attempted_models\":[")
+        let i: u64 = 0u64
+        while i < e.attempted_models.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, e.attempted_models[i])
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn decide_encode_dry_run(p: DecideDryRunPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.state.len() + p.questions.len() + 256u64)
+    out.push_str("{\"requested_model\":")
+    std.json.push_str(mut out, p.requested_model)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, p.model)
+    out.push_str(",\"endpoint\":")
+    std.json.push_str(mut out, p.endpoint)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, p.state)
+    out.push_str(",\"questions\":")
+    out.push_str(p.questions)
+    if p.extra_body.len() > 0u64 {
+        out.push_str(",\"extra_body\":{")
+        let i: u64 = 0u64
+        while i < p.extra_body.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, p.extra_body[i].key)
+            out.push_byte(58u8)
+            out.push_str(p.extra_body[i].val)
+            i += 1u64
+        }
+        out.push_byte(125u8)
+    }
+    if p.extra_headers.len() > 0u64 {
+        out.push_str(",\"extra_headers\":{")
+        let j: u64 = 0u64
+        while j < p.extra_headers.len() {
+            if j > 0u64 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, p.extra_headers[j].key)
+            out.push_byte(58u8)
+            std.json.push_str(mut out, p.extra_headers[j].val)
+            j += 1u64
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+priv fn decide_encode_json_envelope(p: DecideJsonPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.answers.len() + p.usage.len() + 256u64)
+    out.push_str("{\"requested_model\":")
+    std.json.push_str(mut out, p.requested_model)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, p.model)
+    if p.answers.len() > 0u64 {
+        out.push_str(",\"answers\":")
+        out.push_str(p.answers)
+    }
+    if p.usage.len() > 0u64 {
+        out.push_str(",\"usage\":")
+        out.push_str(p.usage)
+    }
+    out.push_str(",\"latency_ms\":")
+    out.push_u64(p.latency_ms)
+    out.push_str(",\"error\":")
+    if p.error is .Some(e) {
+        decide_push_json_error(mut out, e)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}

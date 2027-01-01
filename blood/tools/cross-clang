@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Blood 0.0.30 从 Linux amd64 构建 slim 的交叉驱动。只在 cross.sh 内设置 BLOOD_CC。
+set -eu
+sdk=${BRAIN_CROSS_SDK:?}
+inc=$sdk/zig/lib/libc/include
+os=host
+step=link
+shim=false
+args=()
+for a do
+    case "$a" in
+        --target=aarch64-unknown-linux-gnu) os=linux ;;
+        --target=x86_64-apple-macosx*|--target=arm64-apple-macosx*) os=macos ;;
+        --target=x86_64-pc-windows-msvc) os=windows; arch=x86_64; win=win64 ;;
+        --target=aarch64-pc-windows-msvc) os=windows; arch=aarch64; win=win64a ;;
+        # Windows 的链接步骤走 Zig/MinGW，替换 MSVC 专用选项及运行库。
+        -lsynchronization|/mllvm:*|-march=*|-mcpu=*|-Wl,/*|-fuse-ld=*|--|-fms-runtime-lib=*|-Xlinker|/opt:lldlto=*|-llegacy_stdio_definitions|-lvcruntime|-lmsvcrt|-lucrt|-mno-incremental-linker-compatible) ;;
+        *) args+=("$a") ;;
+    esac
+    case "$a" in
+        -c|-E|'-###'|--version) step=compile ;;
+        *_shim.c) shim=true ;;
+    esac
+done
+if [[ $step == compile ]]; then
+    if "$shim"; then
+        case "$os" in
+            linux) exec clang -isystem "$sdk/include" -isystem "$inc/aarch64-linux-gnu" \
+                -isystem "$inc/generic-glibc" -isystem "$inc/aarch64-linux-any" -isystem "$inc/any-linux-any" "$@" ;;
+            # 该 SDK 的 libcurl 只导出 multi_wait。两者均等待网络事件，无额外 fd。
+            macos) exec clang -isystem "$sdk/include" -isystem "$inc/any-macos-any" \
+                -Dcurl_multi_poll=curl_multi_wait "$@" ;;
+            windows) exec "$sdk/zig/zig" cc -target "$arch-windows-gnu" "${args[@]}" ;;
+        esac
+    fi
+    exec clang "$@"
+fi
+case "$os" in
+    linux)
+        lib=$sdk/arm/usr/aarch64-linux-gnu/lib
+        exec clang --sysroot="$sdk/arm" --gcc-install-dir="$sdk/arm/usr/lib/gcc-cross/aarch64-linux-gnu/12" \
+            -L"$lib" "$@" "$lib/libcurl.so.4" ;;
+    macos)
+        exec clang -fuse-ld=lld -nostdlib -Wl,-adhoc_codesign -L"$sdk/zig/lib/libc/darwin" \
+            "$@" "$sdk/libcurl.4.tbd" -lSystem ;;
+    windows)
+        if [[ $win == win64 ]]; then args+=("$sdk/$win/rt.lib"); fi
+        exec "$sdk/zig/zig" cc -target "$arch-windows-gnu" -s -Oz -Wl,--stack,8388608 \
+            "${args[@]}" -lwinhttp "$sdk/$win/sync.lib" ;;
+    *) exec clang "$@" ;;
+esac

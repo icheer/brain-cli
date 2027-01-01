@@ -1,0 +1,455 @@
+namespace brain
+
+// slim 构建专用的系统 libcurl.so.4 / WinHTTP 传输适配器（实现共享的 ChatTransport 与 RawTransport 服务）。
+
+const MAX_ERROR_BODY_BYTES: u64 = 1048576u64
+const MAX_LOCATION_BYTES: u64 = 4096u64
+const READ_CHUNK_BYTES: u64 = 4096u64
+const RAW_READ_CHUNK_BYTES: u64 = 16384u64
+const ERR_BUF_CAP: u64 = 512u64
+
+const CURL_ERR_OK: i32 = 0i32
+const CURL_ERR_TIMEOUT: i32 = -2i32
+const CURL_ERR_INVALID_HEADER: i32 = -3i32
+
+shareable extern service CurlSys {
+    fn cancel() = "brain_curl_cancel"
+    fn open(
+        url: [u8],
+        key: [u8],
+        ua: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        allow_http: u8,
+        mut out_handle: u64,
+        mut out_status: u16,
+        mut out_retry_after_ms: u64,
+        mut err_out: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "brain_curl_open"
+
+    fn open_raw(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        allow_http: u8,
+        mut out_handle: u64,
+        mut out_status: u16,
+        mut out_retry_after_ms: u64,
+        mut err_out: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "brain_curl_open_raw"
+
+    fn read(
+        handle: u64,
+        mut out_buf: [u8],
+        mut out_n: u64,
+        mut out_done: u8,
+        mut err_out: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "brain_curl_read"
+
+    fn get_location(
+        handle: u64,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) = "brain_curl_get_location"
+
+    fn close(handle: u64) = "brain_curl_close"
+}
+
+priv fn classify_curl_error(rc: i32, detail: str) -> TransportError {
+    if rc == CURL_ERR_INVALID_HEADER {
+        return TransportError.InvalidHeader { detail: "invalid HTTP header" }
+    }
+    if rc == CURL_ERR_TIMEOUT {
+        return TransportError.Timeout { detail: "" }
+    }
+    let safe_detail = sanitize_error_detail(detail)
+    TransportError.Network { detail: "network error: $safe_detail" }
+}
+
+priv fn write_thinking_stderr(reasoning: str) needs { std.sys.Stdio } {
+    if reasoning.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Stdio.write_err_bytes(reasoning)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn stream_chat_via_curl(
+    call: ChatCall,
+    mut streamed_out: bool,
+) -> TransportResult needs { CurlSys, std.sys.Stdio } {
+    let url = call.base_url.clone()
+    url.push("/chat/completions")
+    let req_body = if call.request_body.len() > 0u64 {
+        call.request_body.clone()
+    } else {
+        encode_chat_request(call.model, call.prompt)
+    }
+    let budget_ms = std.num.max(call.timeout_ms, 1u64)
+    let allow_http_u8: u8 = if call.allow_http { 1u8 } else { 0u8 }
+
+    let url_bytes = std.bytes.of_str(url)
+    let body_bytes = std.bytes.of_str(req_body)
+    let err_buf = Vec.filled<u8>(ERR_BUF_CAP, 0u8)
+
+    let handle: u64 = 0u64
+    let status: u16 = 0u16
+    let retry_after_ms: u64 = 0u64
+    let err_len: u64 = 0u64
+
+    let open_rc: i32 = if call.extra_headers.len() == 0u64 {
+        let key_bytes = std.bytes.of_str(call.api_key)
+        defer key_bytes.zeroize()
+        let ua_bytes = std.bytes.of_str(call.user_agent)
+        CurlSys.open(
+            url_bytes.view_of(),
+            key_bytes.view_of(),
+            ua_bytes.view_of(),
+            body_bytes.view_of(),
+            budget_ms,
+            allow_http_u8,
+            mut handle,
+            mut status,
+            mut retry_after_ms,
+            mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+            mut err_len,
+        )
+    } else {
+        let hdr_bytes: std.bytes.Bytes = try {
+            build_chat_headers_crlf(call.api_key, call.user_agent, call.extra_headers)?
+        } catch {
+            err => return TransportResult.Err { err },
+        }
+        defer hdr_bytes.zeroize()
+        let method_bytes = std.bytes.of_str("POST")
+        CurlSys.open_raw(
+            method_bytes.view_of(),
+            url_bytes.view_of(),
+            hdr_bytes.view_of(),
+            body_bytes.view_of(),
+            budget_ms,
+            allow_http_u8,
+            mut handle,
+            mut status,
+            mut retry_after_ms,
+            mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+            mut err_len,
+        )
+    }
+
+    if open_rc != CURL_ERR_OK {
+        if open_rc == CURL_ERR_INVALID_HEADER {
+            return TransportResult.Err {
+                err: TransportError.InvalidHeader { detail: "invalid HTTP header (check api_key)" },
+            }
+        }
+        let take = std.num.min(err_len, ERR_BUF_CAP)
+        let detail = bytes_to_valid_utf8_lossy(err_buf.view_of()[0u64..take])
+        return TransportResult.Err { err: classify_curl_error(open_rc, detail) }
+    }
+    defer CurlSys.close(handle)
+
+    let chunk_buf = Vec.filled<u8>(READ_CHUNK_BYTES, 0u8)
+
+    if status < 200u16 || status >= 300u16 {
+        let err_body = std.bytes.Bytes.new()
+        loop {
+            let got_n: u64 = 0u64
+            let done_u8: u8 = 0u8
+            let r_err_len: u64 = 0u64
+            let rc = CurlSys.read(
+                handle,
+                mut chunk_buf.items.slice_mut(0u64, READ_CHUNK_BYTES),
+                mut got_n,
+                mut done_u8,
+                mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+                mut r_err_len,
+            )
+            if rc != CURL_ERR_OK {
+                break
+            }
+            if got_n > 0u64 {
+                let remaining = MAX_ERROR_BODY_BYTES - err_body.len()
+                if remaining > 0u64 {
+                    let take = std.num.min(remaining, std.num.min(got_n, READ_CHUNK_BYTES))
+                    err_body.push_bytes(chunk_buf.view_of()[0u64..take])
+                }
+            }
+            if done_u8 != 0u8 || err_body.len() >= MAX_ERROR_BODY_BYTES {
+                break
+            }
+        }
+        let body_text = truncate_utf8(bytes_to_valid_utf8_lossy(err_body.view_of()), 400u64)
+        return TransportResult.Err {
+            err: TransportError.Status {
+                status: status.to_u64(),
+                body: body_text,
+                retry_after_ms,
+            },
+        }
+    }
+
+    let parser = SseParser.new()
+    let write_failed: Option<str> = .None
+    loop {
+        let got_n: u64 = 0u64
+        let done_u8: u8 = 0u8
+        let r_err_len: u64 = 0u64
+        let rc = CurlSys.read(
+            handle,
+            mut chunk_buf.items.slice_mut(0u64, READ_CHUNK_BYTES),
+            mut got_n,
+            mut done_u8,
+            mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+            mut r_err_len,
+        )
+        if rc != CURL_ERR_OK {
+            let take = std.num.min(r_err_len, ERR_BUF_CAP)
+            let detail = bytes_to_valid_utf8_lossy(err_buf.view_of()[0u64..take])
+            return TransportResult.Err { err: classify_curl_error(rc, detail) }
+        }
+        if got_n > 0u64 {
+            let take = std.num.min(got_n, READ_CHUNK_BYTES)
+            let deltas = parser.feed_bytes(chunk_buf.view_of()[0u64..take])
+            if call.stream_stdout && write_failed.is_none() {
+                for d in deltas {
+                    if call.show_thinking && d.reasoning.len() > 0u64 {
+                        write_thinking_stderr(d.reasoning)
+                    }
+                    if d.content.len() > 0u64 {
+                        try {
+                            std.sys.Stdio.write_out(d.content)?
+                            streamed_out = true
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                write_failed = .Some("failed writing streamed output to stdout")
+                                break
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        if done_u8 != 0u8 || parser.is_stopped() || write_failed.is_some() {
+            break
+        }
+    }
+
+    let trailing: Vec<Delta> = []
+    let outcome = parser.finish(call.allow_incomplete, mut trailing)
+    if call.stream_stdout && write_failed.is_none() {
+        for d in trailing {
+            if call.show_thinking && d.reasoning.len() > 0u64 {
+                write_thinking_stderr(d.reasoning)
+            }
+            if d.content.len() > 0u64 {
+                try {
+                    std.sys.Stdio.write_out(d.content)?
+                    streamed_out = true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        write_failed = .Some("failed writing streamed output to stdout")
+                        break
+                    },
+                }
+            }
+        }
+    }
+
+    if write_failed is .Some(detail) {
+        return TransportResult.Err { err: TransportError.StdoutWriteFailed { detail } }
+    }
+
+    match outcome {
+        StreamFinish.Ok { result } => TransportResult.Ok { result },
+        StreamFinish.StatusError { err } => {
+            TransportResult.Err {
+                err: TransportError.Status {
+                    status: err.status,
+                    body: err.body,
+                    retry_after_ms: 0u64,
+                },
+            }
+        },
+        StreamFinish.Incomplete { end, chars } => {
+            TransportResult.Err { err: TransportError.Incomplete { end, chars } }
+        },
+        StreamFinish.Empty { detail } => {
+            TransportResult.Err { err: TransportError.Network { detail } }
+        },
+        StreamFinish.Interrupted { detail } => {
+            TransportResult.Err { err: TransportError.Network { detail } }
+        },
+    }
+}
+
+priv fn raw_request_via_curl(req: RawRequest) -> RawResult needs { CurlSys } {
+    let target: RawUrlTarget = try {
+        validate_raw_url(req.url)?
+    } catch {
+        err => return RawResult.Err { err },
+    }
+    if req.method != "GET" && req.method != "POST" {
+        return RawResult.Err {
+            err: TransportError.InvalidHeader {
+                detail: "unsupported HTTP method (only GET and POST are supported)",
+            },
+        }
+    }
+    let _checked_headers: Vec<HttpHeader> = try {
+        parse_crlf_headers(req.headers)?
+    } catch {
+        err => return RawResult.Err { err },
+    }
+
+    let budget_ms = std.num.max(req.timeout_ms, 1u64)
+    let allow_http_u8: u8 = if target.is_https { 0u8 } else { 1u8 }
+
+    let method_bytes = std.bytes.of_str(req.method)
+    let url_bytes = std.bytes.of_str(target.url)
+    defer url_bytes.zeroize()
+    let hdr_bytes = std.bytes.of_str(req.headers)
+    defer hdr_bytes.zeroize()
+    let err_buf = Vec.filled<u8>(ERR_BUF_CAP, 0u8)
+
+    let handle: u64 = 0u64
+    let status: u16 = 0u16
+    let retry_after_ms: u64 = 0u64
+    let err_len: u64 = 0u64
+    let open_rc = CurlSys.open_raw(
+        method_bytes.view_of(),
+        url_bytes.view_of(),
+        hdr_bytes.view_of(),
+        req.body.view_of(),
+        budget_ms,
+        allow_http_u8,
+        mut handle,
+        mut status,
+        mut retry_after_ms,
+        mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+        mut err_len,
+    )
+    if open_rc != CURL_ERR_OK {
+        let take = std.num.min(err_len, ERR_BUF_CAP)
+        let detail = bytes_to_valid_utf8_lossy(err_buf.view_of()[0u64..take])
+        return RawResult.Err { err: classify_curl_error(open_rc, detail) }
+    }
+    defer CurlSys.close(handle)
+
+    // capture_location 为真且状态码为 302：不跟跳，直接返回 Location 头原值字节（限 4KB，缺头为空），不读响应体。
+    if req.capture_location && status == 302u16 {
+        let loc_buf = Vec.filled<u8>(MAX_LOCATION_BYTES, 0u8)
+        let loc_len: u64 = 0u64
+        CurlSys.get_location(
+            handle,
+            mut loc_buf.items.slice_mut(0u64, MAX_LOCATION_BYTES),
+            mut loc_len,
+        )
+        let take = std.num.min(loc_len, MAX_LOCATION_BYTES)
+        return RawResult.Ok {
+            status: 302u64,
+            body: loc_buf.view_of()[0u64..take].to_vec(),
+        }
+    }
+
+    // capture_retry_after 为真且状态码为 429：提取 Retry-After 与截断错误体返回 TransportError.Status。
+    if req.capture_retry_after && status == 429u16 {
+        let err_chunk = Vec.filled<u8>(READ_CHUNK_BYTES, 0u8)
+        let err_body = std.bytes.Bytes.new()
+        loop {
+            let got_n: u64 = 0u64
+            let done_u8: u8 = 0u8
+            let r_err_len: u64 = 0u64
+            let rc = CurlSys.read(
+                handle,
+                mut err_chunk.items.slice_mut(0u64, READ_CHUNK_BYTES),
+                mut got_n,
+                mut done_u8,
+                mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+                mut r_err_len,
+            )
+            if rc != CURL_ERR_OK {
+                break
+            }
+            if got_n > 0u64 {
+                let remaining = MAX_ERROR_BODY_BYTES - err_body.len()
+                if remaining > 0u64 {
+                    let take = std.num.min(remaining, std.num.min(got_n, READ_CHUNK_BYTES))
+                    err_body.push_bytes(err_chunk.view_of()[0u64..take])
+                }
+            }
+            if done_u8 != 0u8 || err_body.len() >= MAX_ERROR_BODY_BYTES {
+                break
+            }
+        }
+        let body_text = truncate_utf8(bytes_to_valid_utf8_lossy(err_body.view_of()), 400u64)
+        return RawResult.Err {
+            err: TransportError.Status {
+                status: 429u64,
+                body: body_text,
+                retry_after_ms,
+            },
+        }
+    }
+
+    let chunk_buf = Vec.filled<u8>(RAW_READ_CHUNK_BYTES, 0u8)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let got_n: u64 = 0u64
+        let done_u8: u8 = 0u8
+        let r_err_len: u64 = 0u64
+        let rc = CurlSys.read(
+            handle,
+            mut chunk_buf.items.slice_mut(0u64, RAW_READ_CHUNK_BYTES),
+            mut got_n,
+            mut done_u8,
+            mut err_buf.items.slice_mut(0u64, ERR_BUF_CAP),
+            mut r_err_len,
+        )
+        if rc != CURL_ERR_OK {
+            let take = std.num.min(r_err_len, ERR_BUF_CAP)
+            let detail = bytes_to_valid_utf8_lossy(err_buf.view_of()[0u64..take])
+            return RawResult.Err { err: classify_curl_error(rc, detail) }
+        }
+        if got_n > 0u64 {
+            let take = std.num.min(got_n, RAW_READ_CHUNK_BYTES)
+            if take > req.max_bytes || out.len() > req.max_bytes - take {
+                return RawResult.Err {
+                    err: TransportError.Network {
+                        detail: "response body exceeds maximum allowed size (${req.max_bytes} bytes)",
+                    },
+                }
+            }
+            out.push_bytes(chunk_buf.view_of()[0u64..take])
+        }
+        if done_u8 != 0u8 {
+            break
+        }
+    }
+
+    RawResult.Ok {
+        status: status.to_u64(),
+        body: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+pub layer TransportCurl: ChatTransport needs { CurlSys, std.sys.Stdio } {
+    fn cancel() { CurlSys.cancel() }
+    fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult {
+        stream_chat_via_curl(call, mut streamed_out)
+    }
+}
+
+pub layer RawCurl: RawTransport needs { CurlSys } {
+    fn request(req: RawRequest) -> RawResult {
+        raw_request_via_curl(req)
+    }
+}

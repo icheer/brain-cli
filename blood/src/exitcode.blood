@@ -1,0 +1,134 @@
+namespace brain
+
+// 退出码规范（与 Go 版 internal/exitcode/exitcode.go 对齐）：
+// 退出码是宿主 Agent 消费的第一优先级信号，全程序统一从此模块取值。
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_USAGE: u8 = 1u8
+pub const EXIT_AUTH: u8 = 2u8
+pub const EXIT_RATE_LIMIT: u8 = 3u8
+pub const EXIT_TIMEOUT: u8 = 4u8
+pub const EXIT_UPSTREAM: u8 = 5u8
+pub const EXIT_INPUT_TOO_LARGE: u8 = 6u8
+pub const EXIT_CONFIG_MISSING: u8 = 7u8
+pub const EXIT_INTERRUPT: u8 = 130u8
+
+// 统一错误描述结构，同时用于 stderr 诊断与 --json 的 error 字段序列化。
+@derive(std.Eq)
+pub struct ErrorInfo {
+    pub code: u8,
+    pub kind: str,
+    pub message: str,
+    pub retryable: bool,
+    pub upstream_status: u64 = 0u64,
+    pub attempted_models: Vec<str> = [],
+}
+
+// 按退出码映射机器可读错误分类与可重试标志（兜底路径，对应 Go 版 errorTypeForCode）。
+pub fn error_type_for_code(code: u8) -> (str, bool) {
+    if code == EXIT_AUTH {
+        ("auth", false)
+    } else if code == EXIT_RATE_LIMIT {
+        ("rate_limited", true)
+    } else if code == EXIT_TIMEOUT {
+        ("timeout", true)
+    } else if code == EXIT_INPUT_TOO_LARGE {
+        ("input_too_large", false)
+    } else if code == EXIT_CONFIG_MISSING {
+        ("config_missing", false)
+    } else if code == EXIT_INTERRUPT {
+        ("interrupted", false)
+    } else if code == EXIT_USAGE {
+        ("usage", false)
+    } else {
+        ("upstream", true)
+    }
+}
+
+// 由退出码和错误文案构造 ErrorInfo（不含 upstream_status 与 attempted_models）。
+pub fn make_code_error(code: u8, message: str) -> ErrorInfo {
+    let (kind, retryable) = error_type_for_code(code)
+    ErrorInfo {
+        code,
+        kind,
+        message: message.clone(),
+        retryable,
+        upstream_status: 0u64,
+        attempted_models: [],
+    }
+}
+
+// 判定非 2xx 响应是否属于模型不存在/无可用渠道（与 Go 版 app.IsModelError 保持一致）。
+// 401/403/429 不纳入模型错误判定，避免限流文案中的 "for model xxx" 造成误判。
+pub fn is_model_error(status: u64, body: str) -> bool {
+    if status == 401u64 || status == 403u64 || status == 429u64 {
+        return false
+    }
+    if status == 404u64 {
+        return true
+    }
+    let b = std.text.ascii_lower_str(body)
+    b.contains("model_not_found")
+        || b.contains("model not found")
+        || b.contains("no such model")
+        || b.contains("does not exist")
+        || b.contains("unknown model")
+        || b.contains("invalid model")
+        || b.contains("unsupported model")
+        || b.contains("model is not supported")
+        || b.contains("no available channel")
+        || b.contains("no available account")
+        || body.contains("无可用渠道")
+        || body.contains("模型不存在")
+        || body.contains("未找到模型")
+}
+
+// 将 HTTP 状态码或流内错误事件归类为退出码、error.type 与 retryable。
+pub fn classify_status_error(status: u64, body: str, move attempted: Vec<str>) -> ErrorInfo {
+    let msg = "gateway returned HTTP $status: $body"
+    if status == 401u64 || status == 403u64 {
+        ErrorInfo {
+            code: EXIT_AUTH,
+            kind: "auth",
+            message: msg,
+            retryable: false,
+            upstream_status: status,
+            attempted_models: move attempted,
+        }
+    } else if status == 429u64 {
+        ErrorInfo {
+            code: EXIT_RATE_LIMIT,
+            kind: "rate_limited",
+            message: msg,
+            retryable: true,
+            upstream_status: status,
+            attempted_models: move attempted,
+        }
+    } else if status == 404u64 || is_model_error(status, body) {
+        ErrorInfo {
+            code: EXIT_UPSTREAM,
+            kind: "model_not_found",
+            message: msg,
+            retryable: false,
+            upstream_status: status,
+            attempted_models: move attempted,
+        }
+    } else if status >= 500u64 {
+        ErrorInfo {
+            code: EXIT_UPSTREAM,
+            kind: "upstream",
+            message: msg,
+            retryable: true,
+            upstream_status: status,
+            attempted_models: move attempted,
+        }
+    } else {
+        ErrorInfo {
+            code: EXIT_UPSTREAM,
+            kind: "invalid_request",
+            message: msg,
+            retryable: false,
+            upstream_status: status,
+            attempted_models: move attempted,
+        }
+    }
+}

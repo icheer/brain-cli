@@ -1,0 +1,10 @@
+namespace brain
+
+// 默认构建入口：接线官方 AWS-LC TLS 后端（tls.awslc.Sys + tls.awslc.Live）、
+// 系统信任根（std.sys.Host 内含 std.sys.TlsRoots.Live）与 TransportAwsLc 传输适配器，
+// 全部业务逻辑均由共享模块 app.blood / engine.blood / config.blood / sse.blood 驱动。
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, TransportAwsLc, RawAwsLc } {
+        dispatch(std.os.args().view_of())
+    }
+}

@@ -1,0 +1,477 @@
+namespace brain
+
+// 聊天三原语（ask / compare / council）完整 CLI 参数解析（与 Go 版 cmd/{ask,compare,council}.go 对齐）。
+// 仍保持不设 --config（配置路径由 BRAIN_CONFIG 或跨平台默认用户配置目录确定）。
+
+@derive(std.Eq)
+pub struct AskOpts {
+    pub model: str = "",
+    pub files: Vec<str> = [],
+    pub images: Vec<str> = [],
+    pub system: Vec<str> = [],
+    pub timeout: i64 = 0i64,
+    pub max_input_bytes: i64 = 0i64,
+    pub max_output_tokens: i64 = 0i64,
+    pub reasoning_effort: str = "",
+    pub extra_body: Vec<str> = [],
+    pub extra_headers: Vec<str> = [],
+    pub json_out: bool = false,
+    pub stream: bool = false,
+    pub show_thinking: bool = false,
+    pub quiet: bool = false,
+    pub dry_run: bool = false,
+    pub prompts: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub struct CompareOpts {
+    pub models: Vec<str> = [],
+    pub files: Vec<str> = [],
+    pub images: Vec<str> = [],
+    pub system: Vec<str> = [],
+    pub timeout: i64 = 0i64,
+    pub max_input_bytes: i64 = 0i64,
+    pub max_output_tokens: i64 = 0i64,
+    pub reasoning_effort: str = "",
+    pub extra_body: Vec<str> = [],
+    pub extra_headers: Vec<str> = [],
+    pub json_out: bool = false,
+    pub quiet: bool = false,
+    pub dry_run: bool = false,
+    pub blind: bool = false,
+    pub prompts: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub struct CouncilOpts {
+    pub models: Vec<str> = [],
+    pub rounds: i64 = 2i64,
+    pub order: str = "",
+    pub files: Vec<str> = [],
+    pub images: Vec<str> = [],
+    pub system: Vec<str> = [],
+    pub timeout: i64 = 0i64,
+    pub max_input_bytes: i64 = 0i64,
+    pub max_output_tokens: i64 = 0i64,
+    pub reasoning_effort: str = "",
+    pub extra_body: Vec<str> = [],
+    pub extra_headers: Vec<str> = [],
+    pub json_out: bool = false,
+    pub quiet: bool = false,
+    pub dry_run: bool = false,
+    pub blind: bool = false,
+    pub prompts: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub enum CliAction {
+    ShowRootHelp,
+    ShowAskHelp,
+    ShowCompareHelp,
+    ShowCouncilHelp,
+    RunAsk { opts: AskOpts },
+    RunCompare { opts: CompareOpts },
+    RunCouncil { opts: CouncilOpts },
+    ParseError { message: str },
+}
+
+pub fn root_help_text() -> str {
+    "brain (experimental / blood 0.0.30, test data only) - OpenAI-compatible LLM CLI\n\nNotice:\n  Experimental Blood 0.0.30 build for local/test gateways and test data only.\n  Do not use real production API keys or sensitive data.\n\nUsage:\n  brain ask [-m MODEL] [-e EFFORT] [-f FILE]... [-i IMAGE]... [-s SYSTEM]... [flags] [PROMPT...]\n  brain compare -m MODEL... [-f FILE]... [-i IMAGE]... [-s SYSTEM]... [flags] [PROMPT...]\n  brain council -m MODEL... [-r ROUNDS] [--order MODE] [-f FILE]... [-i IMAGE]... [-s SYSTEM]... [flags] [PROMPT...]\n\nConfiguration:\n  BRAIN_CONFIG         Path to config.yaml (default: $$XDG_CONFIG_HOME/brain/config.yaml or ~/.config/brain/config.yaml)\n  BRAIN_BASE_URL       https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]\n  BRAIN_API_KEY        Bearer token (test key only)\n  BRAIN_DEFAULT_MODEL  Default model or alias when -m is omitted\n  BRAIN_TIMEOUT        Overall timeout in seconds (overrides config.yaml)\n"
+}
+
+pub fn ask_help_text() -> str {
+    "brain ask (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain ask [-m MODEL] [-e EFFORT] [-f FILE]... [-i IMAGE]... [-s SYSTEM]... [flags] [PROMPT...]\n\nFlags:\n  -m, --model MODEL             model alias or literal model ID (defaults to default_model)\n  -f, --file PATH               text file attachment, repeatable\n  -i, --image PATH|URL          image (local path or http(s) URL), repeatable\n  -s, --system TEXT             system prompt, repeatable (joined by blank line)\n  -e, --reasoning-effort TIER   reasoning effort pass-through\n  --max-output-tokens N         output budget max_tokens pass-through (0-1000000)\n  --max-input-bytes N           input text byte limit (0-1073741824)\n  --extra-body JSON|@FILE       extra request body JSON object, repeatable\n  --extra-headers JSON|@FILE    extra HTTP headers JSON object, repeatable\n  --timeout N                   overall timeout in seconds (0-86400; default 300)\n  -q, --quiet                   suppress heartbeat/elapsed/failover stderr chatter\n  --dry-run                     print assembled messages as single-line JSON (zero network)\n  --json                        single-line JSON output\n  --stream                      stream content deltas to stdout incrementally\n  --show-thinking               print reasoning to stderr (streams alongside --stream)\n  -h, --help                    help for ask\n"
+}
+
+pub fn compare_help_text() -> str {
+    "brain compare (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain compare -m MODEL... [-f FILE]... [-i IMAGE]... [-s SYSTEM]... [flags] [PROMPT...]\n\nFlags:\n  -m, --model MODEL             model alias (expands group) or literal ID; repeatable/comma-separated (>=2)\n  -f, --file PATH               text file attachment, repeatable\n  -i, --image PATH|URL          image (local path or http(s) URL), repeatable\n  -s, --system TEXT             system prompt, repeatable\n  -e, --reasoning-effort TIER   reasoning effort pass-through\n  --max-output-tokens N         output budget max_tokens pass-through (0-1000000)\n  --max-input-bytes N           input text byte limit (0-1073741824)\n  --extra-body JSON|@FILE       extra request body JSON object, repeatable\n  --extra-headers JSON|@FILE    extra HTTP headers JSON object, repeatable\n  --timeout N                   shared overall timeout in seconds (0-86400)\n  -q, --quiet                   suppress heartbeat/elapsed stderr chatter\n  --blind                       anonymize models as Model_A/B/... (real mapping on stderr)\n  --dry-run                     print assembled messages and model group (zero network)\n  --json                        single-line JSON output with responses[]\n  -h, --help                    help for compare\n"
+}
+
+pub fn council_help_text() -> str {
+    "brain council (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain council -m MODEL... [-r ROUNDS] [--order MODE] [-f FILE]... [-i IMAGE]... [-s SYSTEM]... [flags] [PROMPT...]\n\nFlags:\n  -m, --model MODEL             model alias (expands group) or literal ID; repeatable/comma-separated (>=2)\n  -r, --rounds N                round budget (1-20; default 2)\n  --order MODE                  round 2+ speaking order: rotate|fixed|snake (default: fixed for 2 seats, rotate for >=3)\n  -f, --file PATH               text file attachment, repeatable\n  -i, --image PATH|URL          image (local path or http(s) URL), repeatable\n  -s, --system TEXT             system prompt appended after council rules (good for seat-lens table)\n  -e, --reasoning-effort TIER   reasoning effort pass-through\n  --max-output-tokens N         output budget max_tokens pass-through (0-1000000)\n  --max-input-bytes N           input text byte limit (0-1073741824)\n  --extra-body JSON|@FILE       extra request body JSON object, repeatable\n  --extra-headers JSON|@FILE    extra HTTP headers JSON object, repeatable\n  --timeout N                   per-speech timeout in seconds (0-86400)\n  -q, --quiet                   suppress heartbeat/progress/elapsed stderr chatter\n  --blind                       blind debate: seats anonymized as Model_A/B/... throughout prompts and output\n  --dry-run                     print council rules, schedule and round-1 seat-0 messages (zero network)\n  --json                        single-line JSON output with status/usage/transcript[]\n  -h, --help                    help for council\n"
+}
+
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    try {
+        let v = std.num.parse_i64(raw)?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv enum FlagVal {
+    NotMatched,
+    Missing { flag: str },
+    Value { val: str, step: u64 },
+}
+
+priv fn match_value_flag(args: [str], i: u64, short_name: str, long_name: str) -> FlagVal {
+    let arg = args[i]
+    if (short_name.len() > 0u64 && arg == short_name) || arg == long_name {
+        if i + 1u64 >= args.len {
+            return FlagVal.Missing { flag: arg.clone() }
+        }
+        return FlagVal.Value { val: args[i + 1u64].clone(), step: 2u64 }
+    }
+    let long_eq = "${long_name}="
+    if arg.starts_with(long_eq) {
+        return FlagVal.Value { val: arg[long_eq.len()..].clone(), step: 1u64 }
+    }
+    if short_name.len() > 0u64 {
+        let short_eq = "${short_name}="
+        if arg.starts_with(short_eq) {
+            return FlagVal.Value { val: arg[short_eq.len()..].clone(), step: 1u64 }
+        }
+    }
+    FlagVal.NotMatched
+}
+
+priv fn parse_ask_args(args: [str]) -> CliAction {
+    let opts = AskOpts {}
+    let i: u64 = 1u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            opts.prompts.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            end_of_flags = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return CliAction.ShowAskHelp }
+        if arg == "--json" { opts.json_out = true; i += 1u64; continue }
+        if arg == "--stream" { opts.stream = true; i += 1u64; continue }
+        if arg == "--show-thinking" { opts.show_thinking = true; i += 1u64; continue }
+        if arg == "-q" || arg == "--quiet" { opts.quiet = true; i += 1u64; continue }
+        if arg == "--dry-run" { opts.dry_run = true; i += 1u64; continue }
+
+        match match_value_flag(args, i, "-m", "--model") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.model = val; i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-f", "--file") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.files.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-i", "--image") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.images.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-s", "--system") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.system.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-e", "--reasoning-effort") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.reasoning_effort = val; i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--extra-body") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.extra_body.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--extra-headers") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.extra_headers.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--timeout") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--timeout\" flag" }
+                }
+                opts.timeout = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--max-input-bytes") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--max-input-bytes\" flag" }
+                }
+                opts.max_input_bytes = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--max-output-tokens") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--max-output-tokens\" flag" }
+                }
+                opts.max_output_tokens = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+
+        if arg.starts_with("-") && arg != "-" {
+            return CliAction.ParseError { message: "unknown flag: $arg" }
+        }
+        opts.prompts.push(arg.clone())
+        i += 1u64
+    }
+    CliAction.RunAsk { opts }
+}
+
+priv fn parse_compare_args(args: [str]) -> CliAction {
+    let opts = CompareOpts {}
+    let i: u64 = 1u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            opts.prompts.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" { end_of_flags = true; i += 1u64; continue }
+        if arg == "-h" || arg == "--help" { return CliAction.ShowCompareHelp }
+        if arg == "--json" { opts.json_out = true; i += 1u64; continue }
+        if arg == "-q" || arg == "--quiet" { opts.quiet = true; i += 1u64; continue }
+        if arg == "--dry-run" { opts.dry_run = true; i += 1u64; continue }
+        if arg == "--blind" { opts.blind = true; i += 1u64; continue }
+
+        match match_value_flag(args, i, "-m", "--model") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.models.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-f", "--file") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.files.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-i", "--image") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.images.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-s", "--system") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.system.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-e", "--reasoning-effort") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.reasoning_effort = val; i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--extra-body") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.extra_body.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--extra-headers") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.extra_headers.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--timeout") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--timeout\" flag" }
+                }
+                opts.timeout = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--max-input-bytes") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--max-input-bytes\" flag" }
+                }
+                opts.max_input_bytes = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--max-output-tokens") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--max-output-tokens\" flag" }
+                }
+                opts.max_output_tokens = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+
+        if arg.starts_with("-") && arg != "-" {
+            return CliAction.ParseError { message: "unknown flag: $arg" }
+        }
+        opts.prompts.push(arg.clone())
+        i += 1u64
+    }
+    CliAction.RunCompare { opts }
+}
+
+priv fn parse_council_args(args: [str]) -> CliAction {
+    let opts = CouncilOpts {}
+    let i: u64 = 1u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            opts.prompts.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" { end_of_flags = true; i += 1u64; continue }
+        if arg == "-h" || arg == "--help" { return CliAction.ShowCouncilHelp }
+        if arg == "--json" { opts.json_out = true; i += 1u64; continue }
+        if arg == "-q" || arg == "--quiet" { opts.quiet = true; i += 1u64; continue }
+        if arg == "--dry-run" { opts.dry_run = true; i += 1u64; continue }
+        if arg == "--blind" { opts.blind = true; i += 1u64; continue }
+
+        match match_value_flag(args, i, "-m", "--model") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.models.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-r", "--rounds") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--rounds\" flag" }
+                }
+                opts.rounds = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--order") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.order = val; i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-f", "--file") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.files.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-i", "--image") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.images.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-s", "--system") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.system.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "-e", "--reasoning-effort") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.reasoning_effort = val; i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--extra-body") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.extra_body.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--extra-headers") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => { opts.extra_headers.push(move val); i += step; continue },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--timeout") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--timeout\" flag" }
+                }
+                opts.timeout = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--max-input-bytes") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--max-input-bytes\" flag" }
+                }
+                opts.max_input_bytes = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+        match match_value_flag(args, i, "", "--max-output-tokens") {
+            FlagVal.Missing { flag } => return CliAction.ParseError { message: "flag needs an argument: $flag" },
+            FlagVal.Value { val, step } => {
+                let .Some(v) = parse_i64_opt(val) else {
+                    return CliAction.ParseError { message: "invalid argument \"$val\" for \"--max-output-tokens\" flag" }
+                }
+                opts.max_output_tokens = v
+                i += step
+                continue
+            },
+            FlagVal.NotMatched => (),
+        }
+
+        if arg.starts_with("-") && arg != "-" {
+            return CliAction.ParseError { message: "unknown flag: $arg" }
+        }
+        opts.prompts.push(arg.clone())
+        i += 1u64
+    }
+    CliAction.RunCouncil { opts }
+}
+
+pub fn parse_cli(args: [str]) -> CliAction {
+    if args.len == 0u64 {
+        return CliAction.ShowRootHelp
+    }
+    let first = args[0u64]
+    if first == "-h" || first == "--help" || first == "help" {
+        if first == "help" && args.len >= 2u64 {
+            let topic = args[1u64]
+            if topic == "ask" { return CliAction.ShowAskHelp }
+            if topic == "compare" { return CliAction.ShowCompareHelp }
+            if topic == "council" { return CliAction.ShowCouncilHelp }
+        }
+        return CliAction.ShowRootHelp
+    }
+    if first == "ask" {
+        return parse_ask_args(args)
+    }
+    if first == "compare" {
+        return parse_compare_args(args)
+    }
+    if first == "council" {
+        return parse_council_args(args)
+    }
+    if first.starts_with("-") {
+        return CliAction.ParseError { message: "unknown flag: $first" }
+    }
+    CliAction.ParseError { message: "unsupported command \"$first\" (chat commands: ask, compare, council)" }
+}

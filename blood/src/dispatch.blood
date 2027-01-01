@@ -1,0 +1,56 @@
+namespace brain
+
+// 只在最外层处理命令路由与帮助，不加载配置或访问网关。
+priv fn cli_write(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        EXIT_OK
+    } catch {
+        std.sys.IoError { .. } => EXIT_USAGE,
+    }
+}
+
+priv fn show_topic(args: [str]) -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let zh = cli_chinese()
+    let topic = if args.len == 0u64 {
+        ""
+    } else if args[0u64] == "config" && args.len > 1u64 && !args[1u64].starts_with("-") {
+        "config ${args[1u64]}"
+    } else {
+        args[0u64].clone()
+    }
+    if cli_help(topic, zh) is .Some(msg) {
+        return cli_write(msg)
+    }
+    std.sys.Stdio.eprintln(if zh { "brain: 未知的帮助主题 $topic" } else { "brain: unknown help topic $topic" })
+    EXIT_USAGE
+}
+
+pub fn dispatch(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks, ChatTransport, RawTransport
+} {
+    if args.len == 0u64 { return show_topic(args) }
+    let cmd = args[0u64]
+    let rest = args[1u64..]
+    if cmd == "-v" || cmd == "--version" {
+        return cli_write("brain $BRAIN_VERSION (blood)\n")
+    }
+    if cmd == "help" { return show_topic(rest) }
+    if cmd == "-h" || cmd == "--help" { return show_topic(args[0u64..0u64]) }
+    if cmd == "config" && rest.len == 0u64 { return show_topic(args) }
+    let i = 1u64
+    while i < args.len {
+        if args[i] == "--" { break }
+        if args[i] == "-h" || args[i] == "--help" { return show_topic(args[0u64..i]) }
+        i += 1u64
+    }
+    if cmd == "models" { return run_models_cmd(rest) }
+    if cmd == "ping" { return run_ping_cmd(rest) }
+    if cmd == "draw" { return run_draw_cmd(rest) }
+    if cmd == "decide" { return run_decide_cmd(rest) }
+    if cmd == "init" { return run_init_cmd(rest) }
+    if cmd == "config" { return run_config_cmd(rest) }
+    if cmd == "update" { return run_update_cmd(rest) }
+    run_cli(args)
+}

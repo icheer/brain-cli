@@ -72,7 +72,7 @@
 写给 Agent 的执行步骤：
 
 1. **放置技能目录**：将仓库的 `skills/brain/` 复制或软链到宿主技能目录——Claude Code 为 `~/.claude/skills/brain`（或项目内 `.claude/skills/brain`），其他宿主通常为 `.agents/skills/brain`。
-2. **安装二进制**：进入该技能目录运行 `bash install.sh`，从 GitHub Releases 下载对应平台二进制并做 SHA256 校验；追加 `--link` 可同时软链到 `/usr/local/bin` 供终端直接调用。
+2. **薄垫片开箱即用（或可选全局软链）**：技能目录已内置薄垫片 `bin/brain`（macOS/Linux/Git Bash）与 `bin/brain.cmd`（Windows CMD/PowerShell）；首次执行自动从 GitHub Releases 下载对应平台的 ~550–670 KB Blood slim 压缩包并做 SHA256 校验（落盘至 `bin/.brain`，进度仅输出到 `stderr`），之后原生零开销直跑。如需终端全局调用，可选进入技能目录运行 `bash install.sh --link`。
 3. **自检与用户侧配密钥**：运行 `brain ping`。未配置时会以退出码 `7` 给出提示——此时请**用户在自己的终端亲手运行 `brain init`**。密钥直接写入本机 `0600` 配置文件，绝不经过 Agent 对话记录；Agent 不得代填、代敲或向用户索要明文密钥。
 
 二进制在当前会话立即可用；`SKILL.md` 从下一次 Agent 会话起生效。
@@ -278,7 +278,7 @@ brain draw --dry-run --aspect 1:1 --res 2K "单色命令行工具图标"
 
 ## 版本状态
 
-当前版本：**v0.13.9**（提供 macOS、Linux、Windows 的 `amd64` / `arm64` 静态编译 Go 二进制）。发布记录与安装包见 [GitHub Releases](https://github.com/icheer/brain-cli/releases)，架构决策见 [DESIGN.md](DESIGN.md) 第 0 节，里程碑历史（M0–M13）见第 7 节。
+当前版本：**v0.14.0**（提供 macOS、Linux、Windows 的 `amd64` / `arm64` Blood slim ~1 MB 原生二进制与技能薄垫片按需引导；纯 Go 历史版本封存于 [`archive/golang`](https://github.com/icheer/brain-cli/tree/archive/golang) 分支）。发布记录与安装包见 [GitHub Releases](https://github.com/icheer/brain-cli/releases)，架构决策见 [DESIGN.md](DESIGN.md) 第 0 节，里程碑历史（M0–M13）见第 7 节。
 
 ## 灵感来源
 

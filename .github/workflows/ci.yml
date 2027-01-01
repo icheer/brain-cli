@@ -16,12 +16,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Installer lint & POSIX guard smoke
+      - name: Installer & shim lint + POSIX guard smoke
         run: |
           bash -n skills/brain/install.sh
-          shellcheck skills/brain/install.sh
+          sh -n skills/brain/bin/brain
+          shellcheck skills/brain/install.sh skills/brain/bin/brain
           if command -v dash >/dev/null 2>&1; then
             ! dash skills/brain/install.sh 2>/dev/null
+            dash -n skills/brain/bin/brain
           fi
       - run: go vet ./...
       - run: go test -race ./...

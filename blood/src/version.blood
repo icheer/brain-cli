@@ -1,0 +1,5 @@
+namespace brain
+
+// 发布版本与默认 User-Agent 单一真相源（AWS-LC 与 slim 构建共享）。
+pub const BRAIN_VERSION: str = "0.14.0"
+pub const BRAIN_USER_AGENT: str = "brain/0.14.0"

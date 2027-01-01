@@ -1,0 +1,971 @@
+namespace brain
+
+// `brain models` 命令实现（严格对齐 Go 版 cmd/models.go 与 internal/app/modelscache.go）：
+// - 合并展示 config.yaml aliases 段与网关 /v1/models 可用列表；
+// - 远端列表按归一化 base_url 隔离缓存于用户缓存目录（brain/models.json），TTL 默认 24h；
+// - 支持 --refresh 强制拉取、--json 单行机器可读输出、网关不可达时自动降级使用同网关缓存；
+// - 纯 Blood 实现，通过 RawTransport 发起 GET /models，所有请求头防 CRLF 注入，响应体严格限长 1 MiB。
+
+const MODELS_FETCH_TIMEOUT_MS: u64 = 30000u64
+const MODELS_MAX_RESP_BYTES: u64 = 1048576u64
+const MODELS_MAX_CACHE_FILE_BYTES: u64 = 16777216u64
+const MODELS_MAX_TTL_SECS_CLAMP: i64 = 9000000000i64
+const MODELS_NANOS_PER_SEC: i64 = 1000000000i64
+
+@derive(std.Eq, Copy)
+pub struct ModelsOpts {
+    pub refresh: bool = false,
+    pub json_out: bool = false,
+}
+
+@derive(std.Eq)
+pub enum ModelsAction {
+    ShowHelp,
+    Run { opts: ModelsOpts },
+    ParseError { message: str },
+}
+
+@derive(std.Eq)
+pub enum ModelsGatewayErr {
+    Status { status: u64, body: str },
+    Timeout { detail: str },
+    InvalidHeader { detail: str },
+    TooLarge,
+    ParseFailed { reason: str, snippet: str },
+    Network { detail: str },
+}
+
+@derive(std.Eq)
+pub enum ModelsGatewayResult {
+    Ok { models: Vec<str> },
+    Err { err: ModelsGatewayErr },
+}
+
+@derive(std.Eq)
+pub struct ModelsCacheEntry {
+    pub fetched_at: Option<std.time.Timestamp> = .None,
+    pub models: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub struct ModelsCache {
+    pub entries: Map<str, ModelsCacheEntry> = Map.new(),
+}
+
+@derive(std.Eq)
+pub struct ModelsFetchOutcome {
+    pub models: Option<Vec<str>>,
+    pub from_cache: bool,
+    pub err: Option<ModelsGatewayErr>,
+}
+
+priv enum ModelsJsonParseResult {
+    Ok { models: Vec<str> },
+    Err { reason: str },
+}
+
+pub fn models_t(zh_text: str, en_text: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    if cli_chinese() {
+        zh_text.clone()
+    } else {
+        en_text.clone()
+    }
+}
+
+pub fn models_write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn models_effective_user_agent(cfg: Config) -> str {
+    if cfg.user_agent.len() > 0u64 {
+        cfg.user_agent.clone()
+    } else {
+        DEFAULT_USER_AGENT
+    }
+}
+
+// ── HTTP Header 组装与防 CRLF / 控制字符注入 ──
+
+pub fn models_is_valid_header_value(val: str) -> bool {
+    let bs: [u8] = val
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// 组装 GET /models 所需全部请求头（每行 Name: value\r\n，结尾含 CRLF），拒绝任何 CRLF/控制字符注入。
+pub fn models_build_json_headers(api_key: str, user_agent: str) -> Option<str> {
+    if api_key.len() == 0u64 || !models_is_valid_header_value(api_key) {
+        return .None
+    }
+    if user_agent.len() == 0u64 || !models_is_valid_header_value(user_agent) {
+        return .None
+    }
+    let out = std.text.with_capacity(api_key.len() + user_agent.len() + 64u64)
+    out.push("Authorization: Bearer ")
+    out.push(api_key)
+    out.push("\r\nUser-Agent: ")
+    out.push(user_agent)
+    out.push("\r\nAccept: application/json\r\n")
+    .Some(out)
+}
+
+// ── 网关 /v1/models 拉取、响应解析与错误分类 ──
+
+pub fn models_gateway_err_code(err: ModelsGatewayErr) -> u8 {
+    match err {
+        ModelsGatewayErr.Status { status, .. } => {
+            if status == 401u64 || status == 403u64 {
+                EXIT_AUTH
+            } else if status == 429u64 {
+                EXIT_RATE_LIMIT
+            } else {
+                EXIT_UPSTREAM
+            }
+        },
+        ModelsGatewayErr.Timeout { .. } => EXIT_TIMEOUT,
+        ModelsGatewayErr.InvalidHeader { .. } => EXIT_USAGE,
+        ModelsGatewayErr.TooLarge => EXIT_UPSTREAM,
+        ModelsGatewayErr.ParseFailed { .. } => EXIT_UPSTREAM,
+        ModelsGatewayErr.Network { .. } => EXIT_UPSTREAM,
+    }
+}
+
+pub fn models_gateway_err_message(err: ModelsGatewayErr, zh: bool) -> str {
+    match err {
+        ModelsGatewayErr.Status { status, body } => {
+            if zh {
+                "网关返回 HTTP $status: $body"
+            } else {
+                "gateway returned HTTP $status: $body"
+            }
+        },
+        ModelsGatewayErr.Timeout { detail } => {
+            let prefix = if zh { "请求超时" } else { "request timeout" }
+            if detail.len() == 0u64 {
+                prefix
+            } else {
+                "$prefix: $detail"
+            }
+        },
+        ModelsGatewayErr.InvalidHeader { detail } => detail.clone(),
+        ModelsGatewayErr.TooLarge => {
+            if zh {
+                "网关响应超过 1 MiB 上限"
+            } else {
+                "gateway response exceeds the 1 MiB limit"
+            }
+        },
+        ModelsGatewayErr.ParseFailed { reason, snippet } => {
+            if zh {
+                "解析网关响应失败: $reason（响应片段: $snippet）"
+            } else {
+                "failed to parse gateway response: $reason (response snippet: $snippet)"
+            }
+        },
+        ModelsGatewayErr.Network { detail } => {
+            if detail.starts_with("network error:") || detail.starts_with("网络错误:") {
+                detail.clone()
+            } else if zh {
+                "网络错误: $detail"
+            } else {
+                "network error: $detail"
+            }
+        },
+    }
+}
+
+priv fn models_parse_list_json(body: [u8]) -> ModelsJsonParseResult {
+    let val: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => {
+            return ModelsJsonParseResult.Err { reason: "invalid JSON" }
+        },
+    }
+    if !val.is_object() {
+        return ModelsJsonParseResult.Err { reason: "expected JSON object" }
+    }
+    let ids: Vec<str> = []
+    if val.get_view("data") is .Some(dv) {
+        if !dv.is_null() {
+            if !dv.is_array() {
+                return ModelsJsonParseResult.Err { reason: "\"data\" must be an array" }
+            }
+            let n = dv.len()
+            let i: u64 = 0u64
+            while i < n {
+                if dv.at_view(i) is .Some(item) {
+                    if !item.is_object() {
+                        return ModelsJsonParseResult.Err { reason: "\"data\" entry must be an object" }
+                    }
+                    if item.get_view("id") is .Some(idv) {
+                        if idv.is_null() {
+                            ids.push("")
+                        } else if idv.as_str() is .Some(id_str) {
+                            ids.push(id_str)
+                        } else {
+                            return ModelsJsonParseResult.Err { reason: "\"data[].id\" must be a string" }
+                        }
+                    } else {
+                        ids.push("")
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    ids.sort()
+    ModelsJsonParseResult.Ok { models: ids }
+}
+
+// 直接向网关发起 GET {base_url}/models 并返回排序后的模型 ID 列表（不读写缓存，models 与 ping 共用）。
+pub fn models_list_from_gateway(
+    base_url: str,
+    api_key: str,
+    user_agent: str,
+    timeout_ms: u64,
+) -> ModelsGatewayResult needs { RawTransport } {
+    let .Some(headers) = models_build_json_headers(api_key, user_agent) else {
+        return ModelsGatewayResult.Err {
+            err: ModelsGatewayErr.InvalidHeader {
+                detail: "invalid HTTP header (check api_key or user_agent)",
+            },
+        }
+    }
+    let url = base_url.clone()
+    url.push("/models")
+    let req = RawRequest {
+        url,
+        method: "GET",
+        headers,
+        body: [],
+        timeout_ms: std.num.max(timeout_ms, 1u64),
+        // 有界读取（limit + 1）：精确区分恰好 1 MiB 与超限，不把截断前缀当完整 JSON。
+        max_bytes: MODELS_MAX_RESP_BYTES + 1u64,
+    }
+    match RawTransport.request(req) {
+        RawResult.Err { err } => {
+            match err {
+                TransportError.Status { status, body, .. } => {
+                    ModelsGatewayResult.Err {
+                        err: ModelsGatewayErr.Status {
+                            status,
+                            body: truncate_utf8(body, 400u64),
+                        },
+                    }
+                },
+                TransportError.Timeout { detail } => {
+                    ModelsGatewayResult.Err { err: ModelsGatewayErr.Timeout { detail } }
+                },
+                TransportError.InvalidHeader { detail } => {
+                    ModelsGatewayResult.Err { err: ModelsGatewayErr.InvalidHeader { detail } }
+                },
+                TransportError.Network { detail } => {
+                    ModelsGatewayResult.Err { err: ModelsGatewayErr.Network { detail } }
+                },
+                TransportError.Incomplete { end, chars } => {
+                    ModelsGatewayResult.Err {
+                        err: ModelsGatewayErr.Network {
+                            detail: "incomplete response ($end, $chars chars)",
+                        },
+                    }
+                },
+                TransportError.StdoutWriteFailed { detail } => {
+                    ModelsGatewayResult.Err { err: ModelsGatewayErr.Network { detail } }
+                },
+            }
+        },
+        RawResult.Ok { status, body } => {
+            if body.len() > MODELS_MAX_RESP_BYTES {
+                return ModelsGatewayResult.Err { err: ModelsGatewayErr.TooLarge }
+            }
+            if status < 200u64 || status >= 300u64 {
+                let snippet = truncate_utf8(bytes_to_valid_utf8_lossy(body.view_of()), 400u64)
+                return ModelsGatewayResult.Err {
+                    err: ModelsGatewayErr.Status { status, body: snippet },
+                }
+            }
+            match models_parse_list_json(body.view_of()) {
+                ModelsJsonParseResult.Ok { models } => ModelsGatewayResult.Ok { models },
+                ModelsJsonParseResult.Err { reason } => {
+                    let snippet = truncate_utf8(bytes_to_valid_utf8_lossy(body.view_of()), 200u64)
+                    ModelsGatewayResult.Err {
+                        err: ModelsGatewayErr.ParseFailed { reason, snippet },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ── 本地缓存（按归一化 base_url 隔离，对齐 Go internal/app/modelscache.go）──
+
+// 按目标操作系统解析缓存路径（对应 Go os.UserCacheDir() + /brain/models.json）：
+// - Windows: LocalAppData/brain/models.json
+// - macOS:   HOME/Library/Caches/brain/models.json
+// - Linux等: XDG_CACHE_HOME/brain/models.json，否则 HOME/.cache/brain/models.json
+pub fn models_resolve_cache_path_for(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
+    match os {
+        std.os.Os.Windows => {
+            if std.sys.Env.var("LocalAppData") is .Some(dir) {
+                if dir.len() > 0u64 {
+                    return .Some(std.path.join(std.path.join(dir, "brain"), "models.json"))
+                }
+            }
+            if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) {
+                if dir.len() > 0u64 {
+                    return .Some(std.path.join(std.path.join(dir, "brain"), "models.json"))
+                }
+            }
+            .None
+        },
+        std.os.Os.MacOs => {
+            if std.sys.Env.var("HOME") is .Some(home) {
+                if home.len() > 0u64 {
+                    let caches = std.path.join(std.path.join(home, "Library"), "Caches")
+                    return .Some(std.path.join(std.path.join(caches, "brain"), "models.json"))
+                }
+            }
+            .None
+        },
+        std.os.Os.Linux | std.os.Os.Wasm => {
+            if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+                if xdg.len() > 0u64 {
+                    return .Some(std.path.join(std.path.join(xdg, "brain"), "models.json"))
+                }
+            }
+            if std.sys.Env.var("HOME") is .Some(home) {
+                if home.len() > 0u64 {
+                    let cache_dir = std.path.join(std.path.join(home, ".cache"), "brain")
+                    return .Some(std.path.join(cache_dir, "models.json"))
+                }
+            }
+            .None
+        },
+    }
+}
+
+pub fn models_resolve_cache_path() -> Option<str> needs { std.sys.Env } {
+    models_resolve_cache_path_for(std.os.target())
+}
+
+priv fn models_parse_cache_entry(val: view std.json.Value) -> Option<ModelsCacheEntry> {
+    if !val.is_object() {
+        return .None
+    }
+    let fetched_at: Option<std.time.Timestamp> = .None
+    if val.get_view("fetched_at") is .Some(fv) {
+        if fv.as_str() is .Some(ts_str) {
+            if ts_str.len() > 0u64 {
+                fetched_at = try {
+                    let ts = std.time.parse_rfc3339(ts_str)?
+                    .Some(ts)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+            }
+        }
+    }
+    let models: Vec<str> = []
+    if val.get_view("models") is .Some(mv) {
+        if !mv.is_null() {
+            if !mv.is_array() {
+                return .None
+            }
+            let n = mv.len()
+            let i: u64 = 0u64
+            while i < n {
+                if mv.at_view(i) is .Some(item) {
+                    let .Some(s) = item.as_str() else {
+                        return .None
+                    }
+                    models.push(s)
+                }
+                i += 1u64
+            }
+        }
+    }
+    .Some(ModelsCacheEntry { fetched_at, models })
+}
+
+priv fn models_parse_cache_bytes(data: [u8]) -> ModelsCache {
+    let empty = ModelsCache {}
+    let val: std.json.Value = try {
+        std.json.Value.parse_bytes(data)?
+    } catch {
+        std.json.Bad { .. } => return empty,
+    }
+    let std.json.Value.Object { keys: root_keys, values: root_vals } = val else {
+        return empty
+    }
+    let entries_idx: Option<u64> = .None
+    let ri: u64 = 0u64
+    while ri < root_keys.len() {
+        if root_keys[ri] == "entries" {
+            entries_idx = .Some(ri)
+        }
+        ri += 1u64
+    }
+    let .Some(eidx) = entries_idx else {
+        return empty
+    }
+    let entries_val = root_vals[eidx]
+    let std.json.Value.Object { keys: ekeys, values: evals } = entries_val else {
+        return empty
+    }
+    let out: Map<str, ModelsCacheEntry> = Map.new()
+    let i: u64 = 0u64
+    while i < ekeys.len() && i < evals.len() {
+        let k = ekeys[i]
+        let .Some(entry) = models_parse_cache_entry(evals[i]) else {
+            // 损坏即整份弃用（与 Go json.Unmarshal 行为一致）
+            return ModelsCache {}
+        }
+        out.insert(k.clone(), move entry)
+        i += 1u64
+    }
+    ModelsCache { entries: out }
+}
+
+priv fn models_read_cache() -> ModelsCache needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = models_resolve_cache_path() else {
+        return ModelsCache {}
+    }
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        let bs = std.sys.Fs.read_regular_bounded(path, MODELS_MAX_CACHE_FILE_BYTES)?
+        .Some(move bs)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bs) = raw_opt else {
+        return ModelsCache {}
+    }
+    models_parse_cache_bytes(bs.view_of())
+}
+
+priv fn models_encode_cache(cache: ModelsCache) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"entries\":{")
+    let keys: Vec<str> = cache.entries.keys_view().to_vec()
+    keys.sort()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if cache.entries.get_view(k) is .Some(entry) {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, k)
+            out.push_str(":{\"fetched_at\":")
+            let ts_str = if entry.fetched_at is .Some(ts) {
+                std.time.format_rfc3339(ts)
+            } else {
+                "0001-01-01T00:00:00Z"
+            }
+            std.json.push_str(mut out, ts_str)
+            out.push_str(",\"models\":[")
+            let j: u64 = 0u64
+            while j < entry.models.len() {
+                if j > 0u64 {
+                    out.push_byte(44u8)
+                }
+                std.json.push_str(mut out, entry.models[j])
+                j += 1u64
+            }
+            out.push_str("]}")
+        }
+        i += 1u64
+    }
+    out.push_str("}}")
+    out
+}
+
+priv fn models_write_cache(cache: ModelsCache) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = models_resolve_cache_path() else {
+        return false
+    }
+    let dir_opt: Option<str> = try {
+        let d = std.path.parent(path)?
+        .Some(d)
+    } catch {
+        std.NotFound => .None,
+    }
+    if dir_opt is .Some(dir) {
+        if dir.len() > 0u64 {
+            let mk_ok: bool = try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !mk_ok {
+                return false
+            }
+        }
+    }
+    let encoded = models_encode_cache(cache)
+    try {
+        std.sys.Fs.write_atomic(path, encoded.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn models_is_entry_fresh(entry: ModelsCacheEntry, now: std.time.Timestamp, ttl_secs: i64) -> bool {
+    if entry.models.len() == 0u64 || ttl_secs <= 0i64 {
+        return false
+    }
+    let .Some(ts) = entry.fetched_at else {
+        return false
+    }
+    let clamped_ttl = std.num.min(ttl_secs, MODELS_MAX_TTL_SECS_CLAMP)
+    let ttl_ns = clamped_ttl * MODELS_NANOS_PER_SEC
+    // 与 Go time.Since(entry.FetchedAt) < ttl 对齐（安全防溢出）。
+    if now.ns <= ts.ns {
+        return true
+    }
+    let diff = now.ns.to_u64() - ts.ns.to_u64()
+    diff < ttl_ns.to_u64()
+}
+
+priv fn models_clone_vec(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+// 拉取可用模型列表（与 Go app.FetchModels 语义一致）：
+// - TTL 内直接命中当前归一化网关的缓存；
+// - 过期或 force=true 时请求远端并按网关回写缓存；
+// - 远端失败且存在同网关缓存（即使已过期）时降级返回缓存并保留错误。
+pub fn models_fetch_with_cache(
+    base_url: str,
+    api_key: str,
+    user_agent: str,
+    ttl_secs: i64,
+    force: bool,
+) -> ModelsFetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RawTransport } {
+    let cached = models_read_cache()
+    let has_entry: bool = false
+    let cached_entry = ModelsCacheEntry {}
+    if cached.entries.get_view(base_url) is .Some(ev) {
+        has_entry = true
+        cached_entry = ModelsCacheEntry {
+            fetched_at: ev.fetched_at,
+            models: models_clone_vec(ev.models),
+        }
+    }
+
+    let now = std.sys.Clock.wall()
+    if !force && has_entry && models_is_entry_fresh(cached_entry, now, ttl_secs) {
+        return ModelsFetchOutcome {
+            models: .Some(cached_entry.models),
+            from_cache: true,
+            err: .None,
+        }
+    }
+
+    match models_list_from_gateway(base_url, api_key, user_agent, MODELS_FETCH_TIMEOUT_MS) {
+        ModelsGatewayResult.Ok { models } => {
+            let now_after = std.sys.Clock.wall()
+            cached.entries.insert(
+                base_url.clone(),
+                ModelsCacheEntry {
+                    fetched_at: .Some(now_after),
+                    models: models_clone_vec(models),
+                },
+            )
+            let _wrote = models_write_cache(cached)
+            ModelsFetchOutcome {
+                models: .Some(models),
+                from_cache: false,
+                err: .None,
+            }
+        },
+        ModelsGatewayResult.Err { err } => {
+            if cached_entry.models.len() > 0u64 {
+                ModelsFetchOutcome {
+                    models: .Some(cached_entry.models),
+                    from_cache: true,
+                    err: .Some(err),
+                }
+            } else {
+                ModelsFetchOutcome {
+                    models: .None,
+                    from_cache: false,
+                    err: .Some(err),
+                }
+            }
+        },
+    }
+}
+
+// 只读指定网关的缓存模型列表（用于相近模型建议等只读场景；失败返回空）。
+pub fn models_read_cached(base_url: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let norm_opt: Option<str> = try {
+        let target = validate_and_normalize_base_url(base_url)?
+        .Some(target.base_url)
+    } catch {
+        BaseUrlError.Missing => .None,
+        BaseUrlError.Disallowed { .. } => .None,
+    }
+    let .Some(key) = norm_opt else {
+        return []
+    }
+    let cached = models_read_cache()
+    if cached.entries.get_view(key) is .Some(ev) {
+        models_clone_vec(ev.models)
+    } else {
+        []
+    }
+}
+
+// ── CLI 参数解析与输出格式化 ──
+
+priv fn models_parse_bool_flag_val(raw: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "true" || lower == "1" || lower == "t" {
+        .Some(true)
+    } else if lower == "false" || lower == "0" || lower == "f" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+pub fn models_parse_args(args: [str]) -> ModelsAction {
+    let opts = ModelsOpts {}
+    let i: u64 = 0u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            end_of_flags = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            return ModelsAction.ShowHelp
+        }
+        if arg == "--refresh" {
+            opts.refresh = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--refresh=") {
+            let raw = arg[10u64..]
+            let .Some(b) = models_parse_bool_flag_val(raw) else {
+                return ModelsAction.ParseError { message: "invalid argument \"$raw\" for \"--refresh\" flag" }
+            }
+            opts.refresh = b
+            i += 1u64
+            continue
+        }
+        if arg == "--json" {
+            opts.json_out = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--json=") {
+            let raw = arg[7u64..]
+            let .Some(b) = models_parse_bool_flag_val(raw) else {
+                return ModelsAction.ParseError { message: "invalid argument \"$raw\" for \"--json\" flag" }
+            }
+            opts.json_out = b
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            return ModelsAction.ParseError { message: "unknown flag: $arg" }
+        }
+        i += 1u64
+    }
+    ModelsAction.Run { opts }
+}
+
+pub fn models_help_text(zh: bool) -> str {
+    if zh {
+        "列出本地别名与网关可用模型\n\n合并展示两部分：\n  1. config.yaml aliases 段中的别名（含场景标注与 fallback 链）\n  2. 网关 /v1/models 的实际可用列表（本地缓存，TTL 默认 24h）\n\n--refresh 强制拉取；网关不可达时自动降级用缓存（stderr 提示）。\n\nUsage:\n  brain models [--refresh] [--json]\n\nFlags:\n  -h, --help      help for models\n      --json      单行 JSON 输出（机器可读）\n      --refresh   忽略缓存强制拉取 /v1/models\n"
+    } else {
+        "list local aliases and gateway models\n\nTwo merged sections:\n  1. aliases from the config.yaml aliases section (with use notes and fallback chains)\n  2. the gateway /v1/models listing (cached locally, TTL defaults to 24h)\n\n--refresh forces a fetch; when the gateway is unreachable brain falls back\nto the cache (noted on stderr).\n\nUsage:\n  brain models [--refresh] [--json]\n\nFlags:\n  -h, --help      help for models\n      --json      single-line JSON output (machine-readable)\n      --refresh   ignore cache and force-fetch /v1/models\n"
+    }
+}
+
+priv fn models_sorted_alias_names(aliases: Map<str, Alias>) -> Vec<str> {
+    let names: Vec<str> = aliases.keys_view().to_vec()
+    names.sort()
+    names
+}
+
+priv fn models_count_runes(s: str) -> u64 {
+    let bs: [u8] = s
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn models_push_padded_left(mut out: str, s: str, width: u64) {
+    out.push(s)
+    let len = models_count_runes(s)
+    let pad = if len < width { width - len } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push(" ")
+        i += 1u64
+    }
+}
+
+priv fn models_encode_json_output(aliases: Map<str, Alias>, list: Vec<str>, from_cache: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"aliases\":[")
+    let names = models_sorted_alias_names(aliases)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let n = names[i]
+        if aliases.get_view(n) is .Some(a) {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, n)
+            out.push_str(",\"models\":[")
+            let j: u64 = 0u64
+            while j < a.models.len() {
+                if j > 0u64 {
+                    out.push_byte(44u8)
+                }
+                std.json.push_str(mut out, a.models[j])
+                j += 1u64
+            }
+            out.push_byte(93u8)
+            if a.use_case.len() > 0u64 {
+                out.push_str(",\"use\":")
+                std.json.push_str(mut out, a.use_case)
+            }
+            out.push_byte(125u8)
+        }
+        i += 1u64
+    }
+    out.push_str("],\"models\":[")
+    let k: u64 = 0u64
+    while k < list.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, list[k])
+        k += 1u64
+    }
+    out.push_str("],\"from_cache\":")
+    if from_cache {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+priv fn models_format_text_output(aliases: Map<str, Alias>, list: Vec<str>, from_cache: bool, zh: bool) -> str {
+    let out = std.text.with_capacity(512u64)
+    let names = models_sorted_alias_names(aliases)
+    if names.len() > 0u64 {
+        if zh {
+            out.push("别名（config.yaml aliases 段）:\n")
+        } else {
+            out.push("aliases (config.yaml aliases section):\n")
+        }
+        let i: u64 = 0u64
+        while i < names.len() {
+            let n = names[i]
+            if aliases.get_view(n) is .Some(a) {
+                out.push("  ")
+                models_push_padded_left(mut out, n, 12u64)
+                out.push(" ")
+                let j: u64 = 0u64
+                while j < a.models.len() {
+                    if j > 0u64 {
+                        out.push(" → ")
+                    }
+                    out.push(a.models[j])
+                    j += 1u64
+                }
+                out.push("\n")
+                if a.use_case.len() > 0u64 {
+                    out.push("               # ")
+                    out.push(a.use_case)
+                    out.push("\n")
+                }
+            }
+            i += 1u64
+        }
+        out.push("\n")
+    } else {
+        if zh {
+            out.push("别名：未配置（config.yaml 的 aliases 段，brain init 可生成 fast/reason/coding/vision 映射；未配置时 -m 按字面模型 ID 处理）\n\n")
+        } else {
+            out.push("aliases: none configured (config.yaml aliases section; brain init can generate fast/reason/coding/vision; without aliases -m is treated as a literal model ID)\n\n")
+        }
+    }
+
+    let heading = if zh { "可用模型（/v1/models" } else { "available models (/v1/models" }
+    let suffix = if from_cache {
+        if zh { " 个，来自本地缓存）" } else { ", from local cache)" }
+    } else {
+        if zh { " 个）" } else { ")" }
+    }
+    out.push(heading)
+    out.push(" (")
+    std.text.push_u64(mut out, list.len())
+    out.push(suffix)
+    out.push(":\n")
+
+    let k: u64 = 0u64
+    while k < list.len() {
+        out.push("  ")
+        out.push(list[k])
+        out.push("\n")
+        k += 1u64
+    }
+    out
+}
+
+priv fn models_report_stdout_failed(zh: bool) -> u8 needs { std.sys.Stdio } {
+    if zh {
+        std.sys.Stdio.eprintln("brain: 结果已生成但写入 stdout 失败，输出不完整")
+    } else {
+        std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+    }
+    EXIT_USAGE
+}
+
+// `brain models` 命令入口：args 仅包含 models 子命令之后的参数。
+pub fn run_models_cmd(args: [str]) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    RawTransport,
+} {
+    let zh = cli_chinese()
+    let opts = match models_parse_args(args) {
+        ModelsAction.ShowHelp => {
+            if models_write_stdout(models_help_text(zh)) {
+                return EXIT_OK
+            }
+            return models_report_stdout_failed(zh)
+        },
+        ModelsAction.ParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        ModelsAction.Run { opts } => opts,
+    }
+
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_CONFIG_MISSING
+        },
+    }
+    let warn_label = if zh { "警告:" } else { "warning:" }
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln("brain: $warn_label $w")
+    }
+    let cfg = loaded.cfg
+
+    if cfg.base_url.trim().len() == 0u64 || cfg.api_key.len() == 0u64 {
+        let msg = if zh {
+            "缺少 base_url / api_key，修复：brain config set（brain config path 查看路径）"
+        } else {
+            "missing base_url / api_key; fix with: brain config set (see brain config path)"
+        }
+        std.sys.Stdio.eprintln("brain: $msg")
+        return EXIT_CONFIG_MISSING
+    }
+
+    let target: BaseUrlTarget = try {
+        validate_and_normalize_base_url(cfg.base_url)?
+    } catch {
+        BaseUrlError.Missing => {
+            let msg = if zh {
+                "缺少 base_url / api_key，修复：brain config set（brain config path 查看路径）"
+            } else {
+                "missing base_url / api_key; fix with: brain config set (see brain config path)"
+            }
+            std.sys.Stdio.eprintln("brain: $msg")
+            return EXIT_CONFIG_MISSING
+        },
+        BaseUrlError.Disallowed { detail } => {
+            std.sys.Stdio.eprintln("brain: $detail")
+            return EXIT_USAGE
+        },
+    }
+
+    let ua = models_effective_user_agent(cfg)
+    let ttl_secs = cfg.models_cache_ttl_seconds
+    let outcome = models_fetch_with_cache(target.base_url, cfg.api_key, ua, ttl_secs, opts.refresh)
+
+    let .Some(list) = outcome.models else {
+        if outcome.err is .Some(err) {
+            let msg = models_gateway_err_message(err, zh)
+            std.sys.Stdio.eprintln("brain: $msg")
+            return models_gateway_err_code(err)
+        }
+        std.sys.Stdio.eprintln("brain: failed to fetch models")
+        return EXIT_UPSTREAM
+    }
+
+    if outcome.err is .Some(err) {
+        let err_msg = models_gateway_err_message(err, zh)
+        if zh {
+            std.sys.Stdio.eprintln("brain: 警告: 网关不可达，降级使用本地缓存: $err_msg")
+        } else {
+            std.sys.Stdio.eprintln("brain: warning: gateway unreachable, falling back to local cache: $err_msg")
+        }
+    } else if outcome.from_cache {
+        if zh {
+            std.sys.Stdio.eprintln("brain: 使用本地缓存（--refresh 强制拉取）")
+        } else {
+            std.sys.Stdio.eprintln("brain: serving from local cache (--refresh to force-fetch)")
+        }
+    }
+
+    let rendered = if opts.json_out {
+        models_encode_json_output(cfg.aliases, list, outcome.from_cache)
+    } else {
+        models_format_text_output(cfg.aliases, list, outcome.from_cache, zh)
+    }
+    if !models_write_stdout(rendered) {
+        return models_report_stdout_failed(zh)
+    }
+    EXIT_OK
+}

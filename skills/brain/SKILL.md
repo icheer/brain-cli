@@ -7,21 +7,23 @@ description: "大模型网关外脑 CLI（Cross-vendor LLM side-brain: ask / com
 
 `brain` calls models from other vendors through a gateway to give the host agent an independent perspective. It is stateless: you assemble multi-turn context yourself.
 
-## Step 0: Install (First Time Only)
+## Step 0: Ready Out of the Box (Thin Shim + Optional Global Link)
 
-The skill directory ships without a binary (Go + TLS floor is ~6.4 MB; download on demand). If `brain` is not in `PATH`, run this from **this skill directory** (the directory containing this `SKILL.md`, e.g. `~/.claude/skills/brain` or `.agents/skills/brain`):
+This skill directory ships with lightweight launchers in `bin/` (`bin/brain` for macOS/Linux/Git Bash and `bin/brain.cmd` for Windows CMD/PowerShell). On the very first call, the launcher automatically downloads the SHA256-verified native binary (~550–670 KB compressed, ~1 MB uncompressed) for the current OS/arch from GitHub Releases into `bin/.brain` (or `~/.cache/brain/bin/` if the skill dir is read-only), prints the one-time notice to `stderr`, and `exec`s it directly with zero `stdout` noise. Subsequent calls run natively with no network overhead.
+
+You can invoke `<skill-dir>/bin/brain` immediately without running any setup step first. If you also want `brain` on your global `PATH` for interactive terminal use, run from **this skill directory** (e.g. `~/.claude/skills/brain` or `.agents/skills/brain`):
 
 ```bash
 bash ~/.claude/skills/brain/install.sh --link   # or your actual skill dir path (e.g. .agents/skills/brain/install.sh)
-# --link installs the binary into the skill dir's bin/ and symlinks it into a global dir (reinstalling upgrades globally);
+# --link installs the native binary into the skill dir's bin/.brain and symlinks it into a global dir (reinstalling upgrades globally);
 # you can also install to the skill dir only (no args) or use --global
 ```
 
-On Windows, run the same script in Git Bash (bundled with Claude Code's Windows shell) or WSL; the installer installs `brain.exe` automatically for the platform (Git Bash global default: `~/bin`).
+On Windows, either invoke `bin\brain.cmd` directly from CMD/PowerShell (auto-bootstraps via built-in `tar.exe` + PowerShell SHA256 check, no Git Bash required) or run `bash install.sh --link` in Git Bash / WSL (Git Bash global default: `~/bin`).
 
-**Upgrade**: Once the binary is installed, run `brain update`—it auto-discovers the skill directory (walking up from the binary's real path, then checking `~/.claude/skills/brain`, `~/.codex/skills/brain`, and `~/.agents/skills/brain`) and delegates the upgrade to that directory's `install.sh` (`--check` checks versions only with zero downloads; exit codes are forwarded; failures roll back automatically). Re-running `install.sh` manually also works: it auto-detects your existing install layout (global symlink / global binary / dual copy / skill-dir only), upgrades in the same mode, and syncs the bundled `SKILL.md` and the installer itself so all three stay at the same version as the binary. A stale copy lacks documentation for newer subcommands (a host once found no `council` section to grep and had to invoke it blind from `--help`); if `brain update` cannot run, re-copy the entire `skills/brain/` directory once.
+**Upgrade**: Once bootstrapped, run `brain update`—it auto-discovers the skill directory (walking up from the binary's real path, then checking `~/.claude/skills/brain`, `~/.codex/skills/brain`, and `~/.agents/skills/brain`) and delegates the upgrade to that directory's `install.sh` (`--check` checks versions only with zero downloads; exit codes are forwarded; failures roll back automatically). Re-running `install.sh` manually also works: it auto-detects your existing install layout (global symlink / global binary / dual copy / skill-dir only), upgrades in the same mode, and syncs the bundled `SKILL.md`, thin shims, and the installer itself so everything stays at the same version as the binary. A stale copy lacks documentation for newer subcommands (a host once found no `council` section to grep and had to invoke it blind from `--help`); if `brain update` cannot run, re-copy the entire `skills/brain/` directory once.
 
-**Uninstall**: `bash install.sh --uninstall`—reverses the install according to layout (global symlink / global binary / skill-dir `bin/`), idempotent, zero network. Config files (containing `api_key`) and skill docs remain untouched (to remove the skill completely, delete the entire skill directory).
+**Uninstall**: `bash install.sh --uninstall`—removes downloaded native binaries and global links according to layout (keeping the thin shim scripts, `SKILL.md`, `install.sh`, and `config.yaml` intact), idempotent, zero network. To remove the skill completely, delete the entire skill directory.
 
 ## `council` Quick Reference (Most Complex Subcommand)
 

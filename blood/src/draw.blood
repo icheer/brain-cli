@@ -1,0 +1,1354 @@
+namespace brain
+
+// draw 子命令完整实现（Gemini 原生 / OpenAI generations & edits multipart /
+// extras / --dry-run / --json / 有限读取与图片校验 / 原子落盘冲突避让与权限降级 / 不自动重试）。
+// 仅依赖 std、yaml 与共享 brain 模块，兼容 AWS-LC 与 slim 构建。
+
+priv enum DrawStdinOutcome {
+    Ok { data: Vec<u8> },
+    TooLarge,
+    IoErr { message: str },
+}
+
+priv enum DrawExecOutcome {
+    Ok { result: DrawResult },
+    Err { info: ErrorInfo },
+}
+
+// ── 帮助文案与参数解析 ──
+
+pub fn draw_help_text() -> str {
+    "brain draw (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain draw [PROMPT...] [-m MODEL] [-i REF_IMAGE]... [--aspect RATIO] [--res RES]\n             [--timeout N] [--max-input-bytes N] [-q|--quiet] [--json|--dry-run]\n             [--extra-body JSON|@FILE]... [--extra-headers JSON|@FILE]...\n\nFlags:\n  -m, --model MODEL          image model ID or alias (defaults to draw.model; never falls back to default_model)\n  -i, --image PATH           reference image (repeatable, local files only; max 20 MiB each)\n  --aspect RATIO             auto|1:1|16:9|9:16|4:3|3:4|3:2|2:3|5:4|4:5|21:9 (default auto)\n  --res RES                  auto|1K|2K|4K (default auto)\n  --timeout N                timeout in seconds (0-86400; 0 uses timeout_seconds)\n  --max-input-bytes N        input prompt size limit in bytes (0-1073741824; 0 uses config)\n  -q, --quiet                silence non-essential stderr output (warnings and errors stay)\n  --json                     single-line JSON output (always one object on success or failure)\n  --dry-run                  print final request shape as single-line JSON (zero network)\n  --extra-body JSON|@FILE    extra image params (repeatable JSON object; openai top-level / gemini imageConfig)\n  --extra-headers JSON|@FILE extra HTTP headers (repeatable JSON object with string values)\n  -h, --help                 help for draw\n"
+}
+
+priv fn draw_parse_i64(raw: str) -> Option<i64> {
+    try {
+        let v = std.num.parse_i64(raw)?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+// 严格解析 draw 子命令参数（args 只含 draw 之后的参数）。
+pub fn draw_parse_args(args: [str]) -> DrawCliAction {
+    let opts = DrawOpts {}
+    let i: u64 = 0u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            opts.prompts.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            end_of_flags = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            return DrawCliAction.ShowHelp
+        }
+        if arg == "-q" || arg == "--quiet" {
+            opts.quiet = true
+            i += 1u64
+            continue
+        }
+        if arg == "--json" {
+            opts.json_out = true
+            i += 1u64
+            continue
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+            continue
+        }
+        if arg == "-m" || arg == "--model" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.model = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--model=") {
+            opts.model = arg[8u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-m=") {
+            opts.model = arg[3u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "-i" || arg == "--image" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.images.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--image=") {
+            opts.images.push(arg[8u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-i=") {
+            opts.images.push(arg[3u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--aspect" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: --aspect" }
+            }
+            opts.aspect = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--aspect=") {
+            opts.aspect = arg[9u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "--res" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: --res" }
+            }
+            opts.res = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--res=") {
+            opts.res = arg[6u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "--timeout" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: --timeout" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = draw_parse_i64(raw) else {
+                return DrawCliAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--timeout=") {
+            let raw = arg[10u64..]
+            let .Some(v) = draw_parse_i64(raw) else {
+                return DrawCliAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 1u64
+            continue
+        }
+        if arg == "--max-input-bytes" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: --max-input-bytes" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = draw_parse_i64(raw) else {
+                return DrawCliAction.ParseError { message: "invalid argument \"$raw\" for \"--max-input-bytes\" flag" }
+            }
+            opts.max_input_bytes = v
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--max-input-bytes=") {
+            let raw = arg[18u64..]
+            let .Some(v) = draw_parse_i64(raw) else {
+                return DrawCliAction.ParseError { message: "invalid argument \"$raw\" for \"--max-input-bytes\" flag" }
+            }
+            opts.max_input_bytes = v
+            i += 1u64
+            continue
+        }
+        if arg == "--extra-body" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: --extra-body" }
+            }
+            opts.extra_body.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--extra-body=") {
+            opts.extra_body.push(arg[13u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--extra-headers" {
+            if i + 1u64 >= args.len {
+                return DrawCliAction.ParseError { message: "flag needs an argument: --extra-headers" }
+            }
+            opts.extra_headers.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--extra-headers=") {
+            opts.extra_headers.push(arg[16u64..].clone())
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            return DrawCliAction.ParseError { message: "unknown flag: $arg" }
+        }
+        opts.prompts.push(arg.clone())
+        i += 1u64
+    }
+    DrawCliAction.Run { opts }
+}
+
+// ── Extras 文件加载与校验 ──
+
+priv fn draw_read_extra_spec(spec: str) -> str needs { std.sys.Fs } fails { DrawWireError } {
+    if !spec.starts_with("@") {
+        return spec.clone()
+    }
+    let path = spec[1u64..].clone()
+    if path.len() == 0u64 {
+        fail DrawWireError { message: "failed to read $spec: empty file path" }
+    }
+    let bs: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, DRAW_MAX_EXTRA_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let reason = match kind {
+                std.sys.IoKind.NotFound => "file not found",
+                std.sys.IoKind.Denied | std.sys.IoKind.NotPermitted => "permission denied",
+                std.sys.IoKind.IsDir => "is a directory",
+                std.sys.IoKind.Invalid => "not a regular file or exceeds 16 MiB limit",
+                _ => "I/O error",
+            }
+            fail DrawWireError { message: "failed to read $spec ($ep): $reason" }
+        },
+    }
+    try {
+        std.text.from_utf8_slice(bs.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            fail DrawWireError { message: "failed to read $spec: file is not valid UTF-8" }
+        },
+    }
+}
+
+pub fn draw_load_extras(
+    draw_type: str,
+    body_specs: [str],
+    header_specs: [str],
+) -> (Vec<DrawExtraEntry>, Vec<DrawHeaderEntry>) needs { std.sys.Fs } fails { DrawWireError } {
+    let body: Vec<DrawExtraEntry> = []
+    let i: u64 = 0u64
+    while i < body_specs.len {
+        let raw = draw_read_extra_spec(body_specs[i])?
+        draw_merge_extra_json_str(mut body, body_specs[i], raw)?
+        i += 1u64
+    }
+    if body.len() > 0u64 {
+        draw_validate_extra_body(draw_type, body.view_of())?
+    }
+
+    let raw_hdrs: Vec<DrawExtraEntry> = []
+    let j: u64 = 0u64
+    while j < header_specs.len {
+        let raw = draw_read_extra_spec(header_specs[j])?
+        draw_merge_extra_json_str(mut raw_hdrs, header_specs[j], raw)?
+        j += 1u64
+    }
+    let headers = if raw_hdrs.len() > 0u64 {
+        draw_validate_extra_headers(raw_hdrs.view_of())?
+    } else {
+        []
+    }
+    (body, headers)
+}
+
+// ── Stdin 管道判定与有界读取（防 socket 阻塞、防截断、防溢出） ──
+
+pub fn draw_stdin_is_piped() -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if std.sys.Stdio.is_tty(0i32) {
+        return false
+    }
+    if std.sys.Stdio.stdin_stat() is .Some(st) {
+        if st.kind == std.sys.FileKind.File {
+            return true
+        }
+        if st.mode != 0u16 {
+            let ftype = st.mode & 0o170000u16
+            // 仅读取真实管道 (S_IFIFO = 0010000) 或常规文件 (S_IFREG = 0100000)；跳过 socket / char device / dir
+            return ftype == 0o010000u16 || ftype == 0o100000u16
+        }
+        return std.os.target() == std.os.Os.Windows && st.kind == std.sys.FileKind.Other
+    }
+    // 无 fd 0 stat（例如测试环境的 MemFs + Stdio.Capture）：非 TTY 时允许读（无数据时立返 EOF）
+    true
+}
+
+priv fn draw_read_stdin_fallback(limit: u64) -> DrawStdinOutcome needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return DrawStdinOutcome.IoErr { message: "failed to read piped stdin" }
+            },
+        }
+        if buf.len() > limit {
+            return DrawStdinOutcome.TooLarge
+        }
+        if n == 0u64 {
+            return DrawStdinOutcome.Ok { data: std.bytes.Bytes.into_vec(move buf) }
+        }
+    }
+}
+
+priv fn draw_read_stdin_bounded(limit: u64) -> DrawStdinOutcome needs { std.sys.Stdio } {
+    try {
+        let bs = std.sys.Stdio.read_all_bytes(limit)?
+        if bs.len() > limit {
+            return DrawStdinOutcome.TooLarge
+        }
+        DrawStdinOutcome.Ok { data: std.bytes.Bytes.into_vec(move bs) }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => DrawStdinOutcome.TooLarge,
+        std.sys.IoError { kind: std.sys.IoKind.Other { .. }, .. } => {
+            // 自定义 Stdio 层可能未覆写 read_in_max（返回 ENOTSUP），回退 read_in 循环
+            draw_read_stdin_fallback(limit)
+        },
+        std.sys.IoError { .. } => DrawStdinOutcome.IoErr { message: "failed to read piped stdin" },
+    }
+}
+
+// ── 参考图加载（仅本地常规文件，单张上限 20 MiB，MIME 嗅探校验） ──
+
+pub fn draw_load_ref_image(spec: str) -> DrawRefImage needs { std.sys.Fs } fails { DrawWireError } {
+    let lower = std.text.ascii_lower_str(spec)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        fail DrawWireError { message: "reference images accept local files only (download first): $spec" }
+    }
+
+    let bs: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(spec, DRAW_MAX_IMAGE_BYTES)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.IsDir, .. } => {
+            fail DrawWireError { message: "not a regular image file: $spec" }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => {
+            let st_opt: Option<std.sys.Stat> = try {
+                let st = std.sys.Fs.stat(spec)?
+                .Some(st)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if st_opt is .Some(st) {
+                if st.kind != std.sys.FileKind.File {
+                    fail DrawWireError { message: "not a regular image file: $spec" }
+                }
+                if st.len > DRAW_MAX_IMAGE_BYTES {
+                    fail DrawWireError { message: "image exceeds per-image limit of 20 MiB: $spec" }
+                }
+            }
+            fail DrawWireError { message: "image exceeds per-image limit of 20 MiB or is not a regular file: $spec" }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail DrawWireError { message: "failed to read image $spec: file not found" }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.Denied | std.sys.IoKind.NotPermitted, .. } => {
+            fail DrawWireError { message: "failed to read image $spec: permission denied" }
+        },
+        std.sys.IoError { .. } => {
+            fail DrawWireError { message: "failed to read image $spec" }
+        },
+    }
+
+    let data = std.bytes.Bytes.into_vec(move bs)
+    let mime = draw_sniff_image_mime(data.view_of())
+    if !mime.starts_with("image/") {
+        let shown = if mime.len() > 0u64 { mime } else { "application/octet-stream" }
+        fail DrawWireError { message: "not an image file (detected $shown): $spec" }
+    }
+
+    let name = try {
+        std.path.file_name(spec)?
+    } catch {
+        NotFound { .. } => spec.clone(),
+    }
+    DrawRefImage { mime, data: move data, name }
+}
+
+// ── RawTransport 请求执行与图片 URL 下载（不做自动重试） ──
+
+priv fn draw_classify_raw_error(err: TransportError, model: str) -> ErrorInfo {
+    match err {
+        TransportError.Status { status, body, .. } => {
+            let eff_status = status
+            let eff_body = body.clone()
+            let body_bytes: [u8] = body
+            if draw_extract_error_body(body_bytes) is .Some((code, msg)) {
+                eff_status = code
+                if msg.len() > 0u64 {
+                    eff_body = msg
+                }
+            }
+            classify_status_error(eff_status, eff_body, [model.clone()])
+        },
+        TransportError.Timeout { detail } => {
+            ErrorInfo {
+                code: EXIT_TIMEOUT,
+                kind: "timeout",
+                message: transport_error_message(TransportError.Timeout { detail: detail.clone() }),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: [model.clone()],
+            }
+        },
+        TransportError.Network { detail } => {
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "network",
+                message: detail.clone(),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: [model.clone()],
+            }
+        },
+        TransportError.InvalidHeader { detail } => {
+            make_code_error(EXIT_USAGE, detail)
+        },
+        TransportError.StdoutWriteFailed { detail } => {
+            make_code_error(EXIT_USAGE, detail)
+        },
+        TransportError.Incomplete { end, chars } => {
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "incomplete",
+                message: transport_error_message(TransportError.Incomplete { end: end.clone(), chars }),
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: [model.clone()],
+            }
+        },
+    }
+}
+
+priv fn draw_download_image(
+    raw_url: str,
+    user_agent: str,
+    timeout_ms: u64,
+    model: str,
+) -> DrawExecOutcome needs { RawTransport } {
+    if !draw_validate_download_url(raw_url) {
+        return DrawExecOutcome.Err {
+            info: ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "upstream",
+                message: "invalid image download URL returned by gateway",
+                retryable: false,
+                upstream_status: 0u64,
+                attempted_models: [model.clone()],
+            },
+        }
+    }
+    let headers: str = try {
+        draw_build_download_headers(user_agent)?
+    } catch {
+        DrawWireError { message } => {
+            return DrawExecOutcome.Err { info: make_code_error(EXIT_USAGE, message) }
+        },
+    }
+    let req = RawRequest {
+        url: raw_url.clone(),
+        method: "GET",
+        headers,
+        body: [],
+        timeout_ms: std.num.max(timeout_ms, 1u64),
+        max_bytes: DRAW_MAX_DOWNLOAD_BYTES,
+    }
+    match RawTransport.request(req) {
+        RawResult.Err { err } => DrawExecOutcome.Err { info: draw_classify_raw_error(err, model) },
+        RawResult.Ok { status, body } => {
+            if body.len() > DRAW_MAX_DOWNLOAD_BYTES {
+                return DrawExecOutcome.Err {
+                    info: ErrorInfo {
+                        code: EXIT_UPSTREAM,
+                        kind: "upstream",
+                        message: "image download exceeds the 128 MiB limit",
+                        retryable: true,
+                        upstream_status: 0u64,
+                        attempted_models: [model.clone()],
+                    },
+                }
+            }
+            if status < 200u64 || status >= 300u64 {
+                return DrawExecOutcome.Err {
+                    info: classify_status_error(status, raw_url, [model.clone()]),
+                }
+            }
+            let mime = draw_sniff_image_mime(body.view_of())
+            DrawExecOutcome.Ok {
+                result: DrawResult {
+                    image: move body,
+                    mime,
+                    images_total: 1u64,
+                },
+            }
+        },
+    }
+}
+
+priv struct DrawClientConfig {
+    base_url: str,
+    api_key: str,
+    draw_type: str,
+    user_agent: str,
+    timeout_ms: u64,
+}
+
+priv fn draw_execute_request(
+    client: DrawClientConfig,
+    req: DrawRequest,
+) -> DrawExecOutcome needs { std.sys.Clock, RawTransport } {
+    let timer = std.time.Timer.start()
+    let display_endpoint = draw_endpoint(client.base_url, client.draw_type, req.model, req.refs.len() > 0u64)
+
+    let req_url: str = ""
+    let content_type: str = ""
+    let auth_name: str = ""
+    let auth_val: str = ""
+    let body_bytes: Vec<u8> = []
+
+    if client.draw_type == DRAW_TYPE_GEMINI {
+        req_url = draw_gemini_request_url(display_endpoint, client.api_key)
+        content_type = "application/json"
+        auth_name = "x-goog-api-key"
+        auth_val = client.api_key.clone()
+        body_bytes = draw_encode_gemini_body(req)
+    } else {
+        req_url = display_endpoint.clone()
+        auth_name = "Authorization"
+        auth_val = "Bearer ${client.api_key}"
+        if req.refs.len() > 0u64 {
+            let seed = std.time.wall_ns().to_u64()
+            let (ct, mp_body) = draw_build_openai_edits_multipart(req, seed)
+            content_type = ct
+            body_bytes = move mp_body
+        } else {
+            content_type = "application/json"
+            body_bytes = draw_encode_openai_generations_body(req)
+        }
+    }
+
+    let hdr_spec = DrawPostHeaderSpec {
+        user_agent: client.user_agent.clone(),
+        content_type,
+        auth_name,
+        auth_value: auth_val,
+    }
+    let headers: str = try {
+        draw_build_post_headers(hdr_spec, req.extra_headers.view_of())?
+    } catch {
+        DrawWireError { message } => {
+            return DrawExecOutcome.Err { info: make_code_error(EXIT_USAGE, message) }
+        },
+    }
+
+    let raw_req = RawRequest {
+        url: req_url,
+        method: "POST",
+        headers,
+        body: move body_bytes,
+        timeout_ms: std.num.max(client.timeout_ms, 1u64),
+        max_bytes: DRAW_MAX_RESPONSE_BYTES,
+    }
+
+    let resp_body: Vec<u8> = match RawTransport.request(raw_req) {
+        RawResult.Err { err } => {
+            return DrawExecOutcome.Err { info: draw_classify_raw_error(err, req.model) }
+        },
+        RawResult.Ok { status, body } => {
+            if body.len() > DRAW_MAX_RESPONSE_BYTES {
+                return DrawExecOutcome.Err {
+                    info: ErrorInfo {
+                        code: EXIT_UPSTREAM,
+                        kind: "upstream",
+                        message: "response exceeds the 128 MiB limit",
+                        retryable: true,
+                        upstream_status: 0u64,
+                        attempted_models: [req.model.clone()],
+                    },
+                }
+            }
+            if status < 200u64 || status >= 300u64 {
+                let eff_status = status
+                let eff_body = draw_snippet_bytes(body.view_of(), 400u64)
+                if draw_extract_error_body(body.view_of()) is .Some((code, msg)) {
+                    eff_status = code
+                    if msg.len() > 0u64 {
+                        eff_body = msg
+                    }
+                }
+                return DrawExecOutcome.Err {
+                    info: classify_status_error(eff_status, eff_body, [req.model.clone()]),
+                }
+            }
+            move body
+        },
+    }
+
+    let parsed = if client.draw_type == DRAW_TYPE_GEMINI {
+        draw_parse_gemini_response(resp_body.view_of())
+    } else {
+        draw_parse_openai_response(resp_body.view_of())
+    }
+
+    match parsed {
+        DrawParseResponseOutcome.Ok { result } => DrawExecOutcome.Ok { result },
+        DrawParseResponseOutcome.NeedsDownload { urls, text, revised_prompt, images_total_before, usage } => {
+            let elapsed = timer.elapsed_ms()
+            if elapsed >= client.timeout_ms {
+                return DrawExecOutcome.Err {
+                    info: ErrorInfo {
+                        code: EXIT_TIMEOUT,
+                        kind: "timeout",
+                        message: "request timeout before image download",
+                        retryable: true,
+                        upstream_status: 0u64,
+                        attempted_models: [req.model.clone()],
+                    },
+                }
+            }
+            let rem = client.timeout_ms - elapsed
+            match draw_download_image(urls[0u64], client.user_agent, rem, req.model) {
+                DrawExecOutcome.Err { info } => DrawExecOutcome.Err { info },
+                DrawExecOutcome.Ok { result: dl } => {
+                    DrawExecOutcome.Ok {
+                        result: DrawResult {
+                            image: move dl.image,
+                            mime: dl.mime,
+                            text,
+                            revised_prompt,
+                            images_total: images_total_before + urls.len(),
+                            usage,
+                        },
+                    }
+                },
+            }
+        },
+        DrawParseResponseOutcome.NoImage { block_reason, text } => {
+            DrawExecOutcome.Err {
+                info: ErrorInfo {
+                    code: EXIT_UPSTREAM,
+                    kind: "upstream",
+                    message: draw_no_image_message(block_reason, text),
+                    retryable: true,
+                    upstream_status: 0u64,
+                    attempted_models: [req.model.clone()],
+                },
+            }
+        },
+        DrawParseResponseOutcome.StatusErr { status, body } => {
+            DrawExecOutcome.Err {
+                info: classify_status_error(status, body, [req.model.clone()]),
+            }
+        },
+        DrawParseResponseOutcome.ParseErr { message } => {
+            DrawExecOutcome.Err {
+                info: ErrorInfo {
+                    code: EXIT_UPSTREAM,
+                    kind: "upstream",
+                    message,
+                    retryable: true,
+                    upstream_status: 0u64,
+                    attempted_models: [req.model.clone()],
+                },
+            }
+        },
+    }
+}
+
+// ── 原子落盘（优先当前目录、不可写退临时目录、同秒冲突避让、0644 独占临时文件+rename） ──
+
+priv fn draw_format_stamp() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt: std.time.DateTime = try {
+        std.time.local(ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(ts),
+    }
+    std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+}
+
+priv enum DrawSlotState {
+    Free,
+    Occupied,
+    DirError { message: str },
+}
+
+priv fn draw_check_slot(path: str) -> DrawSlotState needs { std.sys.Fs } {
+    try {
+        let _st = std.sys.Fs.lstat(path)?
+        DrawSlotState.Occupied
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => DrawSlotState.Free,
+        std.sys.IoError { kind: std.sys.IoKind.Denied | std.sys.IoKind.NotPermitted, .. } => {
+            DrawSlotState.DirError { message: "permission denied" }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => {
+            DrawSlotState.DirError { message: "not a directory" }
+        },
+        std.sys.IoError { .. } => DrawSlotState.DirError { message: "I/O error" },
+    }
+}
+
+priv enum DrawAtomicWriteResult {
+    Saved { path: str },
+    SlotBusy,
+    DirFailed { message: str },
+}
+
+priv fn draw_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn draw_write_slot_atomic(target: str, data: [u8]) -> DrawAtomicWriteResult needs { std.sys.Fs } {
+    let (pid, seq) = std.sys.Fs.temp_seed("draw")
+    let tmp = "$target.$pid.$seq.tmp"
+    let tmp_os = std.path.OsPath.from_str(tmp)
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.CreateNew, 0o644u32)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => return DrawAtomicWriteResult.SlotBusy,
+        std.sys.IoError { kind: std.sys.IoKind.Denied | std.sys.IoKind.NotPermitted, .. } => {
+            return DrawAtomicWriteResult.DirFailed { message: "permission denied" }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound | std.sys.IoKind.NotDir, .. } => {
+            return DrawAtomicWriteResult.DirFailed { message: "directory unavailable" }
+        },
+        std.sys.IoError { .. } => {
+            return DrawAtomicWriteResult.DirFailed { message: "failed to create temp file" }
+        },
+    }
+
+    let write_ok: bool = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        std.sys.Fs.close_quiet(move fd)
+        draw_remove_quiet(tmp)
+        return DrawAtomicWriteResult.DirFailed { message: "failed to write image bytes" }
+    }
+
+    let close_ok: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !close_ok {
+        draw_remove_quiet(tmp)
+        return DrawAtomicWriteResult.DirFailed { message: "failed to close temp file" }
+    }
+
+    // 最终 rename 前再次确认目标槽未被并发抢占（防止 POSIX rename 静默覆盖）。
+    match draw_check_slot(target) {
+        DrawSlotState.Occupied => {
+            draw_remove_quiet(tmp)
+            return DrawAtomicWriteResult.SlotBusy
+        },
+        DrawSlotState.DirError { message } => {
+            draw_remove_quiet(tmp)
+            return DrawAtomicWriteResult.DirFailed { message }
+        },
+        DrawSlotState.Free => {},
+    }
+
+    let rename_ok: bool = try {
+        std.sys.Fs.rename(tmp, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !rename_ok {
+        draw_remove_quiet(tmp)
+        return DrawAtomicWriteResult.DirFailed { message: "failed to rename temp image file" }
+    }
+
+    let abs = try {
+        std.sys.Fs.resolve(target)?
+    } catch {
+        std.sys.IoError { .. } => target.clone(),
+    }
+    DrawAtomicWriteResult.Saved { path: abs }
+}
+
+pub fn draw_save_image_in_dirs(
+    dirs: [str],
+    data: [u8],
+    mime: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { DrawWireError } {
+    let ext = draw_ext_for(data, mime)
+    let stamp = draw_format_stamp()
+    let last_err: str = "no writable directory available"
+
+    let d_idx: u64 = 0u64
+    while d_idx < dirs.len {
+        let dir = dirs[d_idx]
+        if d_idx > 0u64 {
+            std.sys.Stdio.eprintln("brain: cwd not writable; saving under $dir instead")
+        }
+        let n: u64 = 0u64
+        let exhausted_slots: bool = true
+        while n < 1000u64 {
+            let name = if n == 0u64 {
+                "brain-draw-$stamp$ext"
+            } else {
+                "brain-draw-$stamp-${n + 1u64}$ext"
+            }
+            let target = std.path.join(dir, name)
+            match draw_check_slot(target) {
+                DrawSlotState.Occupied => {
+                    n += 1u64
+                    continue
+                },
+                DrawSlotState.DirError { message } => {
+                    last_err = "$dir: $message"
+                    exhausted_slots = false
+                    break
+                },
+                DrawSlotState.Free => {},
+            }
+            match draw_write_slot_atomic(target, data) {
+                DrawAtomicWriteResult.Saved { path } => return path,
+                DrawAtomicWriteResult.SlotBusy => {
+                    n += 1u64
+                    continue
+                },
+                DrawAtomicWriteResult.DirFailed { message } => {
+                    last_err = "$dir: $message"
+                    exhausted_slots = false
+                    break
+                },
+            }
+        }
+        if exhausted_slots {
+            last_err = "$dir: all 1000 filename slots occupied for timestamp $stamp"
+        }
+        d_idx += 1u64
+    }
+    fail DrawWireError { message: last_err }
+}
+
+pub fn draw_save_image(
+    data: [u8],
+    mime: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { DrawWireError } {
+    let dirs: Vec<str> = []
+    let cwd_opt: Option<str> = try {
+        let p = std.sys.Fs.resolve(".")?
+        .Some(p)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if cwd_opt is .Some(wd) {
+        if wd.len() > 0u64 {
+            dirs.push(wd)
+        }
+    }
+    let tmp_dir = std.sys.temp_dir()
+    if tmp_dir.len() > 0u64 {
+        let dup = dirs.len() > 0u64 && dirs[0u64] == tmp_dir
+        if !dup {
+            dirs.push(tmp_dir)
+        }
+    }
+    draw_save_image_in_dirs(dirs.view_of(), data, mime)?
+}
+
+// ── 输出辅助与主入口 ──
+
+priv fn draw_write_stdout_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn draw_fail(
+    json_out: bool,
+    model: str,
+    requested: str,
+    draw_type: str,
+    latency_ms: u64,
+    err: ErrorInfo,
+) -> u8 needs { std.sys.Stdio } {
+    let code = err.code
+    std.sys.Stdio.eprintln("brain: ${err.message}")
+    if json_out {
+        let out = draw_encode_json(DrawJsonPayload {
+            model: model.clone(),
+            requested_model: requested.clone(),
+            draw_type: draw_type.clone(),
+            latency_ms,
+            error: .Some(err.clone()),
+        })
+        out.push("\n")
+        let _ok = draw_write_stdout_checked(out)
+    }
+    code
+}
+
+priv fn draw_type_label(draw_type: str) -> str {
+    if draw_type == DRAW_TYPE_GEMINI {
+        "gemini native"
+    } else {
+        "openai images"
+    }
+}
+
+// draw 子命令主入口：args 仅包含 draw 之后的参数。
+pub fn run_draw_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport, std.tasks.Tasks } {
+    let opts: DrawOpts = match draw_parse_args(args) {
+        DrawCliAction.ShowHelp => {
+            if draw_write_stdout_checked(draw_help_text()) { return EXIT_OK } else { return EXIT_USAGE }
+        },
+        DrawCliAction.ParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        DrawCliAction.Run { opts } => opts,
+    }
+
+    if opts.dry_run && opts.json_out {
+        return draw_fail(
+            true,
+            "",
+            "",
+            "",
+            0u64,
+            make_code_error(
+                EXIT_USAGE,
+                "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            ),
+        )
+    }
+
+    // 加载顶层配置 + 警告
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            return draw_fail(
+                opts.json_out,
+                "",
+                "",
+                "",
+                0u64,
+                make_code_error(EXIT_CONFIG_MISSING, "$message (fix with: brain config edit)"),
+            )
+        },
+    }
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln("brain: warning: $w")
+    }
+    let cfg = loaded.cfg
+
+    // 数值 flag 钳制（越界 exit 1，--json 下仍输出单对象）
+    if opts.timeout < 0i64 || opts.timeout > MAX_TIMEOUT_SECS {
+        let msg = "--timeout must be an integer between 0 and $MAX_TIMEOUT_SECS (got ${opts.timeout})"
+        return draw_fail(opts.json_out, "", "", "", 0u64, make_code_error(EXIT_USAGE, msg))
+    }
+    if opts.max_input_bytes < 0i64 || opts.max_input_bytes > DRAW_MAX_INPUT_BYTES_LIMIT {
+        let msg = "--max-input-bytes must be an integer between 0 and $DRAW_MAX_INPUT_BYTES_LIMIT (got ${opts.max_input_bytes})"
+        return draw_fail(opts.json_out, "", "", "", 0u64, make_code_error(EXIT_USAGE, msg))
+    }
+
+    let timeout_secs: i64 = if opts.timeout > 0i64 {
+        opts.timeout
+    } else if cfg.timeout_seconds > 0i64 {
+        cfg.timeout_seconds
+    } else {
+        DEFAULT_TIMEOUT_SECS
+    }
+    let max_input: i64 = if opts.max_input_bytes > 0i64 {
+        opts.max_input_bytes
+    } else if cfg.max_input_bytes > 0i64 {
+        cfg.max_input_bytes
+    } else {
+        DRAW_DEFAULT_MAX_INPUT_BYTES
+    }
+    let max_input_u64: u64 = max_input.to_u64()
+    let draw_sec = cfg.draw
+    let requested = if opts.model.len() > 0u64 { opts.model.clone() } else { draw_sec.model.clone() }
+    if requested.len() == 0u64 {
+        return draw_fail(
+            opts.json_out,
+            "",
+            "",
+            "",
+            0u64,
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                "no image model set; fix: brain config set draw.model <model-id> (or pass -m <model-id>); draw never falls back to default_model",
+            ),
+        )
+    }
+
+    let chain: Vec<str> = try {
+        resolve_model_chain(requested, cfg.aliases)?
+    } catch {
+        AliasError { message } => {
+            return draw_fail(opts.json_out, "", requested, "", 0u64, make_code_error(EXIT_USAGE, message))
+        },
+    }
+    let model = chain[0u64].clone()
+
+    let raw_type = std.text.ascii_lower_str(draw_sec.kind.trim())
+    let draw_type = if raw_type.len() == 0u64 {
+        draw_infer_type(model)
+    } else {
+        raw_type
+    }
+    if draw_type != DRAW_TYPE_GEMINI && draw_type != DRAW_TYPE_OPENAI {
+        return draw_fail(
+            opts.json_out,
+            model,
+            requested,
+            "",
+            0u64,
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                "draw.type accepts gemini|openai only (empty = infer from model name), got \"${draw_sec.kind}\"; fix: brain config set draw.type gemini",
+            ),
+        )
+    }
+
+    let raw_base_url = if draw_sec.base_url.len() > 0u64 {
+        draw_sec.base_url.clone()
+    } else {
+        cfg.base_url.clone()
+    }
+    let base_url: str = try {
+        draw_validate_base_url(raw_base_url)?
+    } catch {
+        BaseUrlError.Missing => {
+            return draw_fail(
+                opts.json_out,
+                model,
+                requested,
+                draw_type,
+                0u64,
+                make_code_error(
+                    EXIT_CONFIG_MISSING,
+                    "missing base_url; fix: brain config set draw.base_url <https://...> (falls back to top-level base_url)",
+                ),
+            )
+        },
+        BaseUrlError.Disallowed { detail } => {
+            return draw_fail(opts.json_out, model, requested, draw_type, 0u64, make_code_error(EXIT_USAGE, detail))
+        },
+    }
+
+    let api_key = if draw_sec.api_key.len() > 0u64 {
+        draw_sec.api_key.clone()
+    } else {
+        cfg.api_key.clone()
+    }
+    if api_key.len() == 0u64 {
+        return draw_fail(
+            opts.json_out,
+            model,
+            requested,
+            draw_type,
+            0u64,
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                "missing api_key; fix: brain config set draw.api_key <sk-...> (falls back to top-level api_key)",
+            ),
+        )
+    }
+
+    // 解析与校验 extras（保留字按协议方言分）
+    let (extra_body, extra_headers) = try {
+        draw_load_extras(draw_type, opts.extra_body.view_of(), opts.extra_headers.view_of())?
+    } catch {
+        DrawWireError { message } => {
+            return draw_fail(opts.json_out, model, requested, draw_type, 0u64, make_code_error(EXIT_USAGE, message))
+        },
+    }
+
+    // 校验 --aspect 与 --res
+    let aspect = opts.aspect.clone()
+    if draw_aspect_to_openai_size(aspect).is_none() {
+        return draw_fail(
+            opts.json_out,
+            model,
+            requested,
+            draw_type,
+            0u64,
+            make_code_error(
+                EXIT_USAGE,
+                "invalid --aspect: \"$aspect\" (valid: auto|1:1|16:9|9:16|4:3|3:4|3:2|2:3|5:4|4:5|21:9)",
+            ),
+        )
+    }
+    let .Some(res) = draw_normalize_res(opts.res) else {
+        return draw_fail(
+            opts.json_out,
+            model,
+            requested,
+            draw_type,
+            0u64,
+            make_code_error(
+                EXIT_USAGE,
+                "invalid --res: \"${opts.res}\" (valid: auto|1K|2K|4K)",
+            ),
+        )
+    }
+
+    // prompt 装配：位置参数 + 管道 stdin（draw 不做 -f/XML 标签）
+    let prompt_parts: Vec<str> = []
+    if opts.prompts.len() > 0u64 {
+        prompt_parts.push(std.text.join(opts.prompts, "\n\n"))
+    }
+    if draw_stdin_is_piped() {
+        match draw_read_stdin_bounded(max_input_u64) {
+            DrawStdinOutcome.TooLarge => {
+                return draw_fail(
+                    opts.json_out,
+                    model,
+                    requested,
+                    draw_type,
+                    0u64,
+                    make_code_error(
+                        EXIT_INPUT_TOO_LARGE,
+                        "input exceeds limit of $max_input_u64 bytes; increase with --max-input-bytes",
+                    ),
+                )
+            },
+            DrawStdinOutcome.IoErr { message } => {
+                return draw_fail(opts.json_out, model, requested, draw_type, 0u64, make_code_error(EXIT_USAGE, message))
+            },
+            DrawStdinOutcome.Ok { data } => {
+                if data.len() > 0u64 {
+                    let text: str = try {
+                        std.text.from_utf8(data)?
+                    } catch {
+                        std.Malformed { .. } => {
+                            return draw_fail(
+                                opts.json_out,
+                                model,
+                                requested,
+                                draw_type,
+                                0u64,
+                                make_code_error(
+                                    EXIT_USAGE,
+                                    "piped stdin is not UTF-8 text (convert PDF/binary first)",
+                                ),
+                            )
+                        },
+                    }
+                    prompt_parts.push(move text)
+                }
+            },
+        }
+    }
+    let prompt = std.text.join(prompt_parts, "\n\n")
+    if prompt.len() == 0u64 {
+        return draw_fail(
+            opts.json_out,
+            model,
+            requested,
+            draw_type,
+            0u64,
+            make_code_error(EXIT_USAGE, "missing prompt: provide positional args or piped stdin"),
+        )
+    }
+    if prompt.len() > max_input_u64 {
+        return draw_fail(
+            opts.json_out,
+            model,
+            requested,
+            draw_type,
+            0u64,
+            make_code_error(
+                EXIT_INPUT_TOO_LARGE,
+                "input size ${prompt.len()} bytes exceeds limit of $max_input_u64 bytes; increase with --max-input-bytes",
+            ),
+        )
+    }
+
+    // 加载参考图（-i，仅本地文件，单张 <= 20 MiB，不计入 max_input_bytes）
+    let refs: Vec<DrawRefImage> = []
+    let r_idx: u64 = 0u64
+    while r_idx < opts.images.len() {
+        let img: DrawRefImage = try {
+            draw_load_ref_image(opts.images[r_idx])?
+        } catch {
+            DrawWireError { message } => {
+                return draw_fail(opts.json_out, model, requested, draw_type, 0u64, make_code_error(EXIT_USAGE, message))
+            },
+        }
+        refs.push(move img)
+        r_idx += 1u64
+    }
+
+    let endpoint = draw_endpoint(base_url, draw_type, model, refs.len() > 0u64)
+
+    // --dry-run：输出最终请求形状，零网络请求，endpoint 绝不含鉴权参数
+    if opts.dry_run {
+        let out = draw_encode_dry_run(DrawDryRunPayload {
+            requested_model: requested,
+            model,
+            draw_type,
+            endpoint,
+            aspect,
+            res,
+            prompt,
+            refs: move refs,
+            extra_body: move extra_body,
+            extra_headers: move extra_headers,
+        })
+        out.push("\n")
+        if !draw_write_stdout_checked(out) {
+            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            return EXIT_USAGE
+        }
+        return EXIT_OK
+    }
+
+    let user_agent = if cfg.user_agent.len() > 0u64 {
+        cfg.user_agent.clone()
+    } else {
+        DRAW_DEFAULT_USER_AGENT
+    }
+    let timeout_ms: u64 = timeout_secs.to_u64() * 1000u64
+
+    if !opts.quiet {
+        let label = draw_type_label(draw_type)
+        std.sys.Stdio.eprintln("brain: draw · $model · $label · $endpoint")
+    }
+
+    let req = DrawRequest {
+        model: model.clone(),
+        prompt,
+        aspect,
+        res,
+        refs: move refs,
+        extra_body: move extra_body,
+        extra_headers: move extra_headers,
+    }
+    let client_cfg = DrawClientConfig {
+        base_url,
+        api_key,
+        draw_type: draw_type.clone(),
+        user_agent,
+        timeout_ms,
+    }
+
+    let timer = std.time.Timer.start()
+    // 心跳只写 stderr，绘图调用始终只提交一次。
+    let outcome = {
+        scope {
+            let work = fork { draw_execute_request(client_cfg, req) }
+            let interval = std.num.max(cfg.heartbeat_seconds, 1i64).to_u64() * 1000u64
+            let next = interval
+            while !std.tasks.Task.is_finished(work) {
+                let elapsed = timer.elapsed_ms()
+                if !opts.quiet && elapsed >= next {
+                    let secs = elapsed / 1000u64
+                    std.sys.Stdio.eprintln("brain: waiting for image… ${secs}s")
+                    next = elapsed + interval
+                }
+                std.time.sleep(std.time.millis(20i64))
+            }
+            std.tasks.Task.join_ok(move work)
+        }
+    }
+    let latency_ms = timer.elapsed_ms()
+
+    let res_img: DrawResult = match outcome {
+        DrawExecOutcome.Err { info } => {
+            return draw_fail(opts.json_out, model, requested, draw_type, latency_ms, info)
+        },
+        DrawExecOutcome.Ok { result } => result,
+    }
+
+    // 落盘：优先当前工作目录，不可写退系统临时目录，同秒冲突序号避让
+    let saved_path: str = try {
+        draw_save_image(res_img.image.view_of(), res_img.mime)?
+    } catch {
+        DrawWireError { message } => {
+            return draw_fail(
+                opts.json_out,
+                model,
+                requested,
+                draw_type,
+                latency_ms,
+                make_code_error(EXIT_USAGE, "failed to save the image: $message"),
+            )
+        },
+    }
+
+    let img_bytes = res_img.image.len()
+    if !opts.quiet {
+        let size_s = draw_human_bytes(img_bytes)
+        let dur_s = draw_human_millis(latency_ms)
+        let mime_s = if res_img.mime.len() > 0u64 { res_img.mime.clone() } else { "application/octet-stream" }
+        std.sys.Stdio.eprintln("brain: saved $saved_path ($size_s, $mime_s, $dur_s)")
+        if res_img.images_total > 1u64 {
+            std.sys.Stdio.eprintln("brain: response carried ${res_img.images_total} images; saved the first one (v1 is fixed to one image)")
+        }
+        if res_img.revised_prompt.len() > 0u64 {
+            let rp = one_line(res_img.revised_prompt, 200u64)
+            std.sys.Stdio.eprintln("brain: revised_prompt: $rp")
+        }
+        if res_img.text.len() > 0u64 {
+            let note = one_line(res_img.text, 300u64)
+            std.sys.Stdio.eprintln("brain: model note: $note")
+        }
+    }
+
+    let write_ok: bool = if opts.json_out {
+        let out = draw_encode_json(DrawJsonPayload {
+            model: model.clone(),
+            requested_model: requested.clone(),
+            draw_type: draw_type.clone(),
+            saved_path: saved_path.clone(),
+            mime: res_img.mime.clone(),
+            bytes: img_bytes,
+            images_total: res_img.images_total,
+            revised_prompt: res_img.revised_prompt.clone(),
+            usage: res_img.usage,
+            latency_ms,
+            error: .None,
+        })
+        out.push("\n")
+        draw_write_stdout_checked(out)
+    } else {
+        draw_write_stdout_checked("$saved_path\n")
+    }
+
+    if !write_ok {
+        std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+        return EXIT_USAGE
+    }
+    EXIT_OK
+}

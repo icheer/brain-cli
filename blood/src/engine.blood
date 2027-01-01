@@ -1,0 +1,281 @@
+namespace brain
+
+// 重试与别名故障转移引擎（严格对齐 Go 版 internal/app/engine.go）：
+// - 整体超时预算覆盖全部重试、退避等待与故障转移；
+// - 401/403 立即终止（不重试、不切模型）；
+// - 404 及模型不可用错误（含 503 + model_not_found）立即切换下一模型（不退避、不重试）；
+// - 429 优先于模型错误判定，尊重 Retry-After 并做同模型退避重试；
+// - 5xx / 截断流（Incomplete）/ 网络错误按 1s/2s/4s/8s 指数退避同模型重试，耗尽后切下一模型；
+// - 剩余预算不足以等下一次退避（<= backoff + 100ms）时立即按超时（exit 4）收场，绝不越界硬睡；
+// - --stream 一旦写出正文，铁律禁止重试与切换模型。
+
+@derive(std.Eq, Copy)
+priv enum ErrAction {
+    Fatal,
+    NextModel,
+    RetrySame,
+}
+
+@derive(std.Eq)
+pub struct EngineRequest {
+    pub base_url: str,
+    pub api_key: str,
+    pub user_agent: str,
+    pub prompt: str,
+    pub messages: Vec<Message> = [],
+    pub reasoning_effort: str = "",
+    pub max_output_tokens: i64 = 0i64,
+    pub extra_body: Vec<ExtraBodyEntry> = [],
+    pub extra_headers: str = "",
+    pub budget_ms: u64,
+    pub retry_max: u64,
+    pub allow_http: bool,
+    pub stream_stdout: bool,
+    pub show_thinking: bool = false,
+    pub quiet: bool = false,
+    pub suppress_stderr: bool = false,
+    pub allow_incomplete: bool,
+}
+
+@derive(std.Eq)
+pub enum EngineOutcome {
+    Ok { result: ChatResult, used_model: str, attempted: Vec<str> },
+    Err { err: TransportError, attempted: Vec<str> },
+    StdoutWriteFailed { detail: str },
+}
+
+priv fn action_for(err: TransportError, budget_exhausted: bool) -> ErrAction {
+    if budget_exhausted {
+        return ErrAction.Fatal
+    }
+    match err {
+        TransportError.InvalidHeader { .. } => ErrAction.Fatal,
+        TransportError.StdoutWriteFailed { .. } => ErrAction.Fatal,
+        TransportError.Status { status, body, .. } => {
+            if status == 401u64 || status == 403u64 {
+                ErrAction.Fatal
+            } else if status == 429u64 {
+                // 429 优先于模型错误判定，防止 "for model xxx" 误判跳过退避
+                ErrAction.RetrySame
+            } else if status == 404u64 || is_model_error(status, body) {
+                ErrAction.NextModel
+            } else if status >= 500u64 {
+                ErrAction.RetrySame
+            } else {
+                ErrAction.NextModel
+            }
+        },
+        TransportError.Incomplete { .. } => ErrAction.RetrySame,
+        TransportError.Timeout { .. } => ErrAction.NextModel,
+        TransportError.Network { .. } => ErrAction.RetrySame,
+    }
+}
+
+// 计算退避毫秒数（指数退避 1s/2s/4s 封顶 8s；429 尊重更长的 Retry-After）。
+// 若剩余预算 <= backoff + 100ms 返回 None（调用方立即按超时收场，不跳过预算）。
+pub fn compute_backoff_ms(err: TransportError, attempt: u64, remaining_ms: u64) -> Option<u64> {
+    let d: u64 = 1000u64
+    let step: u64 = 0u64
+    while step < attempt && step < 3u64 {
+        d = d * 2u64
+        step += 1u64
+    }
+    if d > 8000u64 {
+        d = 8000u64
+    }
+    if err is TransportError.Status { retry_after_ms, .. } {
+        if retry_after_ms > d {
+            d = retry_after_ms
+        }
+    }
+    if remaining_ms <= d + 100u64 {
+        return .None
+    }
+    .Some(d)
+}
+
+priv fn short_transport_err(err: TransportError) -> str {
+    one_line(transport_error_message(err), 80u64)
+}
+
+priv fn build_request_body(req: EngineRequest, model: str) -> str {
+    if req.messages.len() > 0u64 {
+        encode_chat_request_full(
+            model,
+            req.messages.view_of(),
+            req.reasoning_effort,
+            req.max_output_tokens,
+            req.extra_body.view_of(),
+        )
+    } else if req.reasoning_effort.len() > 0u64 || req.max_output_tokens > 0i64 || req.extra_body.len() > 0u64 {
+        let msgs: Vec<Message> = [Message.User { parts: [ContentPart.Text { text: req.prompt.clone() }] }]
+        encode_chat_request_full(
+            model,
+            msgs.view_of(),
+            req.reasoning_effort,
+            req.max_output_tokens,
+            req.extra_body.view_of(),
+        )
+    } else {
+        encode_chat_request(model, req.prompt)
+    }
+}
+
+// 在模型链上依次执行单次调用、退避重试与故障转移（支持作用域取消立即中止在途重试与退避等待）。
+pub fn ask_with_engine(
+    req: EngineRequest,
+    chain: [str],
+    mut streamed_out: bool,
+) -> EngineOutcome needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ChatTransport } {
+    let timer = std.time.Timer.start()
+    let attempted: Vec<str> = []
+    let last_err: Option<TransportError> = .None
+    let silent = req.quiet || req.suppress_stderr
+
+    let idx: u64 = 0u64
+    while idx < chain.len {
+        let model = chain[idx]
+        attempted.push(model.clone())
+        if idx > 0u64 && !silent {
+            if last_err is .Some(prev) {
+                let prev_model = chain[idx - 1u64]
+                let summary = short_transport_err(prev)
+                std.sys.Stdio.eprintln("brain: failover $prev_model -> $model ($summary)")
+            }
+        }
+
+        let attempt: u64 = 0u64
+        loop {
+            if std.tasks.scope_cancelled() {
+                return EngineOutcome.Err {
+                    err: TransportError.Network { detail: "cancelled" },
+                    attempted: move attempted,
+                }
+            }
+            let elapsed = timer.elapsed_ms()
+            if elapsed >= req.budget_ms {
+                let cause = if last_err is .Some(prev) {
+                    short_transport_err(prev)
+                } else {
+                    "deadline exceeded"
+                }
+                return EngineOutcome.Err {
+                    err: TransportError.Timeout { detail: cause },
+                    attempted: move attempted,
+                }
+            }
+            let remaining_ms = req.budget_ms - elapsed
+            let body_json = build_request_body(req, model)
+
+            let call = ChatCall {
+                base_url: req.base_url.clone(),
+                api_key: req.api_key.clone(),
+                user_agent: req.user_agent.clone(),
+                model: model.clone(),
+                prompt: req.prompt.clone(),
+                request_body: move body_json,
+                extra_headers: req.extra_headers.clone(),
+                timeout_ms: remaining_ms,
+                allow_http: req.allow_http,
+                stream_stdout: req.stream_stdout,
+                show_thinking: req.show_thinking,
+                quiet: req.quiet,
+                allow_incomplete: req.allow_incomplete,
+            }
+
+            match ChatTransport.stream_chat(call, mut streamed_out) {
+                TransportResult.Ok { result } => {
+                    if result.incomplete {
+                        std.sys.Stdio.eprintln("brain: warning: stream ended without finish_reason; the answer may be truncated (allowed by require_finish_reason: false)")
+                    }
+                    return EngineOutcome.Ok {
+                        result,
+                        used_model: model.clone(),
+                        attempted: move attempted,
+                    }
+                },
+                TransportResult.Err { err } => {
+                    if err is TransportError.StdoutWriteFailed { detail } {
+                        return EngineOutcome.StdoutWriteFailed { detail: detail.clone() }
+                    }
+                    // 若作用域已因 SIGINT/SIGTERM 取消，禁止重试或故障转移，立即返回。
+                    if std.tasks.scope_cancelled() {
+                        return EngineOutcome.Err { err, attempted: move attempted }
+                    }
+                    // 铁律：--stream 一旦写出正文到 stdout，绝不重试或切换模型。
+                    if streamed_out {
+                        return EngineOutcome.Err { err, attempted: move attempted }
+                    }
+
+                    let elapsed_after = timer.elapsed_ms()
+                    let exhausted = elapsed_after >= req.budget_ms
+                    let action = action_for(err, exhausted)
+                    last_err = .Some(err.clone())
+
+                    match action {
+                        ErrAction.Fatal => {
+                            return EngineOutcome.Err { err, attempted: move attempted }
+                        },
+                        ErrAction.NextModel => {
+                            break
+                        },
+                        ErrAction.RetrySame => {
+                            if attempt >= req.retry_max {
+                                break
+                            }
+                            let rem_now = if elapsed_after < req.budget_ms {
+                                req.budget_ms - elapsed_after
+                            } else {
+                                0u64
+                            }
+                            let .Some(wait_ms) = compute_backoff_ms(err, attempt, rem_now) else {
+                                let cause = transport_error_message(err)
+                                return EngineOutcome.Err {
+                                    err: TransportError.Timeout {
+                                        detail: "remaining time budget is too short for the next retry: $cause",
+                                    },
+                                    attempted: move attempted,
+                                }
+                            }
+                            if !silent {
+                                let summary = short_transport_err(err)
+                                let wait_secs = wait_ms / 1000u64
+                                let wait_tenths = (wait_ms % 1000u64) / 100u64
+                                std.sys.Stdio.eprintln("brain: $model failed ($summary), ${wait_secs}.${wait_tenths}s until retry")
+                            }
+                            let sleep_ok: bool = try {
+                                std.tasks.sleep(std.time.millis(wait_ms.to_i64()))?
+                                true
+                            } catch {
+                                std.tasks.Cancelled { .. } => false,
+                            }
+                            if !sleep_ok || std.tasks.scope_cancelled() {
+                                return EngineOutcome.Err {
+                                    err: TransportError.Network { detail: "cancelled" },
+                                    attempted: move attempted,
+                                }
+                            }
+                            if timer.elapsed_ms() >= req.budget_ms {
+                                return EngineOutcome.Err {
+                                    err: TransportError.Timeout { detail: "deadline exceeded" },
+                                    attempted: move attempted,
+                                }
+                            }
+                            attempt += 1u64
+                        },
+                    }
+                },
+            }
+        }
+        idx += 1u64
+    }
+
+    if last_err is .Some(final_err) {
+        EngineOutcome.Err { err: final_err, attempted: move attempted }
+    } else {
+        EngineOutcome.Err {
+            err: TransportError.Network { detail: "no model attempted" },
+            attempted: move attempted,
+        }
+    }
+}

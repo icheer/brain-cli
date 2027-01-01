@@ -1,0 +1,547 @@
+namespace brain
+
+// draw 子命令全链路单元测试（纯模拟数据 + 临时目录 + 假凭据，不访问真实网关或 .env）。
+
+const DRAW_TEST_TINY_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+priv fn draw_test_tiny_png() -> Vec<u8> {
+    draw_decode_base64(DRAW_TEST_TINY_PNG_B64) catch {
+        DrawWireError { .. } => [],
+    }
+}
+
+// 1. 协议推断、Base URL 归一化与端点拼接
+test "draw_infer_type_and_endpoints" {
+    assert draw_infer_type("gemini-3.1-flash-image") == DRAW_TYPE_GEMINI
+    assert draw_infer_type("Gemini-3-Pro-Image") == DRAW_TYPE_GEMINI
+    assert draw_infer_type("anti/gemini-3.8-flash") == DRAW_TYPE_GEMINI
+    assert draw_infer_type("nano-banana-pro") == DRAW_TYPE_OPENAI
+    assert draw_infer_type("gpt-image-1") == DRAW_TYPE_OPENAI
+
+    assert draw_openai_base("https://gw.test.local") == "https://gw.test.local/v1"
+    assert draw_openai_base("https://gw.test.local/") == "https://gw.test.local/v1"
+    assert draw_openai_base("https://gw.test.local/v1") == "https://gw.test.local/v1"
+    assert draw_openai_base("https://gw.test.local/v1/") == "https://gw.test.local/v1"
+    assert draw_openai_base("https://gw.test.local/v2") == "https://gw.test.local/v2"
+    assert draw_openai_base("https://gw.test.local/api") == "https://gw.test.local/api/v1"
+    assert draw_openai_base("https://gw.test.local/api/v1") == "https://gw.test.local/api/v1"
+
+    assert draw_gemini_base("https://generativelanguage.googleapis.com") == "https://generativelanguage.googleapis.com/v1beta"
+    assert draw_gemini_base("https://generativelanguage.googleapis.com/v1beta") == "https://generativelanguage.googleapis.com/v1beta"
+    assert draw_gemini_base("https://gw.test.local/v1") == "https://gw.test.local/v1beta"
+    assert draw_gemini_base("https://gw.test.local/v1/") == "https://gw.test.local/v1beta"
+    assert draw_gemini_base("https://gw.test.local/api") == "https://gw.test.local/api/v1beta"
+
+    assert draw_validate_base_url("https://generativelanguage.googleapis.com/v1beta/")? == "https://generativelanguage.googleapis.com/v1beta"
+    assert draw_validate_base_url("http://127.0.0.1:8080/v1beta")? == "http://127.0.0.1:8080/v1beta"
+
+    assert draw_endpoint("https://gw.test.local", DRAW_TYPE_GEMINI, "m/x", false) == "https://gw.test.local/v1beta/models/m/x:generateContent"
+    assert draw_endpoint("https://gw.test.local/v1", DRAW_TYPE_OPENAI, "m/x", false) == "https://gw.test.local/v1/images/generations"
+    assert draw_endpoint("https://gw.test.local/v1", DRAW_TYPE_OPENAI, "m/x", true) == "https://gw.test.local/v1/images/edits"
+}
+
+// 2. CLI 参数解析、--aspect/--res、MIME 嗅探与 Base64 解码
+test "draw_cli_parse_mime_and_b64" {
+    let act = draw_parse_args(["-m", "img-1", "-i", "a.png", "-i=b.jpg", "--aspect", "16:9", "--res", "2k", "--timeout", "-5", "--max-input-bytes=-1", "-q", "--json", "--extra-body", "{\"a\":1}", "--extra-headers", "{\"X-T\":\"1\"}", "--", "--not-a-flag"])
+    let DrawCliAction.Run { opts } = act else {
+        assert false
+        return
+    }
+    assert opts.model == "img-1"
+    assert opts.images.len() == 2u64
+    assert opts.images[0u64] == "a.png"
+    assert opts.images[1u64] == "b.jpg"
+    assert opts.aspect == "16:9"
+    assert opts.res == "2k"
+    assert opts.timeout == -5i64
+    assert opts.max_input_bytes == -1i64
+    assert opts.quiet
+    assert opts.json_out
+    assert opts.prompts.len() == 1u64
+    assert opts.prompts[0u64] == "--not-a-flag"
+
+    assert draw_parse_args(["--unknown"]) is DrawCliAction.ParseError { .. }
+    assert draw_parse_args(["--timeout", "abc"]) is DrawCliAction.ParseError { .. }
+    assert draw_parse_args(["--help"]) is DrawCliAction.ShowHelp
+
+    let png = draw_test_tiny_png()
+    assert png.len() > 0u64
+    assert draw_sniff_image_mime(png.view_of()) == "image/png"
+    assert draw_ext_for(png.view_of(), "") == ".png"
+    assert draw_ext_for(std.bytes.of_str("plain text").view_of(), "") == ".bin"
+    assert draw_ext_for([], "image/webp") == ".webp"
+    assert draw_ext_for([], "image/jpeg") == ".jpg"
+    assert draw_ext_for([], "image/gif") == ".gif"
+
+    // 无 padding base64 回退解码
+    let no_pad = DRAW_TEST_TINY_PNG_B64.replace("=", "")
+    let decoded = draw_decode_base64(no_pad)?
+    assert decoded == png
+}
+
+// 3. Header CRLF 注入防护与覆盖逻辑
+test "draw_headers_crlf_and_override" {
+    let extras: Vec<DrawHeaderEntry> = [
+        DrawHeaderEntry { key: "User-Agent", value: "custom-ua/1.0" },
+        DrawHeaderEntry { key: "X-Tenant", value: "team-a" },
+    ]
+    let hdrs = draw_build_post_headers(
+        DrawPostHeaderSpec {
+            user_agent: "brain/default",
+            content_type: "application/json",
+            auth_name: "Authorization",
+            auth_value: "Bearer fake-key",
+        },
+        extras.view_of(),
+    )?
+    assert hdrs.ends_with("\r\n")
+    assert hdrs.contains("User-Agent: custom-ua/1.0\r\n")
+    assert !hdrs.contains("brain/default")
+    assert hdrs.contains("Authorization: Bearer fake-key\r\n")
+    assert hdrs.contains("X-Tenant: team-a\r\n")
+
+    let crlf_blocked: bool = try {
+        let _ = draw_build_post_headers(
+            DrawPostHeaderSpec {
+                user_agent: "brain/1\r\nX-Evil: 1",
+                content_type: "application/json",
+                auth_name: "Authorization",
+                auth_value: "Bearer k",
+            },
+            [],
+        )?
+        false
+    } catch {
+        DrawWireError { .. } => true,
+    }
+    assert crlf_blocked
+
+    let key_lf_blocked: bool = try {
+        let _ = draw_build_post_headers(
+            DrawPostHeaderSpec {
+                user_agent: "brain/1",
+                content_type: "application/json",
+                auth_name: "x-goog-api-key",
+                auth_value: "abc\ndef",
+            },
+            [],
+        )?
+        false
+    } catch {
+        DrawWireError { .. } => true,
+    }
+    assert key_lf_blocked
+}
+
+// 4. OpenAI generations JSON / edits multipart / Gemini 原生请求体编解码
+test "draw_request_wire_formats" {
+    let png = draw_test_tiny_png()
+    let extra_body: Vec<DrawExtraEntry> = []
+    draw_merge_extra_json_str(mut extra_body, "inline", "{\"aspect_ratio\":\"16:9\",\"watermark\":{\"enabled\":false}}")?
+
+    // OpenAI generations: n 必须为 JSON 数字 1，extras 顶层合并
+    let req_oa = DrawRequest {
+        model: "grok-imagine-image-2.0",
+        prompt: "a garden",
+        aspect: "16:9",
+        res: "2K",
+        extra_body: extra_body.clone(),
+    }
+    let oa_bytes = draw_encode_openai_generations_body(req_oa)
+    let oa_val = std.json.Value.parse_bytes(oa_bytes.view_of())?
+    assert oa_val.get("n")?.as_i64() == .Some(1i64)
+    assert oa_val.get("size")?.as_str() == .Some("1536x1024")
+    assert oa_val.get("quality")?.as_str() == .Some("medium")
+    assert oa_val.get("aspect_ratio")?.as_str() == .Some("16:9")
+
+    // OpenAI edits multipart: image[] 带 image/png Content-Type + sorted extras
+    let req_edit = DrawRequest {
+        model: "gpt-image-x",
+        prompt: "make it snowy",
+        aspect: "1:1",
+        res: "1K",
+        refs: [DrawRefImage { mime: "image/png", data: png.clone(), name: "ref.png" }],
+        extra_body: extra_body.clone(),
+    }
+    let (ct, mp_bytes) = draw_build_openai_edits_multipart(req_edit, 42u64)
+    assert ct.starts_with("multipart/form-data; boundary=")
+    let mp_lossy = bytes_to_valid_utf8_lossy(mp_bytes.view_of())
+    assert mp_lossy.contains("name=\"model\"\r\n\r\ngpt-image-x\r\n")
+    assert mp_lossy.contains("name=\"size\"\r\n\r\n1024x1024\r\n")
+    assert mp_lossy.contains("name=\"quality\"\r\n\r\nlow\r\n")
+    assert mp_lossy.contains("name=\"aspect_ratio\"\r\n\r\n16:9\r\n")
+    assert mp_lossy.contains("name=\"watermark\"\r\n\r\n{\"enabled\":false}\r\n")
+    assert mp_lossy.contains("name=\"image[]\"; filename=\"ref.png\"\r\nContent-Type: image/png\r\n\r\n")
+
+    // Gemini auto/auto 省略 imageConfig
+    let req_gem_auto = DrawRequest {
+        model: "gemini-3.1-flash-image",
+        prompt: "cat",
+        aspect: "auto",
+        res: "auto",
+    }
+    let gem_auto_val = std.json.Value.parse_bytes(draw_encode_gemini_body(req_gem_auto).view_of())?
+    let gcfg_auto = gem_auto_val.get("generationConfig")?
+    assert gcfg_auto.get_view("imageConfig").is_none()
+
+    // Gemini 带 aspect/res/refs/extra_body（合并进 imageConfig）
+    let gem_extras: Vec<DrawExtraEntry> = []
+    draw_merge_extra_json_str(mut gem_extras, "inline", "{\"foo\":\"bar\"}")?
+    let req_gem = DrawRequest {
+        model: "gemini-3.1-flash-image",
+        prompt: "draw a cat",
+        aspect: "16:9",
+        res: "2K",
+        refs: [DrawRefImage { mime: "image/png", data: png.clone(), name: "r.png" }],
+        extra_body: move gem_extras,
+    }
+    let gem_val = std.json.Value.parse_bytes(draw_encode_gemini_body(req_gem).view_of())?
+    let ic = gem_val.get("generationConfig")?.get("imageConfig")?
+    assert ic.get("aspectRatio")?.as_str() == .Some("16:9")
+    assert ic.get("imageSize")?.as_str() == .Some("2K")
+    assert ic.get("foo")?.as_str() == .Some("bar")
+    let parts = gem_val.get("contents")?.at(0u64)?.get("parts")?
+    assert parts.len() == 2u64
+    assert parts.at(1u64)?.get("inlineData")?.get("mimeType")?.as_str() == .Some("image/png")
+}
+
+// 5. 模拟 RawTransport：验证 Gemini/OpenAI/URL下载/错误码/不自动重试/--dry-run/--json/extras/落盘冲突
+priv struct DrawMockState {
+    calls: Vec<RawRequest>,
+    responses: Vec<RawResult>,
+    idx: u64,
+}
+
+priv fn draw_new_mock_state(move responses: Vec<RawResult>) -> DrawMockState {
+    DrawMockState {
+        calls: [],
+        responses: move responses,
+        idx: 0u64,
+    }
+}
+
+priv layer DrawMockRawTransport(state: std.sync.Shared<std.sync.Mutex<DrawMockState>>): RawTransport {
+    fn request(req: RawRequest) -> RawResult {
+        std.sync.Shared.with_mutex<DrawMockState, RawResult>(
+            state,
+            { mut st =>
+                st.calls.push(req.clone())
+                if st.idx < st.responses.len() {
+                    let i = st.idx
+                    st.idx += 1u64
+                    st.responses[i].clone()
+                } else {
+                    RawResult.Err { err: TransportError.Network { detail: "unexpected extra request" } }
+                }
+            },
+        )
+    }
+}
+
+priv fn draw_mock_call_count(state: std.sync.Shared<std.sync.Mutex<DrawMockState>>) -> u64 {
+    std.sync.Shared.with_mutex<DrawMockState, u64>(state, { mut st => st.calls.len() })
+}
+
+priv fn draw_mock_last_req(state: std.sync.Shared<std.sync.Mutex<DrawMockState>>) -> Option<RawRequest> {
+    std.sync.Shared.with_mutex<DrawMockState, Option<RawRequest>>(
+        state,
+        { mut st =>
+            if st.calls.len() == 0u64 {
+                .None
+            } else {
+                .Some(st.calls[st.calls.len() - 1u64].clone())
+            }
+        },
+    )
+}
+
+test "draw_e2e_dry_run_and_validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("brain-draw-val-")?
+        defer { let _ = try tmp.close() }
+        let cfg_path = std.path.join(tmp.path(), "config.yaml")
+        let ref_path = std.path.join(tmp.path(), "ref.png")
+        let bad_img = std.path.join(tmp.path(), "not_img.txt")
+        let extra_file = std.path.join(tmp.path(), "extra.json")
+        std.sys.Fs.write(ref_path, draw_test_tiny_png())?
+        std.sys.Fs.write(bad_img, std.bytes.of_str("hello plain text"))?
+        std.sys.Fs.write(extra_file, std.bytes.of_str("{\"seed\":42}"))?
+
+        // 只有 default_model、无 draw.model → 必须 exit 7（绝不回退 default_model）
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local/v1\napi_key: fake-key\ndefault_model: gpt-4o\n"))?
+        let st_empty = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_empty)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_empty) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["a cat"])
+            assert code == EXIT_CONFIG_MISSING
+            assert draw_mock_call_count(st_empty) == 0u64
+            let err_s = std.sys.Stdio.Capture.stderr_text()?
+            assert err_s.contains("draw.model")
+        }
+
+        // 写入 draw 段：验证 --dry-run 零网络、无 key 泄漏、@file extra 合并
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local/v1\napi_key: fake-secret-999\ndraw:\n  model: gemini-3.1-flash-image\n"))?
+        let st_dr = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_dr)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_dr) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["--dry-run", "--aspect", "16:9", "--res", "2K", "--extra-body", "@$extra_file", "--extra-body", "{\"aspect_ratio\":\"16:9\"}", "--extra-headers", "{\"X-Tenant\":\"a\"}", "a cat"])
+            assert code == EXIT_OK
+            assert draw_mock_call_count(st_dr) == 0u64
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert !out.contains("fake-secret-999")
+            let v = std.json.Value.parse(out.trim())?
+            assert v.get("type")?.as_str() == .Some("gemini")
+            assert v.get("endpoint")?.as_str() == .Some("https://gw.test.local/v1beta/models/gemini-3.1-flash-image:generateContent")
+            assert v.get("params")?.get("aspectRatio")?.as_str() == .Some("16:9")
+            assert v.get("params")?.get("imageSize")?.as_str() == .Some("2K")
+            assert v.get("extra_body")?.get("seed")?.as_i64() == .Some(42i64)
+            assert v.get("extra_body")?.get("aspect_ratio")?.as_str() == .Some("16:9")
+            assert v.get("extra_headers")?.get("X-Tenant")?.as_str() == .Some("a")
+        }
+
+        // OpenAI 带参考图 --dry-run 应切换 /images/edits 并翻译 size/quality
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local/v1\napi_key: fake-key\ndraw:\n  model: gpt-image-x\n  type: openai\n"))?
+        let st_oa_dr = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_oa_dr)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_oa_dr) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["--dry-run", "--aspect", "9:16", "--res", "4K", "-i", ref_path, "snow"])
+            assert code == EXIT_OK
+            let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?.trim())?
+            assert v.get("endpoint")?.as_str() == .Some("https://gw.test.local/v1/images/edits")
+            assert v.get("params")?.get("size")?.as_str() == .Some("1024x1536")
+            assert v.get("params")?.get("quality")?.as_str() == .Some("high")
+            assert v.get("refs")?.at(0u64)?.get("mime")?.as_str() == .Some("image/png")
+        }
+
+        // 保留字校验、URL 参考图拒绝、非图片文件拒绝、超限 exit 6、--dry-run + --json 互斥
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local/v1\napi_key: fake-key\ndraw:\n  model: gemini-3.1-flash-image\n"))?
+        let st_err = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_err)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_err) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(true)
+
+            assert run_draw_cmd(["--extra-body", "{\"AspectRatio\":\"16:9\"}", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--extra-headers", "{\"x-goog-api-key\":\"k2\"}", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--extra-headers", "{\"X-N\":1}", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["-i", "https://example.com/a.png", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["-i", bad_img, "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--aspect", "3:7", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--res", "8K", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--timeout", "-1", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--max-input-bytes", "-1", "x"]) == EXIT_USAGE
+            assert run_draw_cmd(["--max-input-bytes", "4", "a very long prompt"]) == EXIT_INPUT_TOO_LARGE
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_draw_cmd(["--dry-run", "--json", "x"]) == EXIT_USAGE
+            let j = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?.trim())?
+            assert j.get("error")?.get("code")?.as_i64() == .Some(1i64)
+            assert j.get("error")?.get("type")?.as_str() == .Some("usage")
+            assert draw_mock_call_count(st_err) == 0u64
+        }
+
+        // 管道 stdin 非 UTF-8 拒绝（exit 1）
+        let st_stdin = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_stdin)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_stdin) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(false)
+            std.sys.Stdio.Capture.feed([0xFFu8, 0xFEu8, 0x00u8])
+            assert run_draw_cmd([]) == EXIT_USAGE
+        }
+    }
+}
+
+test "draw_e2e_gemini_openai_download_and_no_retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("brain-draw-e2e-")?
+        defer { let _ = try tmp.close() }
+        let cfg_path = std.path.join(tmp.path(), "config.yaml")
+        let png = draw_test_tiny_png()
+
+        // 1) OpenAI URL 回图下载 + --json 单对象契约
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local\napi_key: fake-key\ndraw:\n  model: gpt-image-x\n  type: openai\n"))?
+        let st_url = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([
+            RawResult.Ok {
+                status: 200u64,
+                body: std.bytes.of_str("{\"data\":[{\"url\":\"https://cdn.test.local/out.png\",\"revised_prompt\":\"fluffy cat\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"total_tokens\":30}}"),
+            },
+            RawResult.Ok {
+                status: 200u64,
+                body: png.clone(),
+            },
+        ]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_url)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_url) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Env.Test.set("TMPDIR", tmp.path())
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["--json", "a cat"])
+            assert code == EXIT_OK
+            assert draw_mock_call_count(st_url) == 2u64
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let v = std.json.Value.parse(out.trim())?
+            assert v.get("error")?.is_null()
+            assert v.get("type")?.as_str() == .Some("openai")
+            assert v.get("mime")?.as_str() == .Some("image/png")
+            assert v.get("revised_prompt")?.as_str() == .Some("fluffy cat")
+            assert v.get("usage")?.get("total_tokens")?.as_i64() == .Some(30i64)
+            let saved = v.get("saved_path")?.as_str() ?? ""
+            assert saved.len() > 0u64
+            assert std.sys.Fs.read(saved)? == png
+            let _ = try std.sys.Fs.remove(saved)
+        }
+
+        // 2) 401 -> exit 2, 429 -> exit 3, 500 -> exit 5，全部绝不自动重试（call_count == 1）
+        let statuses: Vec<(u64, u8, str)> = [
+            (401u64, EXIT_AUTH, "auth"),
+            (429u64, EXIT_RATE_LIMIT, "rate_limited"),
+            (500u64, EXIT_UPSTREAM, "upstream"),
+        ]
+        let i: u64 = 0u64
+        while i < statuses.len() {
+            let (st_code, want_exit, want_kind) = statuses[i]
+            let st_fail = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([
+                RawResult.Ok { status: st_code, body: std.bytes.of_str("{\"error\":{\"message\":\"boom\"}}") },
+            ]))
+            defer std.sync.Shared.release_mutex<DrawMockState>(move st_fail)
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_fail) } {
+                std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+                std.sys.Stdio.Capture.set_tty(true)
+                let code = run_draw_cmd(["--json", "a cat"])
+                assert code == want_exit
+                assert draw_mock_call_count(st_fail) == 1u64
+                let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?.trim())?
+                assert v.get("error")?.get("code")?.as_i64() == .Some(want_exit.to_i64())
+                assert v.get("error")?.get("type")?.as_str() == .Some(want_kind.clone())
+                assert v.get("error")?.get("upstream_status")?.as_i64() == .Some(st_code.to_i64())
+            }
+            i += 1u64
+        }
+
+        // 3) 超时 -> exit 4，不自动重试
+        let st_to = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([
+            RawResult.Err { err: TransportError.Timeout { detail: "deadline" } },
+        ]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_to)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_to) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(true)
+            assert run_draw_cmd(["--json", "slow"]) == EXIT_TIMEOUT
+            assert draw_mock_call_count(st_to) == 1u64
+        }
+
+        // 4) Gemini 安全拦截无图 -> exit 5 + type=upstream + retryable=true + 双通道鉴权
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local/v1\napi_key: fake-key\ndraw:\n  model: gemini-3.1-flash-image\n"))?
+        let st_blk = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([
+            RawResult.Ok { status: 200u64, body: std.bytes.of_str("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}") },
+        ]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_blk)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_blk) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["--json", "blocked prompt"])
+            assert code == EXIT_UPSTREAM
+            assert draw_mock_call_count(st_blk) == 1u64
+            let req_opt = draw_mock_last_req(st_blk)
+            assert req_opt.is_some()
+            if req_opt is .Some(r) {
+                assert r.url.contains("?key=fake-key")
+                assert r.headers.contains("x-goog-api-key: fake-key\r\n")
+                assert r.max_bytes == DRAW_MAX_RESPONSE_BYTES
+            }
+            let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?.trim())?
+            assert v.get("error")?.get("type")?.as_str() == .Some("upstream")
+            assert v.get("error")?.get("retryable")?.as_bool() == .Some(true)
+        }
+
+        // 5) Gemini imageUrl 变体 + 模型附言 + 纯文本 stdout 恰一行绝对路径
+        let st_gem_url = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([
+            RawResult.Ok {
+                status: 200u64,
+                body: std.bytes.of_str("{\"candidates\":[{\"content\":{\"parts\":[{\"imageUrl\":\"https://cdn.test.local/g.png\"},{\"text\":\"see link\"}]}}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":12,\"totalTokenCount\":17}}"),
+            },
+            RawResult.Ok {
+                status: 200u64,
+                body: png.clone(),
+            },
+        ]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_gem_url)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_gem_url) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Env.Test.set("TMPDIR", tmp.path())
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["a cat"])
+            assert code == EXIT_OK
+            assert draw_mock_call_count(st_gem_url) == 2u64
+            let saved = std.sys.Stdio.Capture.stdout_text()?.trim().clone()
+            assert !saved.contains("\n")
+            assert std.path.is_abs(saved)
+            assert std.sys.Fs.read(saved)? == png
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("model note: see link")
+            let _ = try std.sys.Fs.remove(saved)
+        }
+
+        // 6) OpenAI edits 端到端 multipart 发送（验证 Authorization + multipart/form-data + image/png）
+        let ref_path = std.path.join(tmp.path(), "edit_ref.png")
+        std.sys.Fs.write(ref_path, png)?
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("base_url: https://gw.test.local/v1\napi_key: fake-key\ndraw:\n  model: gpt-image-x\n  type: openai\n"))?
+        let st_edits = std.sync.Shared.new_mutex<DrawMockState>(draw_new_mock_state([
+            RawResult.Ok {
+                status: 200u64,
+                body: std.bytes.of_str("{\"data\":[{\"b64_json\":\"$DRAW_TEST_TINY_PNG_B64\"}]}"),
+            },
+        ]))
+        defer std.sync.Shared.release_mutex<DrawMockState>(move st_edits)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, DrawMockRawTransport(st_edits) } {
+            std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+            std.sys.Env.Test.set("TMPDIR", tmp.path())
+            std.sys.Stdio.Capture.set_tty(true)
+            let code = run_draw_cmd(["-i", ref_path, "--extra-body", "{\"aspect_ratio\":\"16:9\"}", "snowy"])
+            assert code == EXIT_OK
+            assert draw_mock_call_count(st_edits) == 1u64
+            if draw_mock_last_req(st_edits) is .Some(r) {
+                assert r.url == "https://gw.test.local/v1/images/edits"
+                assert r.headers.contains("Authorization: Bearer fake-key\r\n")
+                assert r.headers.contains("Content-Type: multipart/form-data; boundary=")
+                let body_txt = bytes_to_valid_utf8_lossy(r.body.view_of())
+                assert body_txt.contains("name=\"image[]\"; filename=\"edit_ref.png\"\r\nContent-Type: image/png\r\n\r\n")
+                assert body_txt.contains("name=\"aspect_ratio\"\r\n\r\n16:9\r\n")
+            }
+            let saved = std.sys.Stdio.Capture.stdout_text()?.trim().clone()
+            let _ = try std.sys.Fs.remove(saved)
+        }
+    }
+}
+
+// 6. 文件保存：同秒冲突序号避让 + 不可写目录自动降级到候选目录
+test "draw_save_image_conflict_and_fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("brain-draw-save-")?
+        defer { let _ = try tmp.close() }
+        let png = draw_test_tiny_png()
+
+        let p1 = draw_save_image_in_dirs([tmp.path()], png.view_of(), "image/png")?
+        let p2 = draw_save_image_in_dirs([tmp.path()], png.view_of(), "image/png")?
+        assert p1 != p2
+        assert p1.ends_with(".png")
+        assert p2.ends_with(".png")
+        assert std.sys.Fs.read(p1)? == png
+        assert std.sys.Fs.read(p2)? == png
+
+        // 不存在/不可写首目录 -> 自动降级到次候选目录
+        let missing_dir = std.path.join(tmp.path(), "nonexistent-dir-xyz")
+        provide { std.sys.Stdio.Capture } {
+            let p3 = draw_save_image_in_dirs([missing_dir, tmp.path()], png.view_of(), "image/png")?
+            assert p3.starts_with(tmp.path())
+            let err_s = std.sys.Stdio.Capture.stderr_text()?
+            assert err_s.contains("not writable")
+        }
+    }
+}

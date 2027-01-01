@@ -11,14 +11,17 @@ config.yml
 *.test
 *.out
 dist/
-bin/
+/bin/
 /brain
 
 # 生图默认落盘产物（防仓库内测试时误提交）
 brain-draw-*
 
-# 技能目录里 install.sh 下载的二进制
-skills/brain/bin/
+# 技能目录里垫片/install.sh 按需下载的原生二进制（bin/brain 与 bin/brain.cmd 垫片脚本纳入版本控制）
+!skills/brain/bin/
+skills/brain/bin/.brain
+skills/brain/bin/.brain.*
+skills/brain/bin/brain.exe
 
 # 编辑器/系统
 .DS_Store

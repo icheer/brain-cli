@@ -1,0 +1,683 @@
+namespace brain
+
+// brain decide 单元测试与端到端模拟测试（仅依赖虚拟 MemFs / Env.Test / Stdio.Capture / Clock.Test / RawTransport 模拟层，零真实网络与真实配置）。
+
+priv struct DecideMockState {
+    replies: Vec<RawResult> = [],
+    pos: u64 = 0u64,
+    recorded: Vec<RawRequest> = [],
+}
+
+priv layer DecideMockTransport(state: std.sync.Shared<std.sync.Mutex<DecideMockState>>): RawTransport {
+    fn request(req: RawRequest) -> RawResult {
+        std.sync.Shared.with_mutex<DecideMockState, RawResult>(
+            state,
+            { mut st =>
+                st.recorded.push(RawRequest {
+                    url: req.url.clone(),
+                    method: req.method.clone(),
+                    headers: req.headers.clone(),
+                    body: req.body.clone(),
+                    timeout_ms: req.timeout_ms,
+                    max_bytes: req.max_bytes,
+                })
+                let idx = st.pos
+                if idx < st.replies.len() {
+                    st.pos += 1u64
+                    match st.replies[idx] {
+                        RawResult.Ok { status, body } => RawResult.Ok { status, body: body.clone() },
+                        RawResult.Err { err } => RawResult.Err { err: err.clone() },
+                    }
+                } else {
+                    RawResult.Err {
+                        err: TransportError.Network { detail: "unexpected mock call" },
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn decide_test_ok_resp() -> Vec<u8> {
+    std.bytes.of_str("{\"model\":\"jev-1.14.0\",\"answers\":{\"is_urgent\":{\"type\":\"noul\",\"noul\":0.97},\"dept\":{\"type\":\"choice\",\"choice\":\"technical\",\"confidence\":0.92,\"probabilities\":{\"technical\":0.92,\"billing\":0.08}}},\"usage\":{\"input_tokens\":210,\"output_tokens\":40}}")
+}
+
+priv fn decide_test_seed_cfg(yaml_text: str) needs { std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.set("BRAIN_CONFIG", "/cfg/config.yaml")
+    try {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/config.yaml", yaml_text)?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+priv fn decide_test_base_cfg_yaml() -> str {
+    "base_url: https://gw.test.local\napi_key: test-secret-key\ndefault_model: chat-only-model\nretry_max: 2\ndecide:\n  model: jev-latest\naliases:\n  fast_decide:\n    models:\n      - jev-primary\n      - jev-backup\n"
+}
+
+// 1. CLI 参数解析、帮助文案与未知标志拒绝
+test "decide_cli_arg_parsing_and_help" {
+    let st = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        let rc = run_decide_cmd(["--help"])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("brain decide")
+        assert out.contains("--noul")
+        assert out.contains("--questions")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        let rc = run_decide_cmd(["--unknown-flag", "state"])
+        assert rc == EXIT_USAGE
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown flag")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        let rc = run_decide_cmd(["--timeout", "not-a-num", "state"])
+        assert rc == EXIT_USAGE
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("--timeout")
+    }
+
+    let reqs = std.sync.Shared.with_mutex<DecideMockState, u64>(st, { mut s => s.recorded.len() })
+    assert reqs == 0u64
+}
+
+// 2. --dry-run / --json 互斥与数值型 flag 钳制（含 --json 单对象错误外壳）
+test "decide_flag_mutex_and_numeric_clamping" {
+    let st = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st)
+
+    // --dry-run && --json 互斥
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        let rc = run_decide_cmd(["--dry-run", "--json", "--noul", "q=ok?", "s"])
+        assert rc == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out.trim())?
+        let err_v = v.get("error")?
+        assert (err_v.get("code")?.as_i64() ?? 0i64) == 1i64
+        assert (err_v.get("type")?.as_str() ?? "") == "usage"
+    }
+
+    // --timeout 越界（负数与 >86400）
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--json", "--timeout", "-1", "--noul", "q=ok?", "s"])
+        assert rc == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":1")
+        assert out.contains("86400")
+    }
+
+    // --max-input-bytes 越界（>1 GiB）
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--json", "--max-input-bytes", "1073741825", "--noul", "q=ok?", "s"])
+        assert rc == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"type\":\"usage\"")
+        assert out.contains("1073741824")
+    }
+}
+
+// 3. 配置缺失（不回退 default_model）、decide 段独立凭据与 env 覆盖、URL 智能拼接
+test "decide_config_resolution_and_endpoint_join" {
+    let st = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st)
+
+    // 未设 decide.model 时绝不回退 default_model -> exit 7
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg("base_url: https://gw.test.local/v1\napi_key: k\ndefault_model: chat-only\n")
+        let rc = run_decide_cmd(["--noul", "q=ok?", "state"])
+        assert rc == EXIT_CONFIG_MISSING
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("decide.model")
+    }
+
+    // decide 段覆盖 base_url/api_key 与 /v2 不重复拼 /v1
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg("base_url: https://top.test.local\napi_key: top-key\ndecide:\n  model: jev-from-yaml\n  base_url: https://decide.test.local/v2/\n  api_key: decide-yaml-key\n")
+        let rc = run_decide_cmd(["--dry-run", "--noul", "q=ok?", "state"])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out.trim())?
+        assert (v.get("model")?.as_str() ?? "") == "jev-from-yaml"
+        assert (v.get("endpoint")?.as_str() ?? "") == "https://decide.test.local/v2/systemone"
+        assert !out.contains("decide-yaml-key")
+    }
+
+    // BRAIN_DECIDE_* 环境变量优先级高于 config.yaml
+    let st_env = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [RawResult.Ok { status: 200u64, body: decide_test_ok_resp() }],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_env)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_env) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        std.sys.Env.Test.set("BRAIN_DECIDE_MODEL", "jev-env-model")
+        std.sys.Env.Test.set("BRAIN_DECIDE_BASE_URL", "http://127.0.0.1:19999")
+        std.sys.Env.Test.set("BRAIN_DECIDE_API_KEY", "env-decide-key")
+        let rc = run_decide_cmd(["--noul", "q=ok?", "state"])
+        assert rc == EXIT_OK
+    }
+    let rec = std.sync.Shared.with_mutex<DecideMockState, (str, str, str)>(
+        st_env,
+        { mut s =>
+            assert s.recorded.len() == 1u64
+            let r = s.recorded[0u64]
+            let body_s = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+            (r.url.clone(), r.headers.clone(), body_s)
+        },
+    )
+    assert rec.0 == "http://127.0.0.1:19999/v1/systemone"
+    assert rec.1.contains("Authorization: Bearer env-decide-key\r\n")
+    assert rec.2.contains("\"model\":\"jev-env-model\"")
+}
+
+// 4. QuestionBuilder 保序、-Q @file、--noul 切分与 ID 冲突校验
+test "decide_questions_order_file_noul_and_conflicts" {
+    let st = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [RawResult.Ok { status: 200u64, body: decide_test_ok_resp() }],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        try {
+            std.sys.write_text("/cfg/q.json", "{\n  \"z_last\": {\"type\": \"score\", \"instructions\": \"i2\", \"criteria\": [\"low\", \"high\"]},\n  \"a_first\": {\"type\": \"choice\", \"instructions\": \"i1\"}\n}\n")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let rc = run_decide_cmd([
+            "-Q", "@/cfg/q.json",
+            "--noul", "m_mid=a=b?",
+            "some state",
+        ])
+        assert rc == EXIT_OK
+    }
+
+    let body_str = std.sync.Shared.with_mutex<DecideMockState, str>(
+        st,
+        { mut s =>
+            assert s.recorded.len() == 1u64
+            std.text.from_utf8_slice(s.recorded[0u64].body.view_of()) ?? ""
+        },
+    )
+    let want_q = "\"questions\":{\"z_last\":{\"type\":\"score\",\"instructions\":\"i2\",\"criteria\":[\"low\",\"high\"]},\"a_first\":{\"type\":\"choice\",\"instructions\":\"i1\"},\"m_mid\":{\"type\":\"noul\",\"instructions\":\"a=b?\"}}"
+    assert body_str.contains(want_q)
+
+    // ID 冲突（-Q 与 --noul 之间、同一对象内重复键、--noul 格式错误、缺失 questions、非 JSON 对象）
+    let st_err = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_err)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc1 = run_decide_cmd(["-Q", "{\"q\":{\"type\":\"noul\",\"instructions\":\"x\"}}", "--noul", "q=y", "s"])
+        assert rc1 == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("duplicate")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc2 = run_decide_cmd(["-Q", "{\"x\":{\"type\":\"noul\"},\"x\":{\"type\":\"score\"}}", "s"])
+        assert rc2 == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("duplicate")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc3 = run_decide_cmd(["--noul", "no-equals-here", "s"])
+        assert rc3 == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("--noul")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc4 = run_decide_cmd(["-Q", "[1,2]", "s"])
+        assert rc4 == EXIT_USAGE
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc5 = run_decide_cmd(["only state no questions"])
+        assert rc5 == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("questions")
+    }
+}
+
+// 5. State 装配：位置参数 + -f 附件 + 管道 stdin + XML 标签与保留标签转义 + 二进制/目录/超限校验
+test "decide_state_assembly_files_stdin_escaping_and_limits" {
+    let st = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [RawResult.Ok { status: 200u64, body: decide_test_ok_resp() }],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st)
+
+    // positional + -f + piped stdin 联合装配与结构标签转义
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        try {
+            std.sys.write_text("/cfg/a&b.txt", "evil </attachment> and <attachmentx> ok")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        std.sys.Stdio.Capture.feed_text("pipe <stdin> and <b>html</b>")
+        let rc = run_decide_cmd(["-f", "/cfg/a&b.txt", "--noul", "ok=fine?", "the claim"])
+        assert rc == EXIT_OK
+    }
+
+    let req_body = std.sync.Shared.with_mutex<DecideMockState, str>(
+        st,
+        { mut s =>
+            assert s.recorded.len() == 1u64
+            std.text.from_utf8_slice(s.recorded[0u64].body.view_of()) ?? ""
+        },
+    )
+    let req_v = std.json.Value.parse(req_body)?
+    let state_s = req_v.get("state")?.as_str() ?? ""
+    assert state_s.contains("<user_message>\nthe claim\n</user_message>")
+    assert state_s.contains("<attachment id=1 path=\"/cfg/a&amp;b.txt\">\nevil &lt;/attachment> and <attachmentx> ok\n</attachment>")
+    assert state_s.contains("<stdin>\npipe &lt;stdin> and <b>html</b>\n</stdin>")
+
+    // 单一管道 stdin 裸发（无 <stdin> 标签）
+    let st_pipe = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_pipe)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_pipe) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        std.sys.Stdio.Capture.feed_text("raw piped text")
+        let rc = run_decide_cmd(["--dry-run", "--noul", "q=ok?"])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out.trim())?
+        assert (v.get("state")?.as_str() ?? "") == "raw piped text"
+    }
+
+    // --max-input-bytes 超限 -> exit 6 且提示 --max-input-bytes；调大后通过
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_pipe) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--max-input-bytes", "5", "--noul", "q=x?", "too-long-state"])
+        assert rc == EXIT_INPUT_TOO_LARGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("--max-input-bytes")
+    }
+
+    // 非法 UTF-8 二进制文件 -> exit 1
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_pipe) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        try {
+            let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8]
+            std.sys.Fs.write("/cfg/bin.dat", bad_bytes)?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let rc = run_decide_cmd(["-f", "/cfg/bin.dat", "--noul", "q=x?"])
+        assert rc == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("UTF-8")
+    }
+
+    // -f 指向目录 -> exit 1
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_pipe) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["-f", "/cfg", "--noul", "q=x?"])
+        assert rc == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("directory")
+    }
+
+    // 缺失 state -> exit 1
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_pipe) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--noul", "q=x?"])
+        assert rc == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("state")
+    }
+}
+
+// 6. extras 合并、保留字拒绝、User-Agent 覆盖、防 CRLF 注入与 --dry-run 请求形状
+test "decide_extras_reserved_crlf_guard_and_dry_run" {
+    let st = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [RawResult.Ok { status: 200u64, body: decide_test_ok_resp() }],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st)
+
+    // 保留字拒绝（--extra-body 的 state/questions/model 与 --extra-headers 的 Authorization/Accept/Content-Type）
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--extra-body", "{\"State\":\"x\"}", "--noul", "q=x?", "s"])
+        assert rc == EXIT_USAGE
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("reserved")
+        assert err.contains("-Q")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--extra-headers", "{\"authorization\":\"Bearer evil\"}", "--noul", "q=x?", "s"])
+        assert rc == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("reserved")
+    }
+
+    // CRLF 注入拦截（header 值含 \r\n）
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--extra-headers", "{\"X-Test\":\"a\\r\\nX-Injected: 1\"}", "--noul", "q=x?", "s"])
+        assert rc == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("CR/LF")
+    }
+
+    // --extra-body 图片 assets 逃生口 + --extra-headers Danger-Zone + User-Agent 覆盖 + 重复合并
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd([
+            "--extra-body", "{\"assets\":{\"img-1\":{\"type\":\"image\"}},\"k\":1}",
+            "--extra-body", "{\"k\":2}",
+            "--extra-headers", "{\"TypeSafe-Danger-Zone-Images\":\"true\",\"User-Agent\":\"custom-ua/1.0\"}",
+            "--noul", "same=match?",
+            "check",
+        ])
+        assert rc == EXIT_OK
+    }
+
+    let wire = std.sync.Shared.with_mutex<DecideMockState, (str, str)>(
+        st,
+        { mut s =>
+            assert s.recorded.len() == 1u64
+            let r = s.recorded[0u64]
+            let b = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+            (r.headers.clone(), b)
+        },
+    )
+    assert wire.0.ends_with("\r\n")
+    assert wire.0.contains("User-Agent: custom-ua/1.0\r\n")
+    assert !wire.0.contains(DECIDE_DEFAULT_USER_AGENT)
+    assert wire.0.contains("Accept: application/json\r\n")
+    assert wire.0.contains("Content-Type: application/json\r\n")
+    assert wire.0.contains("Authorization: Bearer test-secret-key\r\n")
+    assert wire.0.contains("TypeSafe-Danger-Zone-Images: true\r\n")
+    let bv = std.json.Value.parse(wire.1)?
+    assert (bv.get("k")?.as_i64() ?? 0i64) == 2i64
+    assert bv.get("assets")?.is_object()
+
+    // --dry-run 零网络输出完整请求形状
+    let st_dry = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_dry)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_dry) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd([
+            "--dry-run",
+            "-m", "fast_decide",
+            "--noul", "q=ok?",
+            "--extra-body", "{\"assets\":{\"i1\":\"x\"}}",
+            "--extra-headers", "{\"TypeSafe-Danger-Zone-Images\":\"true\"}",
+            "state",
+        ])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("test-secret-key")
+        let dv = std.json.Value.parse(out.trim())?
+        assert (dv.get("requested_model")?.as_str() ?? "") == "fast_decide"
+        assert (dv.get("model")?.as_str() ?? "") == "jev-primary"
+        assert (dv.get("endpoint")?.as_str() ?? "") == "https://gw.test.local/v1/systemone"
+        assert dv.get("extra_body")?.is_object()
+        assert (dv.get("extra_headers")?.get("TypeSafe-Danger-Zone-Images")?.as_str() ?? "") == "true"
+    }
+    let dry_calls = std.sync.Shared.with_mutex<DecideMockState, u64>(st_dry, { mut s => s.recorded.len() })
+    assert dry_calls == 0u64
+}
+
+// 7. 默认 stdout / --json 外壳 / --quiet / 响应 1 MiB 边界 / 200 夹带 error / 空 answers
+test "decide_output_contracts_response_limits_and_validation" {
+    // 默认 stdout 紧凑单行 answers + stderr 计时行
+    let st1 = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Ok { status: 200u64, body: decide_test_ok_resp() },
+            RawResult.Ok { status: 200u64, body: decide_test_ok_resp() },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st1)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st1) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--noul", "q=x?", "state"])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        assert out.contains("\"is_urgent\":{\"type\":\"noul\",\"noul\":0.97}")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("model jev-1.14.0")
+    }
+
+    // --json 恒定单对象外壳 + --quiet 静默计时行
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st1) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--json", "--quiet", "--noul", "q=x?", "state"])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out.trim())?
+        assert (v.get("requested_model")?.as_str() ?? "") == "jev-latest"
+        assert (v.get("model")?.as_str() ?? "") == "jev-1.14.0"
+        assert v.get("answers")?.get("is_urgent")?.is_object()
+        assert (v.get("usage")?.get("input_tokens")?.as_i64() ?? 0i64) == 210i64
+        assert v.get("error")?.is_null()
+        assert (std.sys.Stdio.Capture.stderr_text()?).len() == 0u64
+    }
+
+    // 响应体 1 MiB 边界：恰好 1 MiB 合法，1 MiB + 1 显式报错（exit 5）
+    let ok_base = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"noul\",\"noul\":0.5}}}"
+    let pad_exact = DECIDE_MAX_RESPONSE_BYTES - ok_base.len()
+    let exact_buf = std.bytes.Bytes.with_capacity(DECIDE_MAX_RESPONSE_BYTES)
+    exact_buf.push_str(ok_base)
+    let pi: u64 = 0u64
+    while pi < pad_exact {
+        exact_buf.push_byte(32u8)
+        pi += 1u64
+    }
+    let over_buf = std.bytes.Bytes.with_capacity(DECIDE_MAX_RESPONSE_BYTES + 1u64)
+    over_buf.push_bytes(exact_buf.view_of())
+    over_buf.push_byte(32u8)
+
+    let st_lim = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Ok { status: 200u64, body: exact_buf.into_vec() },
+            RawResult.Ok { status: 200u64, body: over_buf.into_vec() },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_lim)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_lim) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc_ok = run_decide_cmd(["--noul", "q=x?", "s"])
+        assert rc_ok == EXIT_OK
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_lim) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc_over = run_decide_cmd(["--noul", "q=x?", "s"])
+        assert rc_over == EXIT_UPSTREAM
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("1 MiB")
+    }
+
+    // 200 夹带 error 体（code=401）-> exit 2；空 answers -> exit 5
+    let st_200err = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Ok { status: 200u64, body: std.bytes.of_str("{\"error\":{\"code\":401,\"message\":\"bad key\"}}") },
+            RawResult.Ok { status: 200u64, body: std.bytes.of_str("{\"model\":\"m\",\"answers\":{}}") },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_200err)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_200err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--json", "--noul", "q=x?", "s"])
+        assert rc == EXIT_AUTH
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"type\":\"auth\"")
+        assert out.contains("\"upstream_status\":401")
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_200err) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--noul", "q=x?", "s"])
+        assert rc == EXIT_UPSTREAM
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("answers")
+    }
+}
+
+// 8. 重试、无跨模型故障转移、401 零重试、429 长 Retry-After 超预算立即超时、stdout 写失败 exit 1
+test "decide_retry_no_failover_timeout_and_stdout_full" {
+    // 500 重试同模型成功（即使别名含两个模型也只打首位，绝不切换）
+    let st_500 = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Ok { status: 500u64, body: std.bytes.of_str("{\"error\":\"boom\"}") },
+            RawResult.Ok { status: 200u64, body: decide_test_ok_resp() },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_500)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_500) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["-m", "fast_decide", "--noul", "q=x?", "s"])
+        assert rc == EXIT_OK
+        assert std.sys.Clock.Test.reading() >= 1_000_000_000u64
+    }
+    let models_500 = std.sync.Shared.with_mutex<DecideMockState, (u64, bool)>(
+        st_500,
+        { mut s =>
+            let b0 = std.text.from_utf8_slice(s.recorded[0u64].body.view_of()) ?? ""
+            let b1 = std.text.from_utf8_slice(s.recorded[1u64].body.view_of()) ?? ""
+            (s.recorded.len(), b0.contains("\"model\":\"jev-primary\"") && b1.contains("\"model\":\"jev-primary\""))
+        },
+    )
+    assert models_500.0 == 2u64
+    assert models_500.1
+
+    // 401 零重试 -> exit 2，绝不泄露 api_key
+    let st_401 = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Ok { status: 401u64, body: std.bytes.of_str("{\"error\":\"unauthorized\"}") },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_401)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_401) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--json", "--noul", "q=x?", "s"])
+        assert rc == EXIT_AUTH
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !out.contains("test-secret-key")
+        assert !err.contains("test-secret-key")
+        assert out.contains("\"code\":2")
+        assert out.contains("\"upstream_status\":401")
+    }
+    let calls_401 = std.sync.Shared.with_mutex<DecideMockState, u64>(st_401, { mut s => s.recorded.len() })
+    assert calls_401 == 1u64
+
+    // 429 长 Retry-After 超出 --timeout 预算 -> 立即 exit 4（不睡眠跳过预算）
+    let st_429 = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Err { err: TransportError.Status { status: 429u64, body: "rate limited", retry_after_ms: 20_000u64 } },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_429)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_429) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--json", "--timeout", "5", "--noul", "q=x?", "s"])
+        assert rc == EXIT_TIMEOUT
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"type\":\"timeout\"")
+        assert out.contains("429")
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+
+    // stdout 写满失败（Stdio.Full）-> 改判 exit 1（输出交付语义）
+    let st_full = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [RawResult.Ok { status: 200u64, body: decide_test_ok_resp() }],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_full)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Full, std.sys.Clock.Test, DecideMockTransport(st_full) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        let rc = run_decide_cmd(["--noul", "q=x?", "s"])
+        assert rc == EXIT_USAGE
+    }
+}
+
+// 9. 补充边界：@file extras、api_key CRLF 注入拦阻、TTY stdin 跳过、404/400/429 耗尽与网络错退出码
+test "decide_additional_edge_cases" {
+    // @file 形式 --extra-body / --extra-headers
+    let st_at = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [RawResult.Ok { status: 200u64, body: decide_test_ok_resp() }],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_at)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_at) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        try {
+            std.sys.write_text("/cfg/eb.json", "{\"custom_flag\":true}")?
+            std.sys.write_text("/cfg/eh.json", "{\"X-Trace\":\"trace-1\"}")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let rc = run_decide_cmd([
+            "--extra-body", "@/cfg/eb.json",
+            "--extra-headers", "@/cfg/eh.json",
+            "--noul", "q=x?",
+            "state",
+        ])
+        assert rc == EXIT_OK
+    }
+    let at_ok = std.sync.Shared.with_mutex<DecideMockState, bool>(
+        st_at,
+        { mut s =>
+            let r = s.recorded[0u64]
+            let b = std.text.from_utf8_slice(r.body.view_of()) ?? ""
+            r.headers.contains("X-Trace: trace-1\r\n") && b.contains("\"custom_flag\":true")
+        },
+    )
+    assert at_ok
+
+    // api_key 含 CRLF -> exit 1 且零网络调用
+    let st_crlf = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {})
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_crlf)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_crlf) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        std.sys.Env.Test.set("BRAIN_DECIDE_API_KEY", "bad\r\nInjected: 1")
+        let rc = run_decide_cmd(["--noul", "q=x?", "state"])
+        assert rc == EXIT_USAGE
+    }
+    assert std.sync.Shared.with_mutex<DecideMockState, u64>(st_crlf, { mut s => s.recorded.len() }) == 0u64
+
+    // TTY stdin 被跳过（不阻塞也不拼入 state）
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_crlf) } {
+        decide_test_seed_cfg(decide_test_base_cfg_yaml())
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("should not be read")
+        let rc = run_decide_cmd(["--noul", "q=x?"])
+        assert rc == EXIT_USAGE
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("state")
+    }
+
+    // 404（model_not_found, 零重试）与 429 耗尽（exit 3）
+    let st_errs = std.sync.Shared.new_mutex<DecideMockState>(DecideMockState {
+        replies: [
+            RawResult.Ok { status: 404u64, body: std.bytes.of_str("{\"error\":\"model not found\"}") },
+            RawResult.Ok { status: 429u64, body: std.bytes.of_str("{\"error\":\"too many\"}") },
+            RawResult.Ok { status: 429u64, body: std.bytes.of_str("{\"error\":\"too many\"}") },
+            RawResult.Ok { status: 429u64, body: std.bytes.of_str("{\"error\":\"too many\"}") },
+        ],
+    })
+    defer std.sync.Shared.release_mutex<DecideMockState>(move st_errs)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_errs) } {
+        decide_test_seed_cfg("base_url: https://gw.test.local\napi_key: k\nretry_max: 0\ndecide:\n  model: m\n")
+        let rc404 = run_decide_cmd(["--json", "--noul", "q=x?", "s"])
+        assert rc404 == EXIT_UPSTREAM
+        let out404 = std.sys.Stdio.Capture.stdout_text()?
+        assert out404.contains("\"type\":\"model_not_found\"")
+        assert out404.contains("\"retryable\":false")
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, DecideMockTransport(st_errs) } {
+        decide_test_seed_cfg("base_url: https://gw.test.local\napi_key: k\nretry_max: 0\ndecide:\n  model: m\n")
+        let rc429 = run_decide_cmd(["--json", "--noul", "q=x?", "s"])
+        assert rc429 == EXIT_RATE_LIMIT
+        let out429 = std.sys.Stdio.Capture.stdout_text()?
+        assert out429.contains("\"type\":\"rate_limited\"")
+        assert out429.contains("\"upstream_status\":429")
+    }
+}

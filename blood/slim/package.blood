@@ -1,0 +1,25 @@
+Package {
+    name: "brain_slim"
+    toolchain: "0.0.30"
+    entry: "brain.main"
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "brain_curl_cancel",
+            "brain_curl_open",
+            "brain_curl_open_raw",
+            "brain_curl_get_location",
+            "brain_curl_read",
+            "brain_curl_close",
+        ]
+        linux: Link {
+            c_sources: ["curl_shim.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-Os", "-Wall", "-Wextra"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["curl"]
+        }
+    }
+}

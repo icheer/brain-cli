@@ -1,0 +1,13 @@
+#!/bin/sh
+# 优先使用独立缓存，避免改动用户 PATH 或系统默认的 clang。
+set -eu
+root="${XDG_CACHE_HOME:-$HOME/.cache}/brain-blood/0.0.30"
+if [ -x "$root/blood" ]; then
+    if [ -x "$root/llvm/usr/bin/clang-19" ]; then
+        export BLOOD_CC="${BLOOD_CC:-$root/llvm/usr/bin/clang-19}"
+        export PATH="$root/llvm/usr/lib/llvm-19/bin:$PATH"
+        export LD_LIBRARY_PATH="$root/llvm/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    exec "$root/blood" "$@"
+fi
+exec blood "$@"

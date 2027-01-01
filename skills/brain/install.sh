@@ -171,10 +171,24 @@ else
   GLOBAL_BIN="/usr/local/bin"
 fi
 
+# 判断路径是否为内置薄垫片脚本（避免误把垫片当原生二进制覆盖或卸载删除）
+is_shim() {
+  [ -f "$1" ] && [ ! -L "$1" ] && head -n 3 "$1" 2>/dev/null | grep -q 'brain-shim:'
+}
+
+LOCAL_DIR="${BRAIN_INSTALL_DIR:-$DIR/bin}"
+if is_shim "$LOCAL_DIR/brain" || [ -f "$LOCAL_DIR/brain.cmd" ]; then
+  LOCAL_BIN="${LOCAL_DIR}/.brain${EXT}"
+  HAS_SHIM=1
+else
+  LOCAL_BIN="${LOCAL_DIR}/brain${EXT}"
+  HAS_SHIM=0
+fi
+
 # 卸载（--uninstall）：与安装侧同一套位置探测反向拆除，幂等、零网络。
 do_uninstall() {
   GBIN="${GLOBAL_BIN}/brain${EXT}"
-  LBIN="${BRAIN_INSTALL_DIR:-$DIR/bin}/brain${EXT}"
+  CACHE_BIN="${XDG_CACHE_HOME:-$HOME/.cache}/brain/bin/.brain${EXT}"
   REMOVED=0
 
   if [ -e "$GBIN" ] || [ -L "$GBIN" ]; then
@@ -197,21 +211,26 @@ do_uninstall() {
     fi
   fi
 
-  if [ -e "$LBIN" ]; then
-    LDIR="$(dirname "$LBIN")"
-    if rm -f "$LBIN" 2>/dev/null; then
-      say "已移除: ${LBIN}" "removed: ${LBIN}"
-      REMOVED=1
-      rmdir "$LDIR" 2>/dev/null || true
-    else
-      say_err "提示: ${LBIN} 不可删（权限），请手动删除" \
-        "note: cannot remove ${LBIN} (permission denied); remove it manually"
+  for cand in "${LOCAL_DIR}/.brain${EXT}" "${LOCAL_DIR}/brain${EXT}" "$CACHE_BIN"; do
+    if [ ! -e "$cand" ]; then
+      continue
     fi
-  fi
+    if is_shim "$cand"; then
+      continue
+    fi
+    if rm -f "$cand" 2>/dev/null; then
+      say "已移除: ${cand}" "removed: ${cand}"
+      REMOVED=1
+    else
+      say_err "提示: ${cand} 不可删（权限），请手动删除" \
+        "note: cannot remove ${cand} (permission denied); remove it manually"
+    fi
+  done
+  rmdir "$LOCAL_DIR" 2>/dev/null || true
 
   if [ "$REMOVED" -eq 0 ]; then
-    say "未发现已安装的 brain 二进制（${GBIN} / ${LBIN}），无可卸载项" \
-      "no installed brain binary found (${GBIN} / ${LBIN}); nothing to uninstall"
+    say "未发现已安装的 brain 二进制（${GBIN} / ${LOCAL_BIN}），无可卸载项" \
+      "no installed brain binary found (${GBIN} / ${LOCAL_BIN}); nothing to uninstall"
   fi
 
   case "$OS" in
@@ -279,11 +298,13 @@ trap 'rm -rf "$TMP"' EXIT
 # 注意：brain update 委托前会把正在运行的二进制自改名为 .old，故 .old 同样视作该位置存在既有安装。
 if [ -z "$MODE_FLAGS" ]; then
   GBIN="${GLOBAL_BIN}/brain${EXT}"
-  LBIN="${BRAIN_INSTALL_DIR:-$DIR/bin}/brain${EXT}"
   HAS_GBIN=0
   HAS_LBIN=0
   if [ -e "$GBIN" ] || [ -e "${GBIN}.old" ]; then HAS_GBIN=1; fi
-  if [ -e "$LBIN" ] || [ -e "${LBIN}.old" ]; then HAS_LBIN=1; fi
+  if [ -e "$LOCAL_BIN" ] || [ -e "${LOCAL_BIN}.old" ]; then HAS_LBIN=1; fi
+  if [ "$HAS_LBIN" -eq 0 ] && [ -e "${LOCAL_DIR}/brain${EXT}" ] && ! is_shim "${LOCAL_DIR}/brain${EXT}"; then
+    HAS_LBIN=1
+  fi
   if [ -L "$GBIN" ]; then
     MODE="link"
     say "检测到全局软链（--link 形态），按同模式升级" "detected global symlink (--link layout); upgrading in same mode"
@@ -334,9 +355,11 @@ if [ "$GOT" != "$WANT" ]; then
 fi
 tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "brain${EXT}"
 
-# v0.10.3 起包内含技能文档，v0.10.5 起包内另含安装器自身；对旧版本包/布局变化容错提取
+# v0.10.3 起包内含技能文档，v0.10.5 起含安装器自身，v0.14.0 起含薄垫片；对旧版本包/布局变化容错提取
 SKILL_SRC=""
 INST_SRC=""
+SHIM_SH_SRC=""
+SHIM_CMD_SRC=""
 for cand in "skills/brain/SKILL.md" "SKILL.md"; do
   if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "$cand" 2>/dev/null; then
     if [ -f "$TMP/$cand" ]; then SKILL_SRC="$TMP/$cand"; break; fi
@@ -347,6 +370,12 @@ for cand in "skills/brain/install.sh" "install.sh"; do
     if [ -f "$TMP/$cand" ]; then INST_SRC="$TMP/$cand"; break; fi
   fi
 done
+if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "skills/brain/bin/brain" 2>/dev/null && [ -f "$TMP/skills/brain/bin/brain" ]; then
+  SHIM_SH_SRC="$TMP/skills/brain/bin/brain"
+fi
+if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "skills/brain/bin/brain.cmd" 2>/dev/null && [ -f "$TMP/skills/brain/bin/brain.cmd" ]; then
+  SHIM_CMD_SRC="$TMP/skills/brain/bin/brain.cmd"
+fi
 
 ensure_global_dir() {
   if [ -d "$GLOBAL_BIN" ]; then return 0; fi
@@ -392,28 +421,38 @@ link_global() {
 
 case "$MODE" in
   local | link | both)
-    TARGET="${BRAIN_INSTALL_DIR:-$DIR/bin}"
-    mkdir -p "$TARGET"
-    cp "$TMP/brain${EXT}" "$TARGET/brain${EXT}"
-    chmod +x "$TARGET/brain${EXT}"
+    mkdir -p "$LOCAL_DIR"
+    cp "$TMP/brain${EXT}" "$LOCAL_BIN"
+    chmod +x "$LOCAL_BIN"
     ;;
   global)
-    TARGET="$GLOBAL_BIN"
     put_global "$TMP/brain${EXT}"
     ;;
 esac
 
 if [ "$MODE" = "both" ]; then
-  put_global "$TARGET/brain${EXT}"
+  put_global "$LOCAL_BIN"
 fi
 
 if [ "$MODE" = "link" ]; then
   if [ "$OS" = "windows" ]; then
     say_err "Windows Git Bash 软链接不可靠，--link 退化为复制到 ${GLOBAL_BIN}" \
       "symlinks are unreliable on Windows Git Bash; --link falls back to copying into ${GLOBAL_BIN}"
-    put_global "$TARGET/brain${EXT}"
+    put_global "$LOCAL_BIN"
   else
-    link_global "$TARGET/brain${EXT}"
+    link_global "$LOCAL_BIN"
+  fi
+fi
+
+# 同步技能目录薄垫片（仅在已有垫片形态时更新，不覆写旧版直接安装的原生 bin/brain）
+if [ "$HAS_SHIM" -eq 1 ] && [ -d "$DIR/bin" ]; then
+  if [ -n "$SHIM_SH_SRC" ] && is_shim "$DIR/bin/brain" && ! cmp -s "$SHIM_SH_SRC" "$DIR/bin/brain"; then
+    if cp "$SHIM_SH_SRC" "$DIR/bin/.brain.shim.new" 2>/dev/null && chmod 0755 "$DIR/bin/.brain.shim.new" 2>/dev/null; then
+      mv -f "$DIR/bin/.brain.shim.new" "$DIR/bin/brain" 2>/dev/null || rm -f "$DIR/bin/.brain.shim.new"
+    fi
+  fi
+  if [ -n "$SHIM_CMD_SRC" ] && [ -f "$DIR/bin/brain.cmd" ] && ! cmp -s "$SHIM_CMD_SRC" "$DIR/bin/brain.cmd"; then
+    cp "$SHIM_CMD_SRC" "$DIR/bin/brain.cmd" 2>/dev/null || true
   fi
 fi
 
@@ -451,7 +490,7 @@ fi
 if [ "$MODE" = "global" ]; then
   "$GLOBAL_BIN/brain${EXT}" --version
 else
-  "$TARGET/brain${EXT}" --version
+  "$LOCAL_BIN" --version
 fi
 
 if [ "$MODE" != "local" ]; then
@@ -462,20 +501,25 @@ if [ "$MODE" != "local" ]; then
   esac
 fi
 
+DISPLAY_BIN="$LOCAL_BIN"
+if [ "$HAS_SHIM" -eq 1 ]; then
+  DISPLAY_BIN="${LOCAL_DIR}/brain"
+fi
+
 case "$MODE" in
   local)
-    say "完成。调用方式：${TARGET}/brain${EXT} ask -m fast \"...\"（或把 ${TARGET} 加入 PATH；终端全局安装可加 --link）" \
-      "Done. Run: ${TARGET}/brain${EXT} ask -m fast \"...\" (or add ${TARGET} to PATH; pass --link for global symlink)"
+    say "完成。调用方式：${DISPLAY_BIN} ask -m fast \"...\"（或把 ${LOCAL_DIR} 加入 PATH；终端全局安装可加 --link）" \
+      "Done. Run: ${DISPLAY_BIN} ask -m fast \"...\" (or add ${LOCAL_DIR} to PATH; pass --link for global symlink)"
     ;;
   global)
     say "完成。全局可用：brain ask -m fast \"...\"" "Done. Available globally: brain ask -m fast \"...\""
     ;;
   both)
-    say "完成。技能目录: ${TARGET}/brain${EXT}；全局: ${GLOBAL_BIN}/brain${EXT}（两处均已更新；Windows Git Bash 下即 --link 的复制形态）" \
-      "Done. Skill dir: ${TARGET}/brain${EXT}; global: ${GLOBAL_BIN}/brain${EXT} (both updated)"
+    say "完成。技能目录: ${LOCAL_BIN}；全局: ${GLOBAL_BIN}/brain${EXT}（两处均已更新；Windows Git Bash 下即 --link 的复制形态）" \
+      "Done. Skill dir: ${LOCAL_BIN}; global: ${GLOBAL_BIN}/brain${EXT} (both updated)"
     ;;
   link)
-    say "完成。技能目录: ${TARGET}/brain${EXT}；全局: ${GLOBAL_BIN}/brain${EXT} → ${TARGET}/brain${EXT}（重跑 install.sh 升级即全局生效；Windows Git Bash 下为复制副本）" \
-      "Done. Skill dir: ${TARGET}/brain${EXT}; global: ${GLOBAL_BIN}/brain${EXT} -> ${TARGET}/brain${EXT}"
+    say "完成。技能目录: ${LOCAL_BIN}；全局: ${GLOBAL_BIN}/brain${EXT} → ${LOCAL_BIN}（重跑 install.sh 升级即全局生效；Windows Git Bash 下为复制副本）" \
+      "Done. Skill dir: ${LOCAL_BIN}; global: ${GLOBAL_BIN}/brain${EXT} -> ${LOCAL_BIN}"
     ;;
 esac

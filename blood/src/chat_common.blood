@@ -1,0 +1,254 @@
+namespace brain
+
+// ask / compare / council 共享的公共辅助：模型组展开、盲测标签与脱敏、退出码排序、
+// 数值范围校验、stdout 写检查与错误外壳输出。
+
+pub const DEFAULT_USER_AGENT: str = BRAIN_USER_AGENT
+pub const DEFAULT_HEARTBEAT_SECS: i64 = 15i64
+// 主线程轮询 SIGINT/SIGTERM 信号的间隔（毫秒）：既保证百毫秒内取消在途请求，又避免空转。
+pub const SIGNAL_POLL_MS: i64 = 20i64
+
+// 展开 compare/council 的 -m 模型列表（对齐 Go 版 app.CompareModels）：
+// 支持逗号分隔、别名展开为整组、跨来源去重且保持首次出现顺序。
+pub fn compare_models(names: [str], aliases: Map<str, Alias>) -> Vec<str> fails { AliasError } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in names {
+        let pieces = raw.split(",")
+        for piece in pieces {
+            let trimmed = piece.trim()
+            if trimmed.len() == 0u64 {
+                continue
+            }
+            if aliases.get_view(trimmed) is .Some(alias) {
+                if alias.models.len() == 0u64 {
+                    fail AliasError { message: "alias \"$trimmed\" in config.yaml has an empty models list" }
+                }
+                let j: u64 = 0u64
+                while j < alias.models.len() {
+                    let m = alias.models[j]
+                    if m.len() > 0u64 && !seen.contains(m) {
+                        let _ = seen.insert(m.clone())
+                        out.push(m.clone())
+                    }
+                    j += 1u64
+                }
+            } else if !seen.contains(trimmed) {
+                let _ = seen.insert(trimmed.clone())
+                out.push(trimmed.clone())
+            }
+        }
+    }
+    out
+}
+
+// 盲测席位名：前 26 个为 Model_A..Model_Z，其后为 Model_27...
+pub fn blind_label(idx: u64) -> str {
+    if idx < 26u64 {
+        let bs = std.bytes.Bytes.with_capacity(7u64)
+        bs.push_str("Model_")
+        bs.push_byte((65u64 + idx).to_u8())
+        return bs.to_str() ?? "Model_A"
+    }
+    let num = idx + 1u64
+    "Model_$num"
+}
+
+@derive(std.Eq)
+pub struct BlindMap {
+    pub seat_names: Vec<str>,
+    pub labels: Map<str, str>,
+    pub mapping_pairs: Vec<str>,
+}
+
+pub fn build_blind_map(models: [str], blind: bool) -> BlindMap {
+    let seat_names: Vec<str> = []
+    let labels: Map<str, str> = Map.new()
+    let pairs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < models.len {
+        let m = models[i]
+        if blind {
+            let lbl = blind_label(i)
+            seat_names.push(lbl.clone())
+            labels.insert(m.clone(), lbl.clone())
+            pairs.push("$lbl=$m")
+        } else {
+            seat_names.push(m.clone())
+        }
+        i += 1u64
+    }
+    BlindMap {
+        seat_names: move seat_names,
+        labels: move labels,
+        mapping_pairs: move pairs,
+    }
+}
+
+// 盲测诊断脱敏（issue #13）：把逐腿/逐发言 error.message 中出现的真实模型名替换为席位名；
+// 长名先替换，防止短名是长名的前缀导致半替换。
+pub fn scrub_blind(msg: str, labels: Map<str, str>) -> str {
+    if labels.len() == 0u64 {
+        return msg.clone()
+    }
+    let reals: Vec<str> = []
+    let keys = labels.keys_view()
+    for k in keys {
+        if k.len() > 0u64 {
+            if labels.get_view(k) is .Some(lbl) {
+                if lbl.len() > 0u64 && k != lbl {
+                    reals.push(k.clone())
+                }
+            }
+        }
+    }
+    reals.sort_by { a, b =>
+        if a.len() != b.len() {
+            if a.len() > b.len() { Ordering.Less } else { Ordering.Greater }
+        } else if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out = msg.clone()
+    for real in reals {
+        if labels.get_view(real) is .Some(lbl) {
+            out = out.replace(real, lbl)
+        }
+    }
+    out
+}
+
+// 全失败时挑「最可行动」退出码：认证(2) > 限流(3) > 超时(4) > 上游(5)。
+pub fn worst_err_code(codes: [u8]) -> u8 {
+    let best: u8 = EXIT_UPSTREAM
+    let best_rank: u64 = 99u64
+    for c in codes {
+        let r: u64 = if c == EXIT_AUTH {
+            0u64
+        } else if c == EXIT_RATE_LIMIT {
+            1u64
+        } else if c == EXIT_TIMEOUT {
+            2u64
+        } else if c == EXIT_UPSTREAM {
+            3u64
+        } else {
+            4u64
+        }
+        if r < best_rank {
+            best = c
+            best_rank = r
+        }
+    }
+    best
+}
+
+pub fn first_line(s: str) -> str {
+    let bs: [u8] = s
+    let nl = std.bytes.find_byte(bs, 0u64, bs.len, 10u8)
+    s[0u64..nl].clone()
+}
+
+pub fn check_int_range(flag: str, v: i64, min: i64, max: i64) -> Option<str> {
+    if v < min || v > max {
+        if min == max {
+            return .Some("$flag only accepts $min (got $v)")
+        }
+        return .Some("$flag must be an integer between $min and $max (got $v)")
+    }
+    .None
+}
+
+pub fn format_secs_tenths(ms: u64) -> str {
+    let tenths = (ms + 50u64) / 100u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}"
+}
+
+pub fn write_stdout_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// 早期参数互斥/extras 校验失败：对齐 Go 版前置 defer 的精简 --json 错误外壳。
+pub fn fail_early(json_out: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("brain: $message")
+    if json_out {
+        let e = make_code_error(code, message)
+        let out = encode_early_error_json(e)
+        out.push("\n")
+        let _ok = write_stdout_checked(out)
+    }
+    code
+}
+
+// 完整失败外壳（ask 路径）：stderr 输出单行诊断，--json 时输出恒定单对象。
+pub fn fail_full(json_out: bool, requested: str, latency_ms: u64, err: ErrorInfo) -> u8 needs { std.sys.Stdio } {
+    let code = err.code
+    std.sys.Stdio.eprintln("brain: ${err.message}")
+    if json_out {
+        let out = encode_ask_json(AskJsonPayload {
+            requested_model: requested.clone(),
+            latency_ms,
+            error: .Some(err.clone()),
+        })
+        out.push("\n")
+        let _ok = write_stdout_checked(out)
+    }
+    code
+}
+
+// 打开 SIGINT/SIGTERM 监听器（测试桩或不支持平台失败时安全降级为 None）。
+pub fn open_interrupt_watcher() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
+        let w = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        .Some(move w)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+// 非阻塞检查是否收到中断信号。
+pub fn watcher_interrupted(watcher: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if watcher is .Some(w) {
+        let hit: bool = try {
+            std.sys.Signals.try_recv(w)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return hit
+    }
+    false
+}
+
+// 锁存式非阻塞信号轮询：一旦收到 SIGINT/SIGTERM 便锁存为 true，避免单次 try_recv 消费信号后丢失状态。
+pub fn poll_interrupt(watcher: Option<std.sys.SignalWatcher>, mut interrupted: bool) -> bool needs { std.sys.Signals, ChatTransport } {
+    if interrupted {
+        return true
+    }
+    if watcher_interrupted(watcher) {
+        ChatTransport.cancel()
+        interrupted = true
+        return true
+    }
+    false
+}
+
+pub fn close_interrupt_watcher(move watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move watcher is .Some(w) {
+        let _closed: bool = try {
+            std.sys.Signals.close(move w)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}

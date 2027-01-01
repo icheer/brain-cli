@@ -1,0 +1,450 @@
+namespace brain
+
+// brain compare：多模型真实并行独立采样（严格对齐 Go 版 cmd/compare.go）：
+// - 别名在 compare 下为模型组快捷方式（展开整组、跨来源去重保序，须 >=2）；
+// - 使用 std.tasks 并发采样所有腿，每腿为单元素链（同模型重试、不做跨模型故障转移）；
+// - >=1 腿成功即 exit 0，stdout 按解析序输出 `===== model: X =====` 分隔块（失败腿省略）；
+// - 全失败按最可行动退出码（2 > 3 > 4 > 5），中断报 130；
+// - 支持 --blind 匿名（Model_A/B/...，真名映射走 stderr，逐腿错误消息同步脱敏）。
+
+@derive(std.Eq)
+priv struct CompareLeg {
+    model: str,
+    ok: bool,
+    content: str = "",
+    thinking: str = "",
+    finish_reason: str = "",
+    usage: Option<Usage> = .None,
+    latency_ms: u64 = 0u64,
+    err: Option<TransportError> = .None,
+}
+
+priv fn fail_compare_full(
+    json_out: bool,
+    responses: [CompareJsonLeg],
+    err: ErrorInfo,
+) -> u8 needs { std.sys.Stdio } {
+    let code = err.code
+    std.sys.Stdio.eprintln("brain: ${err.message}")
+    if json_out {
+        let out = encode_compare_json(responses, .Some(err.clone()))
+        out.push("\n")
+        let _ok = write_stdout_checked(out)
+    }
+    code
+}
+
+pub fn run_compare(opts: CompareOpts) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    ChatTransport,
+} {
+    if opts.dry_run && opts.json_out {
+        return fail_early(
+            opts.json_out,
+            EXIT_USAGE,
+            "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+        )
+    }
+
+    let extras: ParsedExtras = try {
+        parse_extra_flags(opts.extra_body.view_of(), opts.extra_headers.view_of())?
+    } catch {
+        ExtraError { message } => {
+            return fail_early(opts.json_out, EXIT_USAGE, message)
+        },
+    }
+    apply_fast_lane_precedence(mut extras.body, opts.reasoning_effort, opts.max_output_tokens)
+
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            return fail_compare_full(
+                opts.json_out,
+                [],
+                make_code_error(EXIT_CONFIG_MISSING, "$message (fix config.yaml)"),
+            )
+        },
+    }
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln("brain: warning: $w")
+    }
+    let cfg = loaded.cfg
+
+    if check_int_range("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS) is .Some(msg) {
+        return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, msg))
+    }
+    if check_int_range("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT) is .Some(msg) {
+        return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, msg))
+    }
+    if check_int_range("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS) is .Some(msg) {
+        return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, msg))
+    }
+    if opts.timeout > 0i64 {
+        cfg.timeout_seconds = opts.timeout
+    }
+    let max_input: i64 = if opts.max_input_bytes > 0i64 {
+        opts.max_input_bytes
+    } else if cfg.max_input_bytes > 0i64 {
+        cfg.max_input_bytes
+    } else {
+        DEFAULT_MAX_INPUT_BYTES
+    }
+
+    let target: BaseUrlTarget = try {
+        validate_and_normalize_base_url(cfg.base_url)?
+    } catch {
+        BaseUrlError.Missing => {
+            return fail_compare_full(
+                opts.json_out,
+                [],
+                make_code_error(EXIT_CONFIG_MISSING, "missing base_url; set base_url in config.yaml or BRAIN_BASE_URL"),
+            )
+        },
+        BaseUrlError.Disallowed { detail } => {
+            return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, detail))
+        },
+    }
+
+    if cfg.api_key.len() == 0u64 {
+        return fail_compare_full(
+            opts.json_out,
+            [],
+            make_code_error(EXIT_CONFIG_MISSING, "missing api_key; set api_key in config.yaml or BRAIN_API_KEY"),
+        )
+    }
+
+    let raw_names: Vec<str> = if opts.models.len() > 0u64 {
+        opts.models.clone()
+    } else {
+        if cfg.default_model.len() == 0u64 {
+            return fail_compare_full(
+                opts.json_out,
+                [],
+                make_code_error(
+                    EXIT_CONFIG_MISSING,
+                    "compare needs >= 2 models: -m <alias-or-id> (repeatable / comma-separated), or a multi-model default_model",
+                ),
+            )
+        }
+        [cfg.default_model.clone()]
+    }
+
+    let models: Vec<str> = try {
+        compare_models(raw_names.view_of(), cfg.aliases)?
+    } catch {
+        AliasError { message } => {
+            return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, message))
+        },
+    }
+    if models.len() < 2u64 {
+        let joined = std.text.join(models, ", ")
+        return fail_compare_full(
+            opts.json_out,
+            [],
+            make_code_error(
+                EXIT_USAGE,
+                "compare needs >= 2 models to sample in parallel, but only ${models.len()} resolved ($joined); repeat -m or use commas; aliases expand to their whole group",
+            ),
+        )
+    }
+
+    let assembled: AssembledInput = try {
+        assemble_messages(
+            opts.prompts.view_of(),
+            opts.files.view_of(),
+            opts.images.view_of(),
+            opts.system.view_of(),
+            max_input.to_u64(),
+            true,
+        )?
+    } catch {
+        TooLargeError { size, limit, capped } => {
+            let msg = too_large_message(TooLargeError { size, limit, capped })
+            return fail_compare_full(opts.json_out, [], make_code_error(EXIT_INPUT_TOO_LARGE, msg))
+        },
+        InputError { message } => {
+            return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, message))
+        },
+    }
+
+    if opts.dry_run {
+        let redacted = redact_messages(assembled.messages.view_of())
+        let out = encode_compare_dry_run(
+            models.view_of(),
+            DryRunOptions {
+                reasoning_effort: opts.reasoning_effort.clone(),
+                max_output_tokens: opts.max_output_tokens,
+                extra_body: extras.body.clone(),
+                extra_headers: extras.headers.clone(),
+                text_bytes: assembled.text_bytes,
+            },
+            redacted.view_of(),
+        )
+        out.push("\n")
+        if !write_stdout_checked(out) {
+            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            return EXIT_USAGE
+        }
+        return EXIT_OK
+    }
+
+    let blind_map = build_blind_map(models.view_of(), opts.blind)
+    if opts.blind {
+        let pairs_str = std.text.join(blind_map.mapping_pairs, "  ")
+        std.sys.Stdio.eprintln("brain: blind mapping (--blind): $pairs_str")
+    }
+
+    let watcher = open_interrupt_watcher()
+    defer close_interrupt_watcher(move watcher)
+
+    let user_agent = if cfg.user_agent.len() > 0u64 { cfg.user_agent.clone() } else { DEFAULT_USER_AGENT }
+    let budget_ms: u64 = cfg.timeout_seconds.to_u64() * 1000u64
+    let retry_max: u64 = cfg.retry_max.to_u64()
+    let extra_headers_crlf = format_extra_headers_crlf(extras.headers.view_of())
+    let hb_secs: i64 = if cfg.heartbeat_seconds > 0i64 { cfg.heartbeat_seconds } else { DEFAULT_HEARTBEAT_SECS }
+    let total_legs = models.len()
+
+    let base_req = EngineRequest {
+        base_url: target.base_url.clone(),
+        api_key: cfg.api_key.clone(),
+        user_agent,
+        prompt: assembled.text_sample.clone(),
+        messages: assembled.messages.clone(),
+        reasoning_effort: opts.reasoning_effort.clone(),
+        max_output_tokens: opts.max_output_tokens,
+        extra_body: extras.body.clone(),
+        extra_headers: extra_headers_crlf,
+        budget_ms,
+        retry_max,
+        allow_http: !target.is_https,
+        stream_stdout: false,
+        show_thinking: false,
+        quiet: opts.quiet,
+        suppress_stderr: opts.quiet || opts.blind,
+        allow_incomplete: !cfg.require_finish_reason,
+    }
+
+    let start_all = std.time.Timer.start()
+    let done_count = std.sync.Atomic.new<u64>(0u64)
+    let hb_flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move hb_flag)
+    let interrupted: bool = false
+
+    // 真实并行采样（外层心跳 + 内层可取消子作用域托管 par_map，主线程轮询 SIGINT/SIGTERM 取消作用域）。
+    let legs: Vec<CompareLeg> = scope {
+        let hb_task_opt: Option<std.tasks.Task<(), std.tasks.NoError>> = if !opts.quiet && hb_secs > 0i64 {
+            let interval_ns = hb_secs.to_u64() * 1_000_000_000u64
+            let t = fork {
+                let hb_timer = std.time.Timer.start()
+                while !hb_flag.wait_timeout(interval_ns) {
+                    let secs = hb_timer.elapsed_ms() / 1000u64
+                    let done_now = done_count.load(std.sync.Ordering.Relaxed)
+                    std.sys.Stdio.eprintln("brain: compare waiting… ${secs}s | $done_now/$total_legs done")
+                }
+            }
+            .Some(move t)
+        } else {
+            .None
+        }
+
+        let done_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done_flag)
+        let res_legs: Vec<CompareLeg> = scope {
+            let work = fork {
+                let res = std.tasks.par_map<str, CompareLeg>(models.view_of(), { m =>
+                    let leg_timer = std.time.Timer.start()
+                    let streamed: bool = false
+                    let out = ask_with_engine(base_req, [m.clone()], mut streamed)
+                    let lat = leg_timer.elapsed_ms()
+                    let _ = done_count.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    match out {
+                        EngineOutcome.Ok { result, .. } => {
+                            CompareLeg {
+                                model: m.clone(),
+                                ok: true,
+                                content: result.content,
+                                thinking: result.thinking,
+                                finish_reason: result.finish_reason,
+                                usage: result.usage,
+                                latency_ms: lat,
+                                err: .None,
+                            }
+                        },
+                        EngineOutcome.Err { err, .. } => {
+                            CompareLeg {
+                                model: m.clone(),
+                                ok: false,
+                                latency_ms: lat,
+                                err: .Some(err),
+                            }
+                        },
+                        EngineOutcome.StdoutWriteFailed { detail } => {
+                            CompareLeg {
+                                model: m.clone(),
+                                ok: false,
+                                latency_ms: lat,
+                                err: .Some(TransportError.StdoutWriteFailed { detail }),
+                            }
+                        },
+                    }
+                })
+                done_flag.notify_all()
+                res
+            }
+            if std.tasks.Tasks.width() > 1u64 {
+                let poll_ns = SIGNAL_POLL_MS.to_u64() * 1_000_000u64
+                while !std.tasks.Task.is_finished(work) && !done_flag.wait_timeout(poll_ns) {
+                    if poll_interrupt(watcher, mut interrupted) {
+                        std.tasks.scope_token().cancel()
+                        break
+                    }
+                }
+                if !std.tasks.Task.is_finished(work) && poll_interrupt(watcher, mut interrupted) {
+                    std.tasks.scope_token().cancel()
+                }
+            }
+            let _ = poll_interrupt(watcher, mut interrupted)
+            std.tasks.Task.join_ok(move work)
+        }
+
+        hb_flag.notify_all()
+        if move hb_task_opt is .Some(t) {
+            std.tasks.Task.join_ok(move t)
+        }
+        res_legs
+    }
+
+    // 逐腿落账：stderr 失败/空内容提示 + --json responses[]
+    let any_ok: bool = false
+    let ok_count: u64 = 0u64
+    let json_legs: Vec<CompareJsonLeg> = []
+    let err_codes: Vec<u8> = []
+
+    let i: u64 = 0u64
+    while i < legs.len() {
+        let l = legs[i]
+        let disp = blind_map.seat_names[i]
+        if l.ok {
+            any_ok = true
+            ok_count += 1u64
+            if l.content.len() == 0u64 {
+                let note = if l.thinking.len() > 0u64 {
+                    "; got ~${human_count(l.thinking.len())} chars of reasoning"
+                } else {
+                    ""
+                }
+                std.sys.Stdio.eprintln("brain: warning: $disp returned empty content (finish_reason=${l.finish_reason}$note)")
+            }
+            if opts.json_out {
+                json_legs.push(CompareJsonLeg {
+                    model: disp.clone(),
+                    ok: true,
+                    content: l.content.clone(),
+                    thinking: l.thinking.clone(),
+                    usage: l.usage,
+                    latency_ms: l.latency_ms,
+                    finish_reason: l.finish_reason.clone(),
+                    error: .None,
+                })
+            }
+        } else {
+            let te = l.err ?? TransportError.Network { detail: "unknown leg error" }
+            let info = transport_error_to_info(te, [])
+            err_codes.push(info.code)
+            let fl = first_line(info.message)
+            std.sys.Stdio.eprintln("brain: compare: $disp leg failed (code ${info.code}): $fl")
+            if opts.json_out {
+                let scrubbed = scrub_blind(fl, blind_map.labels)
+                let leg_err = ErrorInfo {
+                    code: info.code,
+                    kind: info.kind,
+                    message: scrubbed,
+                    retryable: info.retryable,
+                    upstream_status: info.upstream_status,
+                    attempted_models: [],
+                }
+                json_legs.push(CompareJsonLeg {
+                    model: disp.clone(),
+                    ok: false,
+                    usage: .None,
+                    latency_ms: l.latency_ms,
+                    error: .Some(leg_err),
+                })
+            }
+        }
+        i += 1u64
+    }
+
+    if !any_ok {
+        if poll_interrupt(watcher, mut interrupted) {
+            return fail_compare_full(
+                opts.json_out,
+                json_legs.view_of(),
+                make_code_error(EXIT_INTERRUPT, "interrupted"),
+            )
+        }
+        let worst = worst_err_code(err_codes.view_of())
+        let rep_info: Option<ErrorInfo> = .None
+        for l in legs {
+            if !l.ok {
+                let te = l.err ?? TransportError.Network { detail: "leg failed" }
+                let cand = transport_error_to_info(te, models.clone())
+                if cand.code == worst {
+                    rep_info = .Some(ErrorInfo {
+                        code: worst,
+                        kind: cand.kind,
+                        message: "all ${models.len()} legs failed (per-leg errors above)",
+                        retryable: cand.retryable,
+                        upstream_status: cand.upstream_status,
+                        attempted_models: models.clone(),
+                    })
+                    break
+                }
+            }
+        }
+        let top_err = rep_info ?? make_code_error(worst, "all ${models.len()} legs failed (per-leg errors above)")
+        return fail_compare_full(opts.json_out, json_legs.view_of(), top_err)
+    }
+
+    let write_ok: bool = true
+    if opts.json_out {
+        let out = encode_compare_json(json_legs.view_of(), .None)
+        out.push("\n")
+        write_ok = write_stdout_checked(out)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        let first_written: bool = true
+        let k: u64 = 0u64
+        while k < legs.len() {
+            let l = legs[k]
+            if l.ok {
+                let disp = blind_map.seat_names[k]
+                if !first_written {
+                    buf.push_str("\n\n")
+                }
+                first_written = false
+                buf.push_str("===== model: $disp =====\n")
+                if l.content.len() > 0u64 {
+                    buf.push_str(ensure_single_newline(l.content))
+                }
+            }
+            k += 1u64
+        }
+        write_ok = write_stdout_checked(buf.to_str() ?? "")
+    }
+    if !write_ok {
+        std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+        return EXIT_USAGE
+    }
+    if !opts.quiet {
+        let secs = format_secs_tenths(start_all.elapsed_ms())
+        std.sys.Stdio.eprintln("brain: compare ${secs}s | $ok_count/${models.len()} ok")
+    }
+    EXIT_OK
+}

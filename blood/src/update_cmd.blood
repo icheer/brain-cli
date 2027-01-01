@@ -1,0 +1,821 @@
+namespace brain
+
+// `brain update` 委托式自升级（对照 Go 版 cmd/update.go、DESIGN.md 0/3.7 与 tests/update.py）：
+// - 三层技能目录发现：--skill-dir（须含 install.sh）→ 自身实路径向上 ≤3 级（SKILL.md + install.sh）→
+//   ~/.claude|~/.codex|~/.agents/skills/brain；
+// - 经由 RawTransport 发起 GET https://api.github.com/repos/icheer/brain-cli/releases/latest
+//   （零 http/tls 依赖，兼容 AWS-LC 与 slim 主力构建；支持 GITHUB_TOKEN/GH_TOKEN，有界读 1 MiB，重试 ≤3）；
+// - --check 只查不更；当前版本 >= 最新版本绝不降级；
+// - 明确升级时：信号保护（SIGINT/SIGTERM）→ 判定安装形态 → 自身改名 .old → 委托 bash <skill>/install.sh
+//   （argv 直传，支持含空格目录）→ 退出码原样转发 → 失败/中断/未覆盖均回滚 .old → 成功清 .old。
+
+const UPD_DEFAULT_VERSION: str = BRAIN_VERSION
+const UPD_API_URL: str = "https://api.github.com/repos/icheer/brain-cli/releases/latest"
+const UPD_API_TIMEOUT_MS: u64 = 15_000u64
+const UPD_API_MAX_BODY: u64 = 1048576u64
+const UPD_MAX_ATTEMPTS: u64 = 3u64
+
+@derive(std.Eq)
+pub struct UpdateOpts {
+    pub check: bool = false,
+    pub skill_dir: str = "",
+    pub show_help: bool = false,
+}
+
+@derive(std.Eq)
+pub struct UpdateParseError {
+    pub message: str,
+}
+
+// 运行时可注入配置（生产使用默认 GitHub API / self_path / HOME；测试注入假端点、假路径与假版本）。
+@derive(std.Eq)
+pub struct UpdateRuntime {
+    pub current_version: str = UPD_DEFAULT_VERSION,
+    pub api_url: str = UPD_API_URL,
+    pub exe_path_override: Option<str> = .None,
+    pub home_dir_override: Option<str> = .None,
+}
+
+priv enum UpdTagResult {
+    Ok { tag: str },
+    Err { message: str },
+}
+
+priv fn upd_write_out_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn upd_help_text() -> str needs { std.sys.Env, std.sys.Clock } {
+    cfg_t(
+        "用法: brain update [--check] [--skill-dir <dir>]\n\n就地升级 brain（委托技能目录中的 install.sh）：\n  1. 发现技能目录：--skill-dir 显式指定，或从自身实路径向上 ≤3 级找 SKILL.md + install.sh，\n     或探测 ~/.claude|~/.codex|~/.agents/skills/brain\n  2. 查询 GitHub 最新 Release 并与当前版本比对（--check 只查不更；支持 GITHUB_TOKEN/GH_TOKEN）\n  3. 仅当有更新且非 --check 时，自改名 .old 后委托 bash <skill>/install.sh 执行升级，\n     转发其退出码并在失败/中断/未替换目标时自动回滚 .old\n\n标志:\n  --check            只查询并报告版本，不下载不升级\n  --skill-dir <dir>  显式指定技能目录（须含 install.sh）\n  -h, --help         显示帮助\n",
+        "Usage: brain update [--check] [--skill-dir <dir>]\n\nUpgrade brain in place (delegating to install.sh in the skill dir):\n  1. Find skill dir: --skill-dir explicitly, or walk up <=3 levels from this\n     binary's real path looking for SKILL.md + install.sh, or probe\n     ~/.claude|~/.codex|~/.agents/skills/brain\n  2. Check latest GitHub release against current version (--check never downloads;\n     honors GITHUB_TOKEN / GH_TOKEN)\n  3. When an update is available and not --check, rename binary to .old, run\n     bash <skill>/install.sh, relay its exit code, and roll back .old on failure\n\nFlags:\n  --check            report current/latest versions only; no download, no upgrade\n  --skill-dir <dir>  explicit skill dir (must contain install.sh)\n  -h, --help         help for update\n",
+    )
+}
+
+pub fn upd_parse_args(args: [str]) -> UpdateOpts fails { UpdateParseError } {
+    let opts = UpdateOpts {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return opts
+        }
+        if a == "--check" {
+            opts.check = true
+            i += 1u64
+            continue
+        }
+        if a == "--skill-dir" {
+            if i + 1u64 >= args.len {
+                fail UpdateParseError { message: "flag needs an argument: --skill-dir" }
+            }
+            opts.skill_dir = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--skill-dir=") {
+            opts.skill_dir = a[12u64..].clone()
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            fail UpdateParseError { message: "unknown flag: $a" }
+        }
+        fail UpdateParseError { message: "unexpected argument: $a" }
+    }
+    opts
+}
+
+priv fn upd_has_nul(s: str) -> bool {
+    let bs: [u8] = s
+    std.bytes.find_byte(bs, 0u64, bs.len, 0u8) < bs.len
+}
+
+// 跟随符号链接判断路径是否为常规文件（对应 Go os.Stat + !IsDir）。
+priv fn upd_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 || upd_has_nul(path) {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(st)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if st_opt is .Some(st) {
+        return st.kind != std.sys.FileKind.Dir
+    }
+    false
+}
+
+priv fn upd_remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+// 解析自身实路径（解开符号链接；失败时尽力返回原始路径，全败返回空）。
+priv fn upd_resolved_exe_path(rt: UpdateRuntime) -> str needs { std.sys.Fs, std.sys.Process } {
+    let raw: str = if rt.exe_path_override is .Some(p) {
+        p.clone()
+    } else {
+        try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { .. } => return "",
+        }
+    }
+    if raw.len() == 0u64 {
+        return ""
+    }
+    try {
+        std.sys.Fs.resolve(raw)?
+    } catch {
+        std.sys.IoError { .. } => raw,
+    }
+}
+
+priv fn upd_home_dir(rt: UpdateRuntime) -> Option<str> needs { std.sys.Env } {
+    if rt.home_dir_override is .Some(h) {
+        if h.len() > 0u64 {
+            return .Some(h.clone())
+        }
+        return .None
+    }
+    if std.os.target() == std.os.Os.Windows {
+        if std.sys.Env.var("USERPROFILE") is .Some(h) {
+            if h.len() > 0u64 {
+                return .Some(h)
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.len() > 0u64 {
+            return .Some(h)
+        }
+    }
+    .None
+}
+
+priv fn upd_is_skill_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let skill_md = std.path.join_in(flavor, dir, "SKILL.md")
+    let inst = std.path.join_in(flavor, dir, "install.sh")
+    upd_file_exists(skill_md) && upd_file_exists(inst)
+}
+
+priv fn upd_has_installer(dir: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    upd_file_exists(std.path.join_in(flavor, dir, "install.sh"))
+}
+
+// 三层发现链（对齐 Go cmd/update.go findSkillDir）：
+// 1. --skill-dir 显式指定（须含 install.sh）；
+// 2. 实路径父目录向上 ≤3 级查找同时含 SKILL.md 与 install.sh 的目录；
+// 3. 家目录候选表 ~/.claude/skills/brain、~/.codex/skills/brain、~/.agents/skills/brain。
+pub fn upd_find_skill_dir(flag_dir: str, exe_real: str, rt: UpdateRuntime) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if flag_dir.len() > 0u64 {
+        if upd_has_nul(flag_dir) {
+            return .None
+        }
+        let abs: str = try {
+            std.sys.Fs.resolve(flag_dir)?
+        } catch {
+            std.sys.IoError { .. } => flag_dir.clone(),
+        }
+        if upd_has_installer(abs) {
+            return .Some(abs)
+        }
+        return .None
+    }
+
+    if exe_real.len() > 0u64 {
+        let cur_opt: Option<str> = try {
+            let p = std.path.parent_in(flavor, exe_real)?
+            .Some(p)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let step: u64 = 0u64
+        while step < 3u64 {
+            let .Some(d) = cur_opt else { break }
+            if d.len() == 0u64 {
+                break
+            }
+            if upd_is_skill_dir(d) {
+                return .Some(d)
+            }
+            let next_opt: Option<str> = try {
+                let p = std.path.parent_in(flavor, d)?
+                .Some(p)
+            } catch {
+                std.NotFound {} => .None,
+            }
+            if next_opt is .Some(np) {
+                if np == d {
+                    break
+                }
+                cur_opt = .Some(np)
+            } else {
+                break
+            }
+            step += 1u64
+        }
+    }
+
+    if upd_home_dir(rt) is .Some(home) {
+        let cands: Vec<str> = [".claude", ".codex", ".agents"]
+        let i: u64 = 0u64
+        while i < cands.len() {
+            let p1 = std.path.join_in(flavor, home, cands[i])
+            let p2 = std.path.join_in(flavor, p1, "skills")
+            let p3 = std.path.join_in(flavor, p2, "brain")
+            if upd_is_skill_dir(p3) {
+                return .Some(p3)
+            }
+            i += 1u64
+        }
+    }
+
+    .None
+}
+
+// 语义化版本比对（对齐 Go cmd/update.go cmpVersion）：
+// 剥离空白与前导 v，按 '.' 分段取前导数字，至少补齐 3 段后逐段比对，返回 -1 / 0 / 1。
+pub fn upd_cmp_version(a: str, b: str) -> i32 {
+    let xa = upd_parse_ver_parts(a)
+    let xb = upd_parse_ver_parts(b)
+    let n = std.num.max(xa.len(), xb.len())
+    let i: u64 = 0u64
+    while i < n {
+        let va: u64 = if i < xa.len() { xa[i] } else { 0u64 }
+        let vb: u64 = if i < xb.len() { xb[i] } else { 0u64 }
+        if va < vb {
+            return -1i32
+        }
+        if va > vb {
+            return 1i32
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn upd_parse_ver_parts(raw: str) -> Vec<u64> {
+    let trimmed = raw.trim()
+    let s = if trimmed.starts_with("v") { trimmed[1u64..].clone() } else { trimmed.clone() }
+    let bs: [u8] = s
+    let out: Vec<u64> = []
+    let pos: u64 = 0u64
+    loop {
+        let dot = std.bytes.find_byte(bs, pos, bs.len, 46u8)
+        let seg = bs[pos..dot]
+        let val: u64 = 0u64
+        let j: u64 = 0u64
+        while j < seg.len {
+            let ch = seg[j]
+            if ch < 48u8 || ch > 57u8 {
+                break
+            }
+            val = val * 10u64 + (ch - 48u8).to_u64()
+            j += 1u64
+        }
+        out.push(val)
+        if dot >= bs.len {
+            break
+        }
+        pos = dot + 1u64
+    }
+    while out.len() < 3u64 {
+        out.push(0u64)
+    }
+    out
+}
+
+priv fn upd_is_valid_header_val(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn upd_build_github_headers() -> str needs { std.sys.Env } {
+    let out = std.text.with_capacity(128u64)
+    out.push("Accept: application/vnd.github+json\r\nUser-Agent: brain-updater\r\n")
+    let tok: str = if std.sys.Env.var("GITHUB_TOKEN") is .Some(t) {
+        if t.len() > 0u64 { t } else { std.sys.Env.var("GH_TOKEN") ?? "" }
+    } else {
+        std.sys.Env.var("GH_TOKEN") ?? ""
+    }
+    if tok.len() > 0u64 && upd_is_valid_header_val(tok) {
+        out.push("Authorization: Bearer ")
+        out.push(tok)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn upd_parse_tag_name_json(body: [u8]) -> Option<str> {
+    let val: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(tv) = val.get_view("tag_name") else {
+        return .None
+    }
+    let .Some(tag) = tv.as_str() else {
+        return .None
+    }
+    let trimmed = tag.trim()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+// 经由 RawTransport 查询 GitHub releases/latest：
+// - 完整 CRLF 结尾 headers + method GET + 有界读 1 MiB + 1；
+// - 429 / 5xx / 网络错误退避重试 ≤3 次；错误文案绝不包含 GITHUB_TOKEN/GH_TOKEN。
+priv fn upd_fetch_latest_tag(api_url: str) -> UpdTagResult needs { std.sys.Env, std.sys.Clock, RawTransport } {
+    let headers = upd_build_github_headers()
+    let last_err: str = "unknown error"
+    let attempt: u64 = 0u64
+    while attempt < UPD_MAX_ATTEMPTS {
+        if attempt > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: attempt.to_i64() * 1_000_000_000i64 })
+        }
+        let req = RawRequest {
+            url: api_url.clone(),
+            method: "GET",
+            headers: headers.clone(),
+            body: [],
+            timeout_ms: UPD_API_TIMEOUT_MS,
+            max_bytes: UPD_API_MAX_BODY + 1u64,
+        }
+        match RawTransport.request(req) {
+            RawResult.Err { err } => {
+                last_err = transport_error_message(err)
+                attempt += 1u64
+            },
+            RawResult.Ok { status, body } => {
+                if body.len() > UPD_API_MAX_BODY {
+                    last_err = cfg_t("GitHub 响应超过 1 MiB", "GitHub response exceeds 1 MiB")
+                    attempt += 1u64
+                    continue
+                }
+                if (status == 403u64 || status == 429u64) && api_url == UPD_API_URL {
+                    if upd_redirect_tag() is .Some(tag) { return UpdTagResult.Ok { tag } }
+                }
+                if status == 429u64 || status >= 500u64 {
+                    last_err = "HTTP $status"
+                    attempt += 1u64
+                    continue
+                }
+                if status != 200u64 {
+                    let snip = one_line(bytes_to_valid_utf8_lossy(body.view_of()), 200u64)
+                    return UpdTagResult.Err { message: "HTTP $status: $snip" }
+                }
+                if upd_parse_tag_name_json(body.view_of()) is .Some(tag) {
+                    return UpdTagResult.Ok { tag }
+                }
+                let snip = one_line(bytes_to_valid_utf8_lossy(body.view_of()), 200u64)
+                return UpdTagResult.Err { message: "invalid response: $snip" }
+            },
+        }
+    }
+    UpdTagResult.Err { message: last_err }
+}
+
+// 比较两个路径是否指向同一文件（优先 file_id / inode，再退化为解析路径比较）。
+priv fn upd_same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.len() == 0u64 || b.len() == 0u64 {
+        return false
+    }
+    let st1_opt: Option<std.sys.Stat> = try {
+        let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))?
+        .Some(s)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let st2_opt: Option<std.sys.Stat> = try {
+        let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b))?
+        .Some(s)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if st1_opt is .Some(s1) {
+        if st2_opt is .Some(s2) {
+            if std.sys.Stat.file_id(s1) is .Some(id1) {
+                if std.sys.Stat.file_id(s2) is .Some(id2) {
+                    if id1 == id2 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    let ra: str = try {
+        std.sys.Fs.resolve(a)?
+    } catch {
+        std.sys.IoError { .. } => a.clone(),
+    }
+    let rb: str = try {
+        std.sys.Fs.resolve(b)?
+    } catch {
+        std.sys.IoError { .. } => b.clone(),
+    }
+    if std.os.target() == std.os.Os.Windows {
+        std.text.ascii_lower_str(ra) == std.text.ascii_lower_str(rb)
+    } else {
+        ra == rb
+    }
+}
+
+// 计算委托给 bash 的参数与技能目录目标二进制路径（必须在自改名 .old 之前判定，对齐 Go installerArgs）。
+pub fn upd_installer_args(exe_real: str, skill_dir: str, rt: UpdateRuntime) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let script = std.path.join_in(flavor, skill_dir, "install.sh")
+    let bin = if std.os.target() == std.os.Os.Windows { "brain.exe" } else { "brain" }
+    let hidden_bin = if std.os.target() == std.os.Os.Windows { ".brain.exe" } else { ".brain" }
+
+    let inst_dir: str = if std.sys.Env.var("BRAIN_INSTALL_DIR") is .Some(v) {
+        if v.len() > 0u64 { v } else { std.path.join_in(flavor, skill_dir, "bin") }
+    } else {
+        std.path.join_in(flavor, skill_dir, "bin")
+    }
+    let legacy_skill_bin = std.path.join_in(flavor, inst_dir, bin)
+    let hidden_skill_bin = std.path.join_in(flavor, inst_dir, hidden_bin)
+    let has_shim = upd_file_exists(std.path.join_in(flavor, inst_dir, "brain.cmd"))
+    let skill_bin = if has_shim || upd_file_exists(hidden_skill_bin) || upd_same_path(exe_real, hidden_skill_bin) {
+        hidden_skill_bin.clone()
+    } else {
+        legacy_skill_bin.clone()
+    }
+
+    let global_dir: str = if std.sys.Env.var("BRAIN_GLOBAL_BIN") is .Some(v) {
+        if v.len() > 0u64 {
+            v
+        } else if std.os.target() == std.os.Os.Windows {
+            if upd_home_dir(rt) is .Some(h) { std.path.join_in(flavor, h, "bin") } else { "" }
+        } else {
+            "/usr/local/bin"
+        }
+    } else if std.os.target() == std.os.Os.Windows {
+        if upd_home_dir(rt) is .Some(h) { std.path.join_in(flavor, h, "bin") } else { "" }
+    } else {
+        "/usr/local/bin"
+    }
+
+    if exe_real.len() > 0u64 && global_dir.len() > 0u64 {
+        let global_bin = std.path.join_in(flavor, global_dir, bin)
+        if upd_same_path(exe_real, global_bin) {
+            let has_local = if has_shim {
+                upd_file_exists(hidden_skill_bin)
+            } else {
+                upd_file_exists(hidden_skill_bin) || upd_file_exists(legacy_skill_bin)
+            }
+            if !has_local {
+                return ([script, "--global"], skill_bin)
+            }
+            if std.os.target() == std.os.Os.Windows {
+                return ([script, "--link"], skill_bin)
+            }
+        }
+    }
+    ([script], skill_bin)
+}
+
+priv fn upd_cleanup_old(exe_real: str) needs { std.sys.Fs } {
+    if exe_real.len() == 0u64 {
+        return
+    }
+    let old = exe_real.clone()
+    old.push(".old")
+    // Unix 直接 unlink 运行中二进制合法且零残留；Windows 尝试删除，失败留给下次 update 启动清扫
+    upd_remove_quiet(old)
+}
+
+priv fn upd_close_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.close(move w)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn upd_run_installer_with_signals(
+    argv: [str],
+    mut was_interrupted: bool,
+) -> Option<std.sys.Exit> needs { std.sys.Process, std.sys.Signals } {
+    let watcher_res: Option<std.sys.SignalWatcher> = try {
+        let w = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        .Some(move w)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let exit_opt: Option<std.sys.Exit> = try {
+        let st = cfg_run_inherited_process(argv)?
+        .Some(st)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    if move watcher_res is .Some(w) {
+        let sig_got: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig_got.is_some() {
+            was_interrupted = true
+        }
+        upd_close_watcher_quiet(move w)
+    }
+
+    if exit_opt is .Some(std.sys.Exit.Signal { number }) {
+        if number == 2u8 || number == 15u8 {
+            was_interrupted = true
+        }
+    }
+    exit_opt
+}
+
+// 统一 update 主实现（支持测试注入 UpdateRuntime，零真实联网/零真实安装）。
+pub fn run_update_with_runtime(
+    args: [str],
+    rt: UpdateRuntime,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Signals,
+    RawTransport,
+} {
+    let opts: UpdateOpts = try {
+        upd_parse_args(args)?
+    } catch {
+        UpdateParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+    if opts.show_help {
+        return if upd_write_out_checked(upd_help_text()) { EXIT_OK } else { EXIT_USAGE }
+    }
+
+    // 启动兜底清尸：清理上次异常残留的 .old
+    let exe_real = upd_resolved_exe_path(rt)
+    if exe_real.len() > 0u64 {
+        let stale_old = exe_real.clone()
+        stale_old.push(".old")
+        upd_remove_quiet(stale_old)
+        if std.os.target() == std.os.Os.Windows {
+            let legacy_old = exe_real.clone()
+            legacy_old.push(".exe.old")
+            upd_remove_quiet(legacy_old)
+        }
+    }
+
+    let .Some(skill_dir) = upd_find_skill_dir(opts.skill_dir, exe_real, rt) else {
+        if opts.skill_dir.len() > 0u64 {
+            let sd = opts.skill_dir
+            cfg_eprint_t("--skill-dir 指定的目录不含 install.sh：$sd", "--skill-dir points to a dir without install.sh: $sd")
+            return EXIT_USAGE
+        }
+        cfg_eprint_t(
+            "未发现技能目录（需含 SKILL.md 与 install.sh）。\n指引：--skill-dir 显式指定；或重跑一次技能目录里的 install.sh（bash <skill>/install.sh）；\ngo install 用户请自行 go install github.com/icheer/brain-cli@latest",
+            "skill dir not found (needs SKILL.md and install.sh).\nHints: pass --skill-dir explicitly; or re-run install.sh from your skill dir (bash <skill>/install.sh);\ngo install users: go install github.com/icheer/brain-cli@latest yourself",
+        )
+        return EXIT_USAGE
+    }
+
+    let latest: str = match upd_fetch_latest_tag(rt.api_url) {
+        UpdTagResult.Ok { tag } => tag,
+        UpdTagResult.Err { message } => {
+            cfg_eprint_t("查询最新版本失败：$message", "failed to fetch latest version: $message")
+            return EXIT_UPSTREAM
+        },
+    }
+
+    let cur = rt.current_version.clone()
+    let cmp = upd_cmp_version(cur, latest)
+
+    if opts.check {
+        let ver_status = if cmp < 0i32 {
+            cfg_t("有新版本", "update available")
+        } else {
+            cfg_t("已是最新", "up to date")
+        }
+        let line = "current $cur | latest $latest | $ver_status | skill $skill_dir\n"
+        if !upd_write_out_checked(line) {
+            cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+            return EXIT_USAGE
+        }
+        return EXIT_OK
+    }
+
+    if cmp >= 0i32 {
+        let msg = cfg_t(
+            "brain $cur 已是最新版本（技能目录 $skill_dir）\n",
+            "brain $cur is already the latest release (skill dir $skill_dir)\n",
+        )
+        if !upd_write_out_checked(msg) {
+            cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+            return EXIT_USAGE
+        }
+        return EXIT_OK
+    }
+
+    // 明确执行升级前安全校验：确认 install.sh 依然是常规文件且路径无 NUL
+    let (inst_args, skill_bin) = upd_installer_args(exe_real, skill_dir, rt)
+    if inst_args.len() == 0u64 || upd_has_nul(inst_args[0u64]) || !upd_file_exists(inst_args[0u64]) {
+        cfg_eprint_t("技能目录缺少可执行 install.sh：$skill_dir", "skill dir is missing install.sh: $skill_dir")
+        return EXIT_USAGE
+    }
+
+    let _ = upd_write_out_checked(
+        cfg_t(
+            "发现技能目录 $skill_dir，委托 install.sh 升级 $cur -> $latest\n",
+            "skill dir $skill_dir found; delegating to install.sh for $cur -> $latest\n",
+        ),
+    )
+
+    let is_skill_bin = upd_same_path(exe_real, skill_bin)
+    let old_path = exe_real.clone()
+    old_path.push(".old")
+
+    // 自改名 .old：运行中二进制改名在 Unix/Windows 均合法，避免 install.sh 覆盖时报 ETXTBSY / 文件锁
+    let renamed: bool = false
+    if exe_real.len() > 0u64 && upd_file_exists(exe_real) {
+        let ren_ok: bool = try {
+            std.sys.Fs.rename(exe_real, old_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ren_ok {
+            renamed = true
+        } else {
+            std.sys.Stdio.eprintln(
+                cfg_t(
+                    "警告: 自改名 .old 失败，继续委托——若安装器覆写失败将报错退出",
+                    "warning: self-rename to .old failed; delegating anyway — the installer will error out if it cannot overwrite",
+                ),
+            )
+        }
+    }
+
+    // 构造 bash <install.sh> [extra_flags...]（argv 直传，避免含空格路径被 shell 拆分）
+    let argv: Vec<str> = ["bash"]
+    let ai: u64 = 0u64
+    while ai < inst_args.len() {
+        argv.push(inst_args[ai].clone())
+        ai += 1u64
+    }
+
+    let was_int: bool = false
+    let exit_opt = upd_run_installer_with_signals(argv.view_of(), mut was_int)
+
+    let failed: bool = was_int || match exit_opt {
+        .Some(std.sys.Exit.Code { code: 0u8 }) => false,
+        _ => true,
+    }
+
+    if failed {
+        if renamed {
+            if !upd_file_exists(exe_real) {
+                let restored: bool = try {
+                    std.sys.Fs.rename(old_path, exe_real)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if restored {
+                    std.sys.Stdio.eprintln(
+                        cfg_t(
+                            "已回滚：$exe_real 复位（升级未完成）",
+                            "rolled back: $exe_real restored (upgrade incomplete)",
+                        ),
+                    )
+                }
+            } else {
+                upd_cleanup_old(exe_real)
+            }
+        }
+        if was_int {
+            cfg_eprint_t("被中断", "interrupted")
+            return EXIT_INTERRUPT
+        }
+        match exit_opt {
+            .Some(std.sys.Exit.Code { code }) => {
+                let relay = if code == 0u8 { EXIT_USAGE } else { code }
+                cfg_eprint_t("install.sh 升级失败：exit status $relay", "install.sh upgrade failed: exit status $relay")
+                return relay
+            },
+            .Some(std.sys.Exit.Signal { number }) => {
+                cfg_eprint_t("install.sh 被信号终止：signal $number", "install.sh terminated by signal $number")
+                return EXIT_USAGE
+            },
+            .Some(std.sys.Exit.Unknown) => {
+                cfg_eprint_t("install.sh 升级失败", "install.sh upgrade failed")
+                return EXIT_USAGE
+            },
+            .None => {
+                cfg_eprint_t(
+                    "派生 install.sh 失败（需要 bash 于 PATH 中）",
+                    "failed to spawn install.sh (bash required on PATH)",
+                )
+                return EXIT_USAGE
+            },
+        }
+    }
+
+    if renamed {
+        if upd_file_exists(exe_real) {
+            upd_cleanup_old(exe_real)
+        } else {
+            // install.sh 退出 0 但未覆盖 exe_real（如 go install / 自定义路径副本 + 候选技能目录）：
+            // 将 .old 搬回原位，杜绝误删用户当前正在使用的可执行文件。
+            let _ = try {
+                std.sys.Fs.rename(old_path, exe_real)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !is_skill_bin {
+                cfg_eprint_t(
+                    "警告: 当前运行的 $exe_real 不在 install.sh 更新目标内，已保留原文件（技能目录 $skill_dir 已升级；若由 go install 或自定义路径安装请另行更新）",
+                    "warning: running binary $exe_real is outside install.sh targets and was kept as-is (skill dir $skill_dir upgraded; update separately if installed via go install or custom path)",
+                )
+            }
+        }
+    }
+
+    let done_msg = cfg_t("brain $cur -> $latest 完成\n", "brain $cur -> $latest done\n")
+    if !upd_write_out_checked(done_msg) {
+        cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+        return EXIT_USAGE
+    }
+    EXIT_OK
+}
+
+// `brain update` 总入口：args 仅含 `update` 之后的参数（不含 `brain` 与 `update`）。
+pub fn run_update_cmd(args: [str]) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Signals,
+    RawTransport,
+} {
+    run_update_with_runtime(args, UpdateRuntime {})
+}
+
+// 发布 API 被限流时，从 GitHub 公开发布页的 Location 提取标签。
+// 请求不携带令牌，且不访问重定向目标。
+priv fn upd_redirect_tag() -> Option<str> needs { RawTransport } {
+    let result = RawTransport.request(RawRequest {
+        url: "https://github.com/icheer/brain-cli/releases/latest",
+        method: "GET",
+        headers: "User-Agent: brain-updater\r\n",
+        timeout_ms: UPD_API_TIMEOUT_MS,
+        max_bytes: 4096u64,
+        capture_location: true,
+    })
+    if result is RawResult.Ok { status, body } {
+        if status != 302u64 || body.len() > 4096u64 { return .None }
+        let location = bytes_to_valid_utf8_lossy(body.view_of())
+        let prefix = "https://github.com/icheer/brain-cli/releases/tag/"
+        if !location.starts_with(prefix) { return .None }
+        let bs: [u8] = location
+        let end = std.bytes.find_byte(bs, prefix.len(), bs.len, 63u8)
+        if end <= prefix.len() { return .None }
+        let tag = location[prefix.len()..end].clone()
+        if tag.contains("/") || tag.contains("\r") || tag.contains("\n") { return .None }
+        return .Some(move tag)
+    }
+    .None
+}

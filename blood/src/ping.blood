@@ -1,0 +1,625 @@
+namespace brain
+
+// `brain ping` 命令实现（严格对齐 Go 版 cmd/ping.go）：
+// - 依次检查网关连通性、api_key 鉴权（GET /v1/models，不走缓存）与 default_model 可用性；
+// - 指定 -m <别名或ID> 时逐模型探测 fallback 链（独立超时预算，下限 5s，发极小补全请求）；
+// - --json 恒定输出单行 JSON 对象（成败同构，error 字段对齐 ask --json），退出码对齐 DESIGN.md 3.3。
+
+const PING_DEFAULT_TIMEOUT_SECS: i64 = 20i64
+const PING_MIN_PROBE_TIMEOUT_MS: u64 = 5000u64
+const PING_PROBE_PROMPT: str = "只回复:OK"
+
+@derive(std.Eq)
+pub struct PingOpts {
+    pub timeout: i64 = PING_DEFAULT_TIMEOUT_SECS,
+    pub model: str = "",
+    pub json_out: bool = false,
+}
+
+@derive(std.Eq)
+pub enum PingAction {
+    ShowHelp,
+    Run { opts: PingOpts },
+    ParseError { message: str },
+}
+
+@derive(std.Eq)
+pub struct PingDefaultJson {
+    pub requested: str,
+    pub resolved: str,
+    pub ok: bool,
+}
+
+@derive(std.Eq)
+pub struct PingProbeJson {
+    pub model: str,
+    pub ok: bool = false,
+    pub latency_ms: u64 = 0u64,
+    pub error: str = "",
+}
+
+@derive(std.Eq)
+pub struct PingJsonPayload {
+    pub connectivity: str = "",
+    pub base_url: str = "",
+    pub auth: str = "",
+    pub model_count: u64 = 0u64,
+    pub default_model: Option<PingDefaultJson> = .None,
+    pub probes: Vec<PingProbeJson> = [],
+    pub error: Option<ErrorInfo> = .None,
+}
+
+// ── 参数解析 ──
+
+priv fn ping_parse_bool_flag_val(raw: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "true" || lower == "1" || lower == "t" {
+        .Some(true)
+    } else if lower == "false" || lower == "0" || lower == "f" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn ping_parse_i64(raw: str) -> Option<i64> {
+    try {
+        let v = std.num.parse_i64(raw)?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn ping_parse_args(args: [str]) -> PingAction {
+    let opts = PingOpts {}
+    let i: u64 = 0u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            end_of_flags = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            return PingAction.ShowHelp
+        }
+        if arg == "--json" {
+            opts.json_out = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("--json=") {
+            let raw = arg[7u64..]
+            let .Some(b) = ping_parse_bool_flag_val(raw) else {
+                return PingAction.ParseError { message: "invalid argument \"$raw\" for \"--json\" flag" }
+            }
+            opts.json_out = b
+            i += 1u64
+            continue
+        }
+        if arg == "-m" || arg == "--model" {
+            if i + 1u64 >= args.len {
+                return PingAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.model = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--model=") {
+            opts.model = arg[8u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-m=") {
+            opts.model = arg[3u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "--timeout" {
+            if i + 1u64 >= args.len {
+                return PingAction.ParseError { message: "flag needs an argument: --timeout" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = ping_parse_i64(raw) else {
+                return PingAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--timeout=") {
+            let raw = arg[10u64..]
+            let .Some(v) = ping_parse_i64(raw) else {
+                return PingAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            return PingAction.ParseError { message: "unknown flag: $arg" }
+        }
+        i += 1u64
+    }
+    PingAction.Run { opts }
+}
+
+pub fn ping_help_text(zh: bool) -> str {
+    if zh {
+        "自检连通性 / 鉴权 / 模型清单（-m 时逐模型探测别名链）\n\n快速自检（SKILL.md 引导 Agent 首次使用 brain 前先跑它）：\n  1. 网关连通性\n  2. api_key 鉴权\n  3. default_model 别名解析与可用性\n\n-m <别名或模型ID> 时额外逐个探测别名链上的模型（各发一次极小补全请求）。\n/v1/models 列出不代表对本 key 可用，探测才是硬证据。\nstdout 逐项输出结果；--json 时输出单对象（成败恒定，error 与 ask --json 同构）。\n\nUsage:\n  brain ping [-m model] [--timeout 秒] [--json]\n\nFlags:\n  -h, --help           help for ping\n      --json           单行 JSON 输出（机器可读）\n  -m, --model string   别名或模型 ID：逐个探测其 fallback 链\n      --timeout int    每项检查的秒数上限（清单检查与逐模型探测各自独立计时；1–86400） (default 20)\n"
+    } else {
+        "self-check connectivity / auth / model list (with -m, probe each model in the chain)\n\nQuick self-check (SKILL.md tells agents to run this first):\n  1. gateway connectivity\n  2. api_key auth\n  3. default_model alias resolution and availability\n\nWith -m <alias-or-id>, additionally probe every model in the chain (one tiny\ncompletion each). Being listed in /v1/models does not mean usable with your key;\nan actual probe is the only hard evidence.\nResults print line by line on stdout; --json emits exactly one object\n(success or failure, error shaped like ask --json).\n\nUsage:\n  brain ping [-m model] [--timeout seconds] [--json]\n\nFlags:\n  -h, --help           help for ping\n      --json           single-line JSON output (machine-readable)\n  -m, --model string   alias or model ID: probe each model of its fallback chain\n      --timeout int    per-check timeout in seconds (list check and each probe are timed independently; 1-86400) (default 20)\n"
+    }
+}
+
+// ── JSON 序列化与错误收口 ──
+
+priv fn ping_push_json_error(mut out: std.bytes.Bytes, e: ErrorInfo) {
+    out.push_str("{\"code\":")
+    out.push_u64(e.code.to_u64())
+    out.push_str(",\"type\":")
+    std.json.push_str(mut out, e.kind)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"retryable\":")
+    if e.retryable {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    if e.upstream_status > 0u64 {
+        out.push_str(",\"upstream_status\":")
+        out.push_u64(e.upstream_status)
+    }
+    if e.attempted_models.len() > 0u64 {
+        out.push_str(",\"attempted_models\":[")
+        let i: u64 = 0u64
+        while i < e.attempted_models.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, e.attempted_models[i])
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+}
+
+// 序列化 ping --json 单行负载（字段顺序与 omitempty 语义严格对齐 Go pingJSON）。
+pub fn ping_encode_json(p: PingJsonPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"connectivity\":")
+    std.json.push_str(mut out, p.connectivity)
+    if p.base_url.len() > 0u64 {
+        out.push_str(",\"base_url\":")
+        std.json.push_str(mut out, p.base_url)
+    }
+    if p.auth.len() > 0u64 {
+        out.push_str(",\"auth\":")
+        std.json.push_str(mut out, p.auth)
+    }
+    if p.model_count > 0u64 {
+        out.push_str(",\"model_count\":")
+        out.push_u64(p.model_count)
+    }
+    if p.default_model is .Some(dm) {
+        out.push_str(",\"default_model\":{\"requested\":")
+        std.json.push_str(mut out, dm.requested)
+        out.push_str(",\"resolved\":")
+        std.json.push_str(mut out, dm.resolved)
+        out.push_str(",\"ok\":")
+        if dm.ok {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_byte(125u8)
+    }
+    if p.probes.len() > 0u64 {
+        out.push_str(",\"probes\":[")
+        let i: u64 = 0u64
+        while i < p.probes.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            let pr = p.probes[i]
+            out.push_str("{\"model\":")
+            std.json.push_str(mut out, pr.model)
+            out.push_str(",\"ok\":")
+            if pr.ok {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+            out.push_str(",\"latency_ms\":")
+            out.push_u64(pr.latency_ms)
+            if pr.error.len() > 0u64 {
+                out.push_str(",\"error\":")
+                std.json.push_str(mut out, pr.error)
+            }
+            out.push_byte(125u8)
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str(",\"error\":")
+    if p.error is .Some(e) {
+        ping_push_json_error(mut out, e)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+priv fn ping_fail(json_out: bool, mut payload: PingJsonPayload, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("brain: $message")
+    if json_out {
+        payload.error = .Some(make_code_error(code, message))
+        let _ok = models_write_stdout(ping_encode_json(payload))
+    }
+    code
+}
+
+priv fn ping_report_stdout_failed(zh: bool) -> u8 needs { std.sys.Stdio } {
+    if zh {
+        std.sys.Stdio.eprintln("brain: 结果已生成但写入 stdout 失败，输出不完整")
+    } else {
+        std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+    }
+    EXIT_USAGE
+}
+
+// ── 探测辅助 ──
+
+// 探测耗时展示：<1s 用 ms，否则四舍五入到一位小数秒（对齐 Go humanMillis）。
+pub fn ping_human_millis(ms: u64) -> str {
+    if ms < 1000u64 {
+        return "${ms}ms"
+    }
+    let tenths = (ms + 50u64) / 100u64
+    let secs = tenths / 10u64
+    let frac = tenths % 10u64
+    "${secs}.${frac}s"
+}
+
+// 构造极小补全探测请求体（与 Go cmd/ping.go ChatRequest 线格式对齐）。
+pub fn ping_encode_probe_request(model: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(model.len() + 128u64)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":")
+    std.json.push_str(mut out, PING_PROBE_PROMPT)
+    out.push_str("}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+    out.to_str() ?? ""
+}
+
+priv fn ping_transport_error_message(err: TransportError, zh: bool) -> str {
+    match err {
+        TransportError.Status { status, body, .. } => {
+            if zh {
+                "网关返回 HTTP $status: $body"
+            } else {
+                "gateway returned HTTP $status: $body"
+            }
+        },
+        TransportError.Incomplete { end, chars } => {
+            if zh {
+                "流在没有 finish_reason 的情况下结束（$end，已收到 $chars 字符）——回答可能被截断；网关确实不发 finish_reason 时可显式配置 brain config set require_finish_reason false"
+            } else {
+                "stream ended without finish_reason ($end, $chars chars received) - the answer may be truncated; if your gateway never sends finish_reason, declare it explicitly: brain config set require_finish_reason false"
+            }
+        },
+        TransportError.Timeout { detail } => {
+            let prefix = if zh { "请求超时" } else { "request timeout" }
+            if detail.len() == 0u64 {
+                prefix
+            } else {
+                "$prefix: $detail"
+            }
+        },
+        TransportError.Network { detail } => detail.clone(),
+        TransportError.InvalidHeader { detail } => detail.clone(),
+        TransportError.StdoutWriteFailed { detail } => detail.clone(),
+    }
+}
+
+priv fn ping_contains_model(models: Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ping_finish_ok(json_out: bool, payload: PingJsonPayload, stdout_ok: bool, zh: bool) -> u8 needs { std.sys.Stdio } {
+    let ok = stdout_ok
+    if json_out {
+        if !models_write_stdout(ping_encode_json(payload)) {
+            ok = false
+        }
+    }
+    if !ok {
+        return ping_report_stdout_failed(zh)
+    }
+    EXIT_OK
+}
+
+// 逐模型探测别名链：每模型独立超时预算（>= 5s），至少一个成功即 exit 0，全败 exit 5。
+priv fn ping_probe_chain(
+    cfg: Config,
+    target: BaseUrlTarget,
+    user_agent: str,
+    opts: PingOpts,
+    mut payload: PingJsonPayload,
+    mut stdout_ok: bool,
+    zh: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, ChatTransport } {
+    let chain: Vec<str> = try {
+        resolve_model_chain(opts.model, cfg.aliases)?
+    } catch {
+        AliasError { message } => {
+            return ping_fail(opts.json_out, mut payload, EXIT_USAGE, message)
+        },
+    }
+
+    let per_probe_ms = std.num.max(opts.timeout.to_u64() * 1000u64, PING_MIN_PROBE_TIMEOUT_MS)
+    let any_ok: bool = false
+    let i: u64 = 0u64
+    while i < chain.len() {
+        let m = chain[i]
+        let probe = PingProbeJson { model: m.clone() }
+        let t0 = std.time.Timer.start()
+        let streamed_out: bool = false
+        let call = ChatCall {
+            base_url: target.base_url.clone(),
+            api_key: cfg.api_key.clone(),
+            user_agent: user_agent.clone(),
+            model: m.clone(),
+            prompt: PING_PROBE_PROMPT,
+            timeout_ms: per_probe_ms,
+            allow_http: !target.is_https,
+            stream_stdout: false,
+            allow_incomplete: !cfg.require_finish_reason,
+            request_body: ping_encode_probe_request(m),
+        }
+        let res = ChatTransport.stream_chat(call, mut streamed_out)
+        probe.latency_ms = t0.elapsed_ms()
+
+        match res {
+            TransportResult.Err { err } => {
+                let err_msg = one_line(ping_transport_error_message(err, zh), 120u64)
+                probe.error = err_msg.clone()
+                if zh {
+                    std.sys.Stdio.eprintln("brain: 探测失败 $m: $err_msg")
+                } else {
+                    std.sys.Stdio.eprintln("brain: probe failed $m: $err_msg")
+                }
+            },
+            TransportResult.Ok { result } => {
+                if result.content.len() == 0u64 {
+                    let msg = if zh {
+                        "空正文（finish_reason=${result.finish_reason}，可能思维链耗尽输出预算）"
+                    } else {
+                        "empty content (finish_reason=${result.finish_reason}; thinking may have eaten the output budget)"
+                    }
+                    probe.error = msg.clone()
+                    if zh {
+                        std.sys.Stdio.eprintln("brain: 探测失败 $m: $msg")
+                    } else {
+                        std.sys.Stdio.eprintln("brain: probe failed $m: $msg")
+                    }
+                } else {
+                    probe.ok = true
+                    any_ok = true
+                    if !opts.json_out {
+                        let dur = ping_human_millis(probe.latency_ms)
+                        let line = if zh {
+                            "探测 OK  $m ($dur)\n"
+                        } else {
+                            "probe OK  $m ($dur)\n"
+                        }
+                        if !models_write_stdout(line) {
+                            stdout_ok = false
+                        }
+                    }
+                }
+            },
+        }
+        payload.probes.push(move probe)
+        i += 1u64
+    }
+
+    if !any_ok {
+        let msg = if zh {
+            "别名链 ${chain.len()} 个模型全部探测失败"
+        } else {
+            "all ${chain.len()} models in the chain failed probing"
+        }
+        return ping_fail(opts.json_out, mut payload, EXIT_UPSTREAM, msg)
+    }
+    if payload.probes.len() > 0u64 && !payload.probes[0u64].ok {
+        if zh {
+            std.sys.Stdio.eprintln("brain: 提示: 主模型探测失败，实际调用将由链上后备承接（建议更新 config.yaml 的 aliases 段）")
+        } else {
+            std.sys.Stdio.eprintln("brain: note: primary model failed probing; calls will fall back to the chain (consider updating the config.yaml aliases section)")
+        }
+    }
+    ping_finish_ok(opts.json_out, payload, stdout_ok, zh)
+}
+
+// `brain ping` 命令入口：args 仅包含 ping 子命令之后的参数。
+pub fn run_ping_cmd(args: [str]) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    RawTransport,
+    ChatTransport,
+} {
+    let zh = cli_chinese()
+    let opts = match ping_parse_args(args) {
+        PingAction.ShowHelp => {
+            if models_write_stdout(ping_help_text(zh)) {
+                return EXIT_OK
+            }
+            return ping_report_stdout_failed(zh)
+        },
+        PingAction.ParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        PingAction.Run { opts } => opts,
+    }
+
+    let payload = PingJsonPayload {}
+
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            return ping_fail(opts.json_out, mut payload, EXIT_CONFIG_MISSING, message)
+        },
+    }
+    let warn_label = if zh { "警告:" } else { "warning:" }
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln("brain: $warn_label $w")
+    }
+    let cfg = loaded.cfg
+
+    // 数值范围钳制：ping 的 --timeout 为 1–86400 秒（DESIGN.md 第 0 节）。
+    if opts.timeout < 1i64 || opts.timeout > MAX_TIMEOUT_SECS {
+        let msg = if zh {
+            "--timeout 应为 1–$MAX_TIMEOUT_SECS 的整数（当前 ${opts.timeout}）"
+        } else {
+            "--timeout must be an integer between 1 and $MAX_TIMEOUT_SECS (got ${opts.timeout})"
+        }
+        return ping_fail(opts.json_out, mut payload, EXIT_USAGE, msg)
+    }
+
+    if cfg.base_url.trim().len() == 0u64 || cfg.api_key.len() == 0u64 {
+        let msg = if zh {
+            "缺少 base_url / api_key，修复：brain config set（brain config path 查看路径）"
+        } else {
+            "missing base_url / api_key; fix with: brain config set (see brain config path)"
+        }
+        return ping_fail(opts.json_out, mut payload, EXIT_CONFIG_MISSING, msg)
+    }
+
+    let target: BaseUrlTarget = try {
+        validate_and_normalize_base_url(cfg.base_url)?
+    } catch {
+        BaseUrlError.Missing => {
+            let msg = if zh {
+                "缺少 base_url / api_key，修复：brain config set（brain config path 查看路径）"
+            } else {
+                "missing base_url / api_key; fix with: brain config set (see brain config path)"
+            }
+            return ping_fail(opts.json_out, mut payload, EXIT_CONFIG_MISSING, msg)
+        },
+        BaseUrlError.Disallowed { detail } => {
+            return ping_fail(opts.json_out, mut payload, EXIT_USAGE, detail)
+        },
+    }
+
+    payload.base_url = cfg.base_url.clone()
+    let ua = models_effective_user_agent(cfg)
+    let list_timeout_ms = opts.timeout.to_u64() * 1000u64
+
+    let models: Vec<str> = match models_list_from_gateway(target.base_url, cfg.api_key, ua, list_timeout_ms) {
+        ModelsGatewayResult.Ok { models } => models,
+        ModelsGatewayResult.Err { err } => {
+            payload.connectivity = "fail"
+            if err is ModelsGatewayErr.Status { status, .. } {
+                if status == 401u64 || status == 403u64 {
+                    let msg = if zh {
+                        "鉴权失败（HTTP $status）：检查 api_key → brain config set api_key <sk-...>"
+                    } else {
+                        "auth failed (HTTP $status): check api_key -> brain config set api_key <sk-...>"
+                    }
+                    return ping_fail(opts.json_out, mut payload, EXIT_AUTH, msg)
+                }
+            }
+            let err_msg = models_gateway_err_message(err, zh)
+            let msg = if zh {
+                "网关不可达或异常: $err_msg"
+            } else {
+                "gateway unreachable or abnormal: $err_msg"
+            }
+            return ping_fail(opts.json_out, mut payload, models_gateway_err_code(err), msg)
+        },
+    }
+
+    payload.connectivity = "ok"
+    payload.auth = "ok"
+    payload.model_count = models.len()
+
+    let stdout_ok: bool = true
+    if !opts.json_out {
+        let header_lines = if zh {
+            "连通性 OK  ${cfg.base_url}\n鉴权 OK    api_key 有效\n模型清单 OK  ${models.len()} 个（brain models 查看）\n"
+        } else {
+            "connectivity OK  ${cfg.base_url}\nauth OK    api_key valid\nmodel list OK  ${models.len()} (see brain models)\n"
+        }
+        if !models_write_stdout(header_lines) {
+            stdout_ok = false
+        }
+    }
+
+    if cfg.default_model.len() == 0u64 {
+        if zh {
+            std.sys.Stdio.eprintln("brain: 提示: 未设置 default_model，不影响 -m 显式指定（brain config set default_model <别名>）")
+        } else {
+            std.sys.Stdio.eprintln("brain: note: default_model not set; -m still works explicitly (brain config set default_model <alias>)")
+        }
+    } else {
+        let chain: Vec<str> = try {
+            resolve_model_chain(cfg.default_model, cfg.aliases)?
+        } catch {
+            AliasError { message } => {
+                return ping_fail(opts.json_out, mut payload, EXIT_USAGE, message)
+            },
+        }
+        let primary = chain[0u64]
+        let ok = ping_contains_model(models, primary)
+        payload.default_model = .Some(PingDefaultJson {
+            requested: cfg.default_model.clone(),
+            resolved: primary.clone(),
+            ok,
+        })
+        if !ok {
+            let msg = if zh {
+                "默认模型 ${cfg.default_model} → $primary 不在网关可用列表（可能无权限或已下线）：brain models --refresh 核对并更新 config.yaml 的 aliases 段"
+            } else {
+                "default model ${cfg.default_model} -> $primary not in gateway listing (no permission or retired?): cross-check with brain models --refresh and update the config.yaml aliases section"
+            }
+            return ping_fail(opts.json_out, mut payload, EXIT_USAGE, msg)
+        }
+        if !opts.json_out {
+            let line = if zh {
+                "默认模型 OK  ${cfg.default_model} → $primary\n"
+            } else {
+                "default model OK  ${cfg.default_model} -> $primary\n"
+            }
+            if !models_write_stdout(line) {
+                stdout_ok = false
+            }
+        }
+    }
+
+    if opts.model.len() == 0u64 {
+        return ping_finish_ok(opts.json_out, payload, stdout_ok, zh)
+    }
+    ping_probe_chain(cfg, target, ua, opts, mut payload, mut stdout_ok, zh)
+}

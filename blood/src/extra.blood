@@ -1,0 +1,253 @@
+namespace brain
+
+// --extra-body / --extra-headers 解析、@file 加载、有序合并与保留字保护
+// （严格对齐 Go 版 cmd/extras.go 与 DESIGN.md 第 0 节「采样参数」）。
+
+const MAX_EXTRA_FILE_BYTES: u64 = 1048576u64
+
+@derive(std.Eq)
+pub struct ExtraBodyEntry {
+    pub key: str,
+    pub raw_json: str,
+}
+
+@derive(std.Eq)
+pub struct ExtraHeaderEntry {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Eq)
+pub struct ParsedExtras {
+    pub body: Vec<ExtraBodyEntry> = [],
+    pub headers: Vec<ExtraHeaderEntry> = [],
+}
+
+@derive(std.Eq)
+pub struct ExtraError {
+    pub message: str,
+}
+
+// --extra-body 硬保留字（大小写不敏感）：覆盖会破坏传输与输入生命线。
+priv fn is_reserved_body_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower == "model" || lower == "messages" || lower == "stream" || lower == "stream_options"
+}
+
+// --extra-headers 硬保留字（大小写不敏感）：Authorization / Content-Type / Accept 归传输层专管；
+// User-Agent 允许覆盖。
+priv fn is_reserved_header_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower == "authorization" || lower == "content-type" || lower == "accept"
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn read_extra_source(spec: str) -> str needs { std.sys.Fs } fails { ExtraError } {
+    if spec.starts_with("@") {
+        let path = spec[1u64..].clone()
+        if path.len() == 0u64 {
+            fail ExtraError { message: "failed to read $spec: empty path" }
+        }
+        let bs: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded(path, MAX_EXTRA_FILE_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail ExtraError { message: "failed to read $spec" }
+            },
+        }
+        let text: str = try {
+            bs.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                fail ExtraError { message: "$spec is not valid UTF-8 JSON" }
+            },
+        }
+        return text
+    }
+    spec.clone()
+}
+
+priv fn upsert_body_entry(mut entries: Vec<ExtraBodyEntry>, key: str, raw_json: str) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            let _replaced: bool = try {
+                let _ = std.Vec.replace(mut entries, i, ExtraBodyEntry { key: key.clone(), raw_json: raw_json.clone() })?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            return
+        }
+        i += 1u64
+    }
+    entries.push(ExtraBodyEntry { key: key.clone(), raw_json: raw_json.clone() })
+}
+
+priv fn upsert_header_entry(mut entries: Vec<ExtraHeaderEntry>, name: str, value: str) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            let _replaced: bool = try {
+                let _ = std.Vec.replace(mut entries, i, ExtraHeaderEntry { name: name.clone(), value: value.clone() })?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            return
+        }
+        i += 1u64
+    }
+    entries.push(ExtraHeaderEntry { name: name.clone(), value: value.clone() })
+}
+
+priv fn remove_body_key(mut entries: Vec<ExtraBodyEntry>, key: str) -> bool {
+    let found: bool = false
+    let next: Vec<ExtraBodyEntry> = []
+    for e in move std.mem.take(mut entries) {
+        if e.key == key {
+            found = true
+        } else {
+            next.push(move e)
+        }
+    }
+    entries = move next
+    found
+}
+
+// 解析并校验 --extra-body / --extra-headers：支持内联 JSON 对象或 @file，可重复有序合并。
+pub fn parse_extra_flags(
+    body_vals: [str],
+    header_vals: [str],
+) -> ParsedExtras needs { std.sys.Fs } fails { ExtraError } {
+    let body_entries: Vec<ExtraBodyEntry> = []
+    let header_entries: Vec<ExtraHeaderEntry> = []
+
+    for spec in body_vals {
+        let raw = read_extra_source(spec)?
+        let val: std.json.Value = try {
+            std.json.Value.parse(raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail ExtraError { message: "$spec is not a valid JSON object" }
+            },
+        }
+        match val {
+            std.json.Value.Object { keys, values } => {
+                let n = std.num.min(keys.len(), values.len())
+                let i: u64 = 0u64
+                while i < n {
+                    let k = keys[i]
+                    let v_json = values[i].encode()
+                    upsert_body_entry(mut body_entries, k, v_json)
+                    i += 1u64
+                }
+            },
+            _ => {
+                fail ExtraError { message: "$spec is not a valid JSON object" }
+            },
+        }
+    }
+
+    // 检查 --extra-body 硬保留字
+    let body_hits: Vec<str> = []
+    for e in body_entries {
+        if is_reserved_body_key(e.key) {
+            body_hits.push(e.key.clone())
+        }
+    }
+    if body_hits.len() > 0u64 {
+        body_hits.sort()
+        let hit_list = std.text.join(body_hits, ", ")
+        fail ExtraError {
+            message: "--extra-body contains reserved keys ($hit_list) — these fields belong to brain's own mechanisms: messages/model/stream/stream_options; use -e/--max-output-tokens for reasoning_effort/max_tokens, and the api_key config for Authorization",
+        }
+    }
+
+    for spec in header_vals {
+        let raw = read_extra_source(spec)?
+        let val: std.json.Value = try {
+            std.json.Value.parse(raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail ExtraError { message: "$spec is not a valid JSON object" }
+            },
+        }
+        match val {
+            std.json.Value.Object { keys, values } => {
+                let n = std.num.min(keys.len(), values.len())
+                let i: u64 = 0u64
+                while i < n {
+                    let k = keys[i]
+                    if is_reserved_header_key(k) {
+                        fail ExtraError {
+                            message: "--extra-headers contains reserved key ($k) — these fields belong to brain's own mechanisms: accept/authorization/content-type; use the api_key config for Authorization",
+                        }
+                    }
+                    let .Some(vs) = values[i].as_str() else {
+                        fail ExtraError { message: "value of \"$k\" in --extra-headers must be a string" }
+                    }
+                    if k.len() == 0u64 || has_crlf_or_nul(k) || has_crlf_or_nul(vs) {
+                        fail ExtraError { message: "invalid header name or value in --extra-headers: \"$k\"" }
+                    }
+                    upsert_header_entry(mut header_entries, k, vs)
+                    i += 1u64
+                }
+            },
+            _ => {
+                fail ExtraError { message: "$spec is not a valid JSON object" }
+            },
+        }
+    }
+
+    ParsedExtras {
+        body: move body_entries,
+        headers: move header_entries,
+    }
+}
+
+// 快车道优先（v0.8.1）：-e / --max-output-tokens 与 --extra-body 同名键冲突时以 flag 为准，
+// 从 extra_body 移除冲突键并在 stderr 打印可见提示。
+pub fn apply_fast_lane_precedence(
+    mut extra_body: Vec<ExtraBodyEntry>,
+    reasoning_effort: str,
+    max_output_tokens: i64,
+) needs { std.sys.Stdio } {
+    if reasoning_effort.len() > 0u64 {
+        if remove_body_key(mut extra_body, "reasoning_effort") {
+            std.sys.Stdio.eprintln("brain: reasoning_effort in --extra-body conflicts with -e; -e wins")
+        }
+    }
+    if max_output_tokens > 0i64 {
+        if remove_body_key(mut extra_body, "max_tokens") {
+            std.sys.Stdio.eprintln("brain: max_tokens in --extra-body conflicts with --max-output-tokens; the flag wins")
+        }
+    }
+}
+
+// 按传输层契约格式化额外请求头：每行 `Name: value\r\n`（包括最后一行）。
+pub fn format_extra_headers_crlf(headers: [ExtraHeaderEntry]) -> str {
+    if headers.len == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(headers.len * 48u64)
+    for h in headers {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
