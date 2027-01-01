@@ -34,7 +34,7 @@ pub fn dispatch(args: [str]) -> u8 needs {
     let cmd = args[0u64]
     let rest = args[1u64..]
     if cmd == "-v" || cmd == "--version" {
-        return cli_write("brain dev (commit none)\n")
+        return cli_write("brain $BRAIN_VERSION (blood)\n")
     }
     if cmd == "help" { return show_topic(rest) }
     if cmd == "-h" || cmd == "--help" { return show_topic(args[0u64..0u64]) }

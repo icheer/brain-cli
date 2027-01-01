@@ -1,10 +1,10 @@
-# Brain 的 Blood 实验版
+# Brain 的 Blood 实现
 
-这个目录独立构建。正式版继续由仓库根目录的 Go 项目发布。迁移依据、工具链实测、风险与后续顺序见 [评估记录](docs/assessment.md)。
+`blood/` 目录维护 Brain 的 Blood 主实现与六平台 slim 发布链路（自 `v0.14.0` 起作为默认 Release 产物；纯 Go 历史版本封存于 `archive/golang` 分支，根目录暂保留 Go 源码作回归对拍基线）。迁移依据、工具链实测、风险与后续顺序见 [评估记录](docs/assessment.md)。
 
 ## 命令覆盖
 
-十个业务命令已接入同一个 [Blood 入口](src/dispatch.blood)。两种构建共用命令、配置、缓存和输出代码，运行时不需要 Go 或 Python。正式安装包继续使用 Go 版。
+十个业务命令已接入同一个 [Blood 入口](src/dispatch.blood)。两种构建共用命令、配置、缓存和输出代码，运行时不需要 Go 或 Python。正式 Release 安装包使用六平台 Blood slim 产物（约 1 MB，压缩后 ~550–670 KB）。
 
 | 命令 | 已接入的功能 |
 | --- | --- |
@@ -20,7 +20,7 @@
 
 - **仅用临时配置和测试凭据**。默认会读取系统用户配置目录下的 `brain/config.yaml`，`BRAIN_CONFIG` 可改用测试文件。命令行优先于环境变量，环境变量优先于文件。初始化时输入密钥会回显，写回 YAML 会重新排版且不保留注释。
 - 默认构建使用 Blood HTTP 与 AWS-LC。精简构建通过 C 接口复用系统 libcurl 或 WinHTTP。明文连接只允许显式指定端口的 `http://127.0.0.1`，不自动跟随重定向。精简版不读取代理配置。详见[体积与依赖](docs/size.md)。
-- 当前版本标识为 `dev`。执行 `update` 会调用现有的 `bash install.sh`，真实发布渠道安装的是 Go 版。请勿对实际安装目录试跑升级。Windows 锁定的旧文件可能要等下次升级才能清理。
+- 版本号统一维护于 [src/version.blood](src/version.blood)（当前 `0.14.0`）。执行 `update` 会调用技能目录中的 `bash install.sh`。Windows 锁定的旧文件可能要等下次升级才能清理。
 - 使用实验工具链 Blood 0.0.30，上游尚未保证向后兼容，TLS 和加密绑定未经审计。中英帮助已对照验证，部分错误提示仍为英文。尚未验证真实模型服务、原生 Windows 和 macOS 行为，尤其是证书信任与中断时机。WinHTTP 同步调用可能等到下一次读取或超时才响应取消。
 
 ## 构建和验收

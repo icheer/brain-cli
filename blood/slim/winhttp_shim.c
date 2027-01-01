@@ -670,7 +670,7 @@ int32_t brain_curl_open(const uint8_t *url_ptr, size_t url_len,
     hdr_buf[bh_len + key_len] = '\r';
     hdr_buf[bh_len + key_len + 1u] = '\n';
 
-    const char *default_ua = "brain/blood-0.0.30-slim";
+    const char *default_ua = "brain/0.14.0";
     const uint8_t *use_ua = (ua_len > 0) ? ua_ptr : (const uint8_t *)default_ua;
     size_t use_ua_len = (ua_len > 0) ? ua_len : strlen(default_ua);
 

@@ -3,7 +3,7 @@ namespace brain
 // ask / compare / council 共享的公共辅助：模型组展开、盲测标签与脱敏、退出码排序、
 // 数值范围校验、stdout 写检查与错误外壳输出。
 
-pub const DEFAULT_USER_AGENT: str = "brain/blood-0.0.30-exp"
+pub const DEFAULT_USER_AGENT: str = BRAIN_USER_AGENT
 pub const DEFAULT_HEARTBEAT_SECS: i64 = 15i64
 // 主线程轮询 SIGINT/SIGTERM 信号的间隔（毫秒）：既保证百毫秒内取消在途请求，又避免空转。
 pub const SIGNAL_POLL_MS: i64 = 20i64

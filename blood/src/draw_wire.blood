@@ -7,7 +7,7 @@ namespace brain
 pub const DRAW_TYPE_GEMINI: str = "gemini"
 pub const DRAW_TYPE_OPENAI: str = "openai"
 
-pub const DRAW_DEFAULT_USER_AGENT: str = "brain/blood-0.0.30-exp"
+pub const DRAW_DEFAULT_USER_AGENT: str = BRAIN_USER_AGENT
 pub const DRAW_DEFAULT_MAX_INPUT_BYTES: i64 = 1048576i64
 pub const DRAW_MAX_INPUT_BYTES_LIMIT: i64 = 1073741824i64 // 1 GiB
 pub const DRAW_MAX_IMAGE_BYTES: u64 = 20971520u64 // 20 MiB

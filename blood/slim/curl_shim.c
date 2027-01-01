@@ -630,7 +630,7 @@ int32_t brain_curl_open(const uint8_t *url_ptr, size_t url_len,
         return B_ERR_INTERNAL;
     }
 
-    const char *ua_use = (ua_len > 0) ? ua_c : "brain/blood-0.0.30-slim";
+    const char *ua_use = (ua_len > 0) ? ua_c : "brain/0.14.0";
     int32_t rc = open_common_setup_and_wait(s, 1, url_ptr, url_len, ua_use,
                                             body_ptr, body_len, timeout_ms, allow_http,
                                             out_handle, out_status, out_retry_after_ms,

@@ -1,9 +1,11 @@
-name: Release
+name: Release (Legacy GoReleaser — Manual Only)
 
+# v0.14.0 起正式发布改由 Blood 6 平台 slim 产物打包（blood/tools/cross.sh +
+# blood/tools/package-release.sh + gh release create）；此处保留手动触发入口，
+# 不再在 push v* tag 时自动运行 GoReleaser，防止覆盖 Blood Release 产物。
+# 纯 Go 归档版本见 archive/golang 分支。
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write

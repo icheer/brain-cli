@@ -551,7 +551,7 @@ pub fn build_chat_headers_crlf(
     auth_val.push("Bearer ")
     auth_val.push(api_key)
     merged.push(HttpHeader { name: "Authorization", value: auth_val })
-    let ua_val = if user_agent.len() > 0u64 { user_agent.clone() } else { "brain/blood-0.0.30-slim" }
+    let ua_val = if user_agent.len() > 0u64 { user_agent.clone() } else { BRAIN_USER_AGENT }
     merged.push(HttpHeader { name: "User-Agent", value: ua_val })
 
     for h in extras {
