@@ -19,7 +19,9 @@ fi
 for candidate do
     python3 tests/contract.py bin/brain-go "$candidate"
     python3 tests/fallback.py bin/brain-go "$candidate"
+    python3 tests/commands.py bin/brain-go "$candidate"
     if [ "${BRAIN_TEST_TLS:-0}" = 1 ]; then
         python3 tests/tls.py "$candidate" --no-downgrade
+        python3 tests/update.py "$candidate"
     fi
 done

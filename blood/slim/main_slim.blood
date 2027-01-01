@@ -1,9 +1,9 @@
 namespace brain
 
-// slim 构建入口：直接调用共享的 run_cli，仅将 ChatTransport 替换为系统 libcurl.so.4 适配器，
+// slim 构建入口：直接调用共享的 run_cli，接入系统 libcurl 或 WinHTTP，
 // 与默认 AWS-LC 构建零业务代码重复。
 pub fn main() -> u8 {
-    provide { std.sys.Host, CurlSys, TransportCurl } {
-        run_cli(std.os.args().view_of())
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlSys, TransportCurl, RawCurl } {
+        dispatch(std.os.args().view_of())
     }
 }

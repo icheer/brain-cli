@@ -1,0 +1,761 @@
+namespace brain
+
+// `brain config` 子命令集合：path / get / set / list / edit（对照 Go 版 cmd/config.go）。
+// 仅依赖 std 与 config.blood，不含任何网络/TLS 依赖。
+
+@derive(std.Eq)
+pub struct ConfigCmdError {
+    pub message: str,
+}
+
+// 允许 get/set/list 的全部配置键（与 Go 版 configKeys 对齐，含 heartbeat_seconds）。
+priv fn cfg_all_keys() -> Vec<str> {
+    [
+        "base_url",
+        "api_key",
+        "default_model",
+        "timeout_seconds",
+        "max_input_bytes",
+        "heartbeat_seconds",
+        "retry_max",
+        "models_cache_ttl_seconds",
+        "user_agent",
+        "require_finish_reason",
+        "draw.model",
+        "draw.base_url",
+        "draw.api_key",
+        "draw.type",
+        "decide.model",
+        "decide.base_url",
+        "decide.api_key",
+    ]
+}
+
+// 双语检测（对齐 Go 版 internal/i18n/i18n.go）：
+// BRAIN_LANG > LC_ALL > LC_MESSAGES > LANG（zh* → 中文，其他非空 → 英文）> 时区偏移 UTC+8 兜底。
+pub fn cfg_is_zh() -> bool needs { std.sys.Env, std.sys.Clock } {
+    let env_keys: Vec<str> = ["BRAIN_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+    let i: u64 = 0u64
+    while i < env_keys.len() {
+        if std.sys.Env.var(env_keys[i]) is .Some(v) {
+            if v.len() > 0u64 {
+                let lower = std.text.ascii_lower_str(v)
+                return lower.starts_with("zh")
+            }
+        }
+        i += 1u64
+    }
+    let off_opt: Option<i64> = try {
+        let off = std.sys.Clock.zone_offset(std.sys.Clock.wall())?
+        .Some(off)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if off_opt is .Some(off) {
+        return off == 28800i64
+    }
+    false
+}
+
+pub fn cfg_t(zh: str, en: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    if cfg_is_zh() { zh.clone() } else { en.clone() }
+}
+
+pub fn cfg_eprint_t(zh: str, en: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let msg = cfg_t(zh, en)
+    std.sys.Stdio.eprintln("brain: $msg")
+}
+
+priv fn cfg_write_out_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cfg_help_text() -> str needs { std.sys.Env, std.sys.Clock } {
+    cfg_t(
+        "管理 config.yaml（个人配置，含密钥，0600，永不进仓库）：\n\n  brain config path            打印配置文件路径\n  brain config get <key>       查看某项（api_key 原样输出）\n  brain config set <key> <v>   修改某项（写入后权限保持 0600）\n  brain config list            列出全部（api_key 打码）\n  brain config edit            用编辑器打开（$$VISUAL / $$EDITOR）\n",
+        "Manage config.yaml (personal config, contains the key, 0600; never commit it):\n\n  brain config path            print config file path\n  brain config get <key>       show one key (api_key verbatim)\n  brain config set <key> <v>   set one key (stays 0600 after write)\n  brain config list            list all (api_key masked)\n  brain config edit            open in $$VISUAL / $$EDITOR\n",
+    )
+}
+
+priv fn cfg_sub_help_text(sub: str) -> Option<str> needs { std.sys.Env, std.sys.Clock } {
+    if sub == "path" {
+        return .Some(cfg_t("用法: brain config path\n打印配置文件路径。\n", "Usage: brain config path\nPrint the config file path.\n"))
+    }
+    if sub == "get" {
+        return .Some(cfg_t("用法: brain config get <key>\n查看某项配置（api_key 原样输出）。\n", "Usage: brain config get <key>\nShow one config value (api_key verbatim).\n"))
+    }
+    if sub == "set" {
+        return .Some(cfg_t("用法: brain config set <key> <value>\n修改某项配置并原子写入 config.yaml（权限保持 0600）。\n", "Usage: brain config set <key> <value>\nSet one config value and atomically write config.yaml (0600).\n"))
+    }
+    if sub == "list" {
+        return .Some(cfg_t("用法: brain config list\n列出全部配置项（api_key / draw.api_key / decide.api_key 打码）。\n", "Usage: brain config list\nList all config values (api_key / draw.api_key / decide.api_key masked).\n"))
+    }
+    if sub == "edit" {
+        return .Some(cfg_t("用法: brain config edit\n用 $$VISUAL / $$EDITOR 打开 config.yaml（不存在时先以 0600 创建默认模板）。\n", "Usage: brain config edit\nOpen config.yaml in $$VISUAL / $$EDITOR (creates default 0600 template if absent).\n"))
+    }
+    .None
+}
+
+priv fn cfg_i64_to_str(n: i64) -> str {
+    let bs = std.bytes.Bytes.with_capacity(24u64)
+    bs.push_i64(n)
+    bs.to_str() ?? "0"
+}
+
+priv fn cfg_parse_i64_exact(raw: str) -> Option<i64> {
+    try {
+        let n = std.num.parse_i64(raw)?
+        .Some(n)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+// 与 Go strconv.ParseBool 对齐：支持 1/t/T/TRUE/true/True/0/f/F/FALSE/false/False。
+priv fn cfg_parse_bool_go(raw: str) -> Option<bool> {
+    if raw == "1" || raw == "t" || raw == "T" || raw == "TRUE" || raw == "true" || raw == "True" {
+        return .Some(true)
+    }
+    if raw == "0" || raw == "f" || raw == "F" || raw == "FALSE" || raw == "false" || raw == "False" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn cfg_is_secret_key(key: str) -> bool {
+    key == "api_key" || key == "draw.api_key" || key == "decide.api_key"
+}
+
+// 读取单个配置项的字符串表示；未知键返回 .None。
+pub fn cfg_get_value(cfg: Config, key: str) -> Option<str> {
+    let c = cfg.clone()
+    sync_config_fields(mut c)
+    if key == "base_url" { return .Some(c.base_url) }
+    if key == "api_key" { return .Some(c.api_key) }
+    if key == "default_model" { return .Some(c.default_model) }
+    if key == "timeout_seconds" { return .Some(cfg_i64_to_str(c.timeout_seconds)) }
+    if key == "max_input_bytes" { return .Some(cfg_i64_to_str(c.max_input_bytes)) }
+    if key == "heartbeat_seconds" { return .Some(cfg_i64_to_str(c.heartbeat_seconds)) }
+    if key == "retry_max" { return .Some(cfg_i64_to_str(c.retry_max)) }
+    if key == "models_cache_ttl_seconds" { return .Some(cfg_i64_to_str(c.models_cache_ttl_seconds)) }
+    if key == "user_agent" { return .Some(c.user_agent) }
+    if key == "require_finish_reason" {
+        return .Some(if c.require_finish_reason { "true" } else { "false" })
+    }
+    if key == "draw.model" { return .Some(c.draw.model) }
+    if key == "draw.base_url" { return .Some(c.draw.base_url) }
+    if key == "draw.api_key" { return .Some(c.draw.api_key) }
+    if key == "draw.type" { return .Some(c.draw.kind) }
+    if key == "decide.model" { return .Some(c.decide.model) }
+    if key == "decide.base_url" { return .Some(c.decide.base_url) }
+    if key == "decide.api_key" { return .Some(c.decide.api_key) }
+    .None
+}
+
+// 校验并写入单个配置项（同步更新嵌套段与扁平字段）；非法键/非法取值返回 ConfigCmdError。
+pub fn cfg_set_value(mut cfg: Config, key: str, value: str) needs { std.sys.Env, std.sys.Clock } fails { ConfigCmdError } {
+    if key == "base_url" {
+        cfg.base_url = value.clone()
+        return
+    }
+    if key == "api_key" {
+        cfg.api_key = value.clone()
+        return
+    }
+    if key == "default_model" {
+        cfg.default_model = value.clone()
+        return
+    }
+    if key == "user_agent" {
+        cfg.user_agent = value.clone()
+        return
+    }
+    if key == "timeout_seconds" {
+        let .Some(n) = cfg_parse_i64_exact(value) else {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "timeout_seconds 应为不小于 1 的整数，得到 \"$value\"",
+                    "timeout_seconds must be an integer >= 1, got \"$value\"",
+                ),
+            }
+        }
+        if n < 1i64 {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "timeout_seconds 应为不小于 1 的整数，得到 \"$value\"",
+                    "timeout_seconds must be an integer >= 1, got \"$value\"",
+                ),
+            }
+        }
+        cfg.timeout_seconds = n
+        return
+    }
+    if key == "max_input_bytes" {
+        let .Some(n) = cfg_parse_i64_exact(value) else {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "max_input_bytes 应为正整数，得到 \"$value\"",
+                    "max_input_bytes must be a positive integer, got \"$value\"",
+                ),
+            }
+        }
+        if n <= 0i64 {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "max_input_bytes 应为正整数，得到 \"$value\"",
+                    "max_input_bytes must be a positive integer, got \"$value\"",
+                ),
+            }
+        }
+        cfg.max_input_bytes = n
+        return
+    }
+    if key == "heartbeat_seconds" {
+        let .Some(n) = cfg_parse_i64_exact(value) else {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "heartbeat_seconds 应为不小于 1 的整数，得到 \"$value\"",
+                    "heartbeat_seconds must be an integer >= 1, got \"$value\"",
+                ),
+            }
+        }
+        if n < 1i64 {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "heartbeat_seconds 应为不小于 1 的整数，得到 \"$value\"",
+                    "heartbeat_seconds must be an integer >= 1, got \"$value\"",
+                ),
+            }
+        }
+        cfg.heartbeat_seconds = n
+        return
+    }
+    if key == "retry_max" {
+        let .Some(n) = cfg_parse_i64_exact(value) else {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "retry_max 应为不小于 0 的整数，得到 \"$value\"",
+                    "retry_max must be an integer >= 0, got \"$value\"",
+                ),
+            }
+        }
+        if n < 0i64 {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "retry_max 应为不小于 0 的整数，得到 \"$value\"",
+                    "retry_max must be an integer >= 0, got \"$value\"",
+                ),
+            }
+        }
+        cfg.retry_max = n
+        return
+    }
+    if key == "models_cache_ttl_seconds" {
+        let .Some(n) = cfg_parse_i64_exact(value) else {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "models_cache_ttl_seconds 应为不小于 1 的整数，得到 \"$value\"",
+                    "models_cache_ttl_seconds must be an integer >= 1, got \"$value\"",
+                ),
+            }
+        }
+        if n < 1i64 {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "models_cache_ttl_seconds 应为不小于 1 的整数，得到 \"$value\"",
+                    "models_cache_ttl_seconds must be an integer >= 1, got \"$value\"",
+                ),
+            }
+        }
+        cfg.models_cache_ttl_seconds = n
+        return
+    }
+    if key == "require_finish_reason" {
+        let .Some(b) = cfg_parse_bool_go(value) else {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "require_finish_reason 应为 true|false，得到 \"$value\"",
+                    "require_finish_reason must be true|false, got \"$value\"",
+                ),
+            }
+        }
+        cfg.require_finish_reason = b
+        cfg.require_finish_reason_set = true
+        return
+    }
+    if key == "draw.model" {
+        cfg.draw.model = value.clone()
+        cfg.draw_model = value.clone()
+        return
+    }
+    if key == "draw.base_url" {
+        cfg.draw.base_url = value.clone()
+        cfg.draw_base_url = value.clone()
+        return
+    }
+    if key == "draw.api_key" {
+        cfg.draw.api_key = value.clone()
+        cfg.draw_api_key = value.clone()
+        return
+    }
+    if key == "draw.type" {
+        let v = std.text.ascii_lower_str(value.trim())
+        if v.len() > 0u64 && v != "gemini" && v != "openai" {
+            fail ConfigCmdError {
+                message: cfg_t(
+                    "draw.type 仅支持 gemini|openai（留空按模型名推断），得到 \"$value\"",
+                    "draw.type accepts gemini|openai only (empty = infer from model name), got \"$value\"",
+                ),
+            }
+        }
+        cfg.draw.kind = v.clone()
+        cfg.draw_type = v
+        return
+    }
+    if key == "decide.model" {
+        cfg.decide.model = value.clone()
+        cfg.decide_model = value.clone()
+        return
+    }
+    if key == "decide.base_url" {
+        cfg.decide.base_url = value.clone()
+        cfg.decide_base_url = value.clone()
+        return
+    }
+    if key == "decide.api_key" {
+        cfg.decide.api_key = value.clone()
+        cfg.decide_api_key = value.clone()
+        return
+    }
+
+    let avail = std.text.join(cfg_all_keys(), ", ")
+    fail ConfigCmdError {
+        message: cfg_t(
+            "未知配置项 \"$key\"，可用: $avail",
+            "unknown config key \"$key\", available: $avail",
+        ),
+    }
+}
+
+// 切分编辑器命令串（与 Go 版 cmd/config.go splitCommandArgs 行为一致）：
+// 双引号内仅对 \" 与 \\ 转义，其余反斜杠按字面保留以兼容 Windows 路径；未闭合引号报错。
+pub fn cfg_split_command_args(s: str) -> Vec<str> fails { ConfigCmdError } {
+    let args: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let in_token: bool = false
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let ch = bs[i]
+        if quote != 0u8 {
+            if ch == 92u8 && quote == 34u8 && i + 1u64 < bs.len && (bs[i + 1u64] == 34u8 || bs[i + 1u64] == 92u8) {
+                i += 1u64
+                cur.push_byte(bs[i])
+            } else if ch == quote {
+                quote = 0u8
+            } else {
+                cur.push_byte(ch)
+            }
+        } else if ch == 39u8 || ch == 34u8 {
+            quote = ch
+            in_token = true
+        } else if ch == 32u8 || ch == 9u8 {
+            if in_token {
+                args.push(cur.to_str() ?? "")
+                cur = std.bytes.Bytes.new()
+                in_token = false
+            }
+        } else {
+            cur.push_byte(ch)
+            in_token = true
+        }
+        i += 1u64
+    }
+    if quote != 0u8 {
+        let qstr = if quote == 34u8 { "\"" } else { "'" }
+        fail ConfigCmdError { message: "unclosed quote $qstr" }
+    }
+    if in_token {
+        args.push(cur.to_str() ?? "")
+    }
+    args
+}
+
+priv fn cfg_default_editor() -> str {
+    if std.os.target() == std.os.Os.Windows {
+        "notepad"
+    } else {
+        "vi"
+    }
+}
+
+priv fn cfg_first_nonempty(a: str, b: str, c: str) -> str {
+    if a.len() > 0u64 { return a.clone() }
+    if b.len() > 0u64 { return b.clone() }
+    c.clone()
+}
+
+// 构造编辑器 argv（优先整串 which 快路径以支持未加引号的含空格路径，否则按引号/空白分词）。
+pub fn cfg_build_editor_argv(editor_raw: str, target_path: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ConfigCmdError } {
+    let editor = editor_raw.trim()
+    if editor.len() == 0u64 {
+        fail ConfigCmdError {
+            message: cfg_t("编辑器命令为空", "editor command is empty"),
+        }
+    }
+    if std.sys.which(editor, std.sys.WhichMode.AllowScripts) is .Some(_) {
+        return [editor.clone(), target_path.clone()]
+    }
+    let tokens = cfg_split_command_args(editor)?
+    if tokens.len() == 0u64 {
+        fail ConfigCmdError {
+            message: cfg_t("无法解析编辑器命令 \"$editor\"", "invalid editor command \"$editor\""),
+        }
+    }
+    tokens.push(target_path.clone())
+    tokens
+}
+
+// 同步运行子进程并继承 stdin/stdout/stderr（测试桩 Process 层不支持原生 spawn 时自动回退 run_status）。
+pub fn cfg_run_inherited_process(argv: [str]) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    let raw_argv: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0u64
+    while i < argv.len {
+        raw_argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(argv[i])))
+        i += 1u64
+    }
+    let raw_cmd = std.sys.RawCommand {
+        argv: move raw_argv,
+        cwd: "",
+        env: .None,
+        raw_win_args: .None,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    try {
+        std.sys.run_raw_inherit(raw_cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => {
+            // 非原生测试 Process 层回退到 std.sys.Process.run_status
+            let cmd = std.sys.command(argv[0u64])
+            let j: u64 = 1u64
+            while j < argv.len {
+                cmd.args.push(argv[j].clone())
+                j += 1u64
+            }
+            cmd.stdout = std.sys.Stream.Inherit
+            cmd.stderr = std.sys.Stream.Inherit
+            let out = std.sys.Process.run_status(cmd)?
+            out.status
+        },
+        e => fail e,
+    }
+}
+
+priv fn cfg_run_path(rest: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if a == "-h" || a == "--help" {
+            let h = cfg_sub_help_text("path") ?? ""
+            return if cfg_write_out_checked(h) { EXIT_OK } else { EXIT_USAGE }
+        }
+        cfg_eprint_t("config path 不接受额外参数: $a", "config path takes no arguments: $a")
+        return EXIT_USAGE
+    }
+    let .Some(cp) = resolve_config_path() else {
+        cfg_eprint_t("定位配置路径失败", "failed to locate config path")
+        return EXIT_USAGE
+    }
+    let line = cp.clone()
+    line.push("\n")
+    if !cfg_write_out_checked(line) {
+        cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+        return EXIT_USAGE
+    }
+    EXIT_OK
+}
+
+priv fn cfg_run_get(rest: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let pos: Vec<str> = []
+    let end_flags: bool = false
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if !end_flags {
+            if a == "--" {
+                end_flags = true
+                i += 1u64
+                continue
+            }
+            if a == "-h" || a == "--help" {
+                let h = cfg_sub_help_text("get") ?? ""
+                return if cfg_write_out_checked(h) { EXIT_OK } else { EXIT_USAGE }
+            }
+            if a.starts_with("-") && a != "-" {
+                std.sys.Stdio.eprintln("brain: unknown flag: $a")
+                return EXIT_USAGE
+            }
+        }
+        pos.push(a.clone())
+        i += 1u64
+    }
+    if pos.len() != 1u64 {
+        cfg_eprint_t("用法: brain config get <key>", "usage: brain config get <key>")
+        return EXIT_USAGE
+    }
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+    let key = pos[0u64]
+    let .Some(val) = cfg_get_value(loaded.cfg, key) else {
+        let avail = std.text.join(cfg_all_keys(), ", ")
+        cfg_eprint_t("未知配置项 \"$key\"，可用: $avail", "unknown config key \"$key\", available: $avail")
+        return EXIT_USAGE
+    }
+    let out = val.clone()
+    out.push("\n")
+    if !cfg_write_out_checked(out) {
+        cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+        return EXIT_USAGE
+    }
+    EXIT_OK
+}
+
+priv fn cfg_run_set(rest: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let pos: Vec<str> = []
+    let end_flags: bool = false
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if !end_flags {
+            if a == "--" {
+                end_flags = true
+                i += 1u64
+                continue
+            }
+            if a == "-h" || a == "--help" {
+                let h = cfg_sub_help_text("set") ?? ""
+                return if cfg_write_out_checked(h) { EXIT_OK } else { EXIT_USAGE }
+            }
+            // 允许第 2 个位置参数（value）以 '-' 开头，例如 set timeout_seconds -1 以便走数值校验
+            if pos.len() == 0u64 && a.starts_with("-") && a != "-" {
+                std.sys.Stdio.eprintln("brain: unknown flag: $a")
+                return EXIT_USAGE
+            }
+        }
+        pos.push(a.clone())
+        i += 1u64
+    }
+    if pos.len() != 2u64 {
+        cfg_eprint_t("用法: brain config set <key> <value>", "usage: brain config set <key> <value>")
+        return EXIT_USAGE
+    }
+    let key = pos[0u64]
+    let value = pos[1u64]
+
+    // 仅从磁盘文件加载（避免一次性环境变量如 BRAIN_API_KEY 被写进 config.yaml）；
+    // 文件损坏时从默认值重建，避免用户被锁死（对齐 Go 版 cmd/config.go）。
+    let cfg: Config = try {
+        let loaded = load_config_file()?
+        loaded.cfg
+    } catch {
+        ConfigLoadError { .. } => default_config(),
+    }
+
+    try {
+        cfg_set_value(mut cfg, key, value)?
+    } catch {
+        ConfigCmdError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+
+    try {
+        save_config(cfg)?
+    } catch {
+        ConfigSaveError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+
+    let p = resolve_config_path() ?? ""
+    cfg_eprint_t("已写入 $p", "written $p")
+    EXIT_OK
+}
+
+priv fn cfg_run_list(rest: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if a == "-h" || a == "--help" {
+            let h = cfg_sub_help_text("list") ?? ""
+            return if cfg_write_out_checked(h) { EXIT_OK } else { EXIT_USAGE }
+        }
+        cfg_eprint_t("config list 不接受额外参数: $a", "config list takes no arguments: $a")
+        return EXIT_USAGE
+    }
+    let loaded: LoadedConfig = try {
+        load_config()?
+    } catch {
+        ConfigLoadError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+    let keys = cfg_all_keys()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let k: u64 = 0u64
+    while k < keys.len() {
+        let name = keys[k]
+        let raw_val = cfg_get_value(loaded.cfg, name) ?? ""
+        let shown = if cfg_is_secret_key(name) { mask_secret(raw_val) } else { raw_val }
+        out.push_str(name)
+        out.push_str(" = ")
+        out.push_str(shown)
+        out.push_byte(10u8)
+        k += 1u64
+    }
+    if !cfg_write_out_checked(out.to_str() ?? "") {
+        cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+        return EXIT_USAGE
+    }
+    EXIT_OK
+}
+
+priv fn cfg_run_edit(rest: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if a == "-h" || a == "--help" {
+            let h = cfg_sub_help_text("edit") ?? ""
+            return if cfg_write_out_checked(h) { EXIT_OK } else { EXIT_USAGE }
+        }
+        cfg_eprint_t("config edit 不接受额外参数: $a", "config edit takes no arguments: $a")
+        return EXIT_USAGE
+    }
+    let .Some(p) = resolve_config_path() else {
+        cfg_eprint_t("定位配置路径失败", "failed to locate config path")
+        return EXIT_USAGE
+    }
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        try {
+            save_config_to_path(p, default_config())?
+        } catch {
+            ConfigSaveError { message } => {
+                std.sys.Stdio.eprintln("brain: $message")
+                return EXIT_USAGE
+            },
+        }
+    }
+
+    let editor = cfg_first_nonempty(
+        std.sys.Env.var("VISUAL") ?? "",
+        std.sys.Env.var("EDITOR") ?? "",
+        cfg_default_editor(),
+    )
+    let argv: Vec<str> = try {
+        cfg_build_editor_argv(editor, p)?
+    } catch {
+        ConfigCmdError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+
+    let exit_res: Option<std.sys.Exit> = try {
+        let st = cfg_run_inherited_process(argv.view_of())?
+        .Some(st)
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            cfg_eprint_t("编辑器 $editor 启动失败 ($ep)", "failed to launch editor $editor ($ep)")
+            .None
+        },
+    }
+    let .Some(status) = exit_res else {
+        return EXIT_USAGE
+    }
+    match status {
+        std.sys.Exit.Code { code: 0u8 } => EXIT_OK,
+        std.sys.Exit.Code { code } => {
+            cfg_eprint_t("编辑器 $editor 退出异常: exit status $code", "editor $editor exited abnormally: exit status $code")
+            EXIT_USAGE
+        },
+        std.sys.Exit.Signal { number } => {
+            cfg_eprint_t("编辑器 $editor 被信号终止: signal $number", "editor $editor terminated by signal $number")
+            EXIT_USAGE
+        },
+        std.sys.Exit.Unknown => {
+            cfg_eprint_t("编辑器 $editor 退出异常", "editor $editor exited abnormally")
+            EXIT_USAGE
+        },
+    }
+}
+
+// `brain config` 总入口：args 仅含 `config` 之后的参数（不含 `brain` 与 `config`）。
+pub fn run_config_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if args.len == 0u64 {
+        return if cfg_write_out_checked(cfg_help_text()) { EXIT_OK } else { EXIT_USAGE }
+    }
+    let sub = args[0u64]
+    if sub == "-h" || sub == "--help" {
+        return if cfg_write_out_checked(cfg_help_text()) { EXIT_OK } else { EXIT_USAGE }
+    }
+    if sub == "help" {
+        if args.len >= 2u64 {
+            if cfg_sub_help_text(args[1u64]) is .Some(h) {
+                return if cfg_write_out_checked(h) { EXIT_OK } else { EXIT_USAGE }
+            }
+            let target = args[1u64]
+            cfg_eprint_t("未知 config 子命令 \"$target\"", "unknown config subcommand \"$target\"")
+            return EXIT_USAGE
+        }
+        return if cfg_write_out_checked(cfg_help_text()) { EXIT_OK } else { EXIT_USAGE }
+    }
+    let rest = args[1u64..args.len]
+    if sub == "path" {
+        return cfg_run_path(rest)
+    }
+    if sub == "get" {
+        return cfg_run_get(rest)
+    }
+    if sub == "set" {
+        return cfg_run_set(rest)
+    }
+    if sub == "list" {
+        return cfg_run_list(rest)
+    }
+    if sub == "edit" {
+        return cfg_run_edit(rest)
+    }
+    cfg_eprint_t("未知 config 子命令 \"$sub\"（支持 path/get/set/list/edit）", "unknown config subcommand \"$sub\" (expected path/get/set/list/edit)")
+    EXIT_USAGE
+}

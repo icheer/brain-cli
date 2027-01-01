@@ -2,13 +2,26 @@
 
 这个目录独立构建。正式版继续由仓库根目录的 Go 项目发布。迁移依据、工具链实测、风险与后续顺序见 [评估记录](docs/assessment.md)。
 
-## 当前边界
+## 命令覆盖
 
-- 支持文本 `ask`、`-m/--model`、`--timeout` 和互斥的 `--json`、`--stream`、`--dry-run`。两种构建共用 YAML 配置、别名、重试和故障转移逻辑。优先读取 `BRAIN_CONFIG` 指定的配置文件，否则读取系统用户配置目录下的 `brain/config.yaml`。环境变量覆盖文件，命令行参数优先。
-- **仅用临时配置和测试凭据**。启动时会查找现有 Go 版配置，试用时请显式指定测试文件。明文只允许 `http://127.0.0.1:端口`。HTTPS 使用系统信任根，不跟随重定向。
-- 默认构建采用 Blood HTTP 与 AWS-LC。精简构建通过 C 接口复用 libcurl 或 Windows WinHTTP，具体要求及六平台结果见[体积与依赖](docs/size.md)。
-- 尚未接入 stdin、附件、心跳和中断恢复。其他命令及正式安装升级路径继续使用 Go 版。
-- 使用 [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) 的实验工具链。上游尚未保证向后兼容，且明确警告 TLS 和加密绑定未经审计。请勿用于生产。
+十个业务命令已接入同一个 [Blood 入口](src/dispatch.blood)。两种构建共用命令、配置、缓存和输出代码，运行时不需要 Go 或 Python。正式安装包继续使用 Go 版。
+
+| 命令 | 已接入的功能 |
+| --- | --- |
+| `ask` | 位置参数、管道、文件和图片，系统提示词、推理参数、请求扩展、流式输出、心跳、重试与故障转移 |
+| `compare`、`council` | 首轮并发、盲评、多轮发言顺序、中断和部分失败结果 |
+| `decide` | System One 问题集、`--noul`、请求预览、保留答案顺序 |
+| `draw` | OpenAI 和 Gemini 协议、参考图、下载与本地保存，失败不自动重放绘图请求 |
+| `init`、`config` | 交互初始化，路径、查询、列表、编辑与写入，显示时隐藏密钥 |
+| `models`、`ping` | 列出别名和模型、刷新或复用 Go 版缓存、探测网关 |
+| `update` | 查版本、限流回退、调用技能目录中的安装脚本、转发退出码与失败回滚 |
+
+## 使用边界
+
+- **仅用临时配置和测试凭据**。默认会读取系统用户配置目录下的 `brain/config.yaml`，`BRAIN_CONFIG` 可改用测试文件。命令行优先于环境变量，环境变量优先于文件。初始化时输入密钥会回显，写回 YAML 会重新排版且不保留注释。
+- 默认构建使用 Blood HTTP 与 AWS-LC。精简构建通过 C 接口复用系统 libcurl 或 WinHTTP。明文连接只允许显式指定端口的 `http://127.0.0.1`，不自动跟随重定向。精简版不读取代理配置。详见[体积与依赖](docs/size.md)。
+- 当前版本标识为 `dev`。执行 `update` 会调用现有的 `bash install.sh`，真实发布渠道安装的是 Go 版。请勿对实际安装目录试跑升级。Windows 锁定的旧文件可能要等下次升级才能清理。
+- 使用实验工具链 Blood 0.0.30，上游尚未保证向后兼容，TLS 和加密绑定未经审计。中英帮助已对照验证，部分错误提示仍为英文。尚未验证真实模型服务、原生 Windows 和 macOS 行为，尤其是证书信任与中断时机。WinHTTP 同步调用可能等到下一次读取或超时才响应取消。
 
 ## 构建和验收
 
@@ -20,15 +33,17 @@
 ./blood/verify.sh
 # 同时验证 Linux amd64 精简版，需 libcurl 开发头文件和运行库
 BRAIN_TEST_SLIM=1 ./blood/verify.sh
-# 已准备交叉编译 SDK 时可运行
+# 加测临时证书及隔离升级，需 OpenSSL 和 bubblewrap
+BRAIN_TEST_SLIM=1 BRAIN_TEST_TLS=1 ./blood/verify.sh
+# 已准备交叉编译 SDK 时可运行，体积超标会在构建结束后返回非零状态
 ./blood/tools/cross.sh
 ```
 
-脚本检查 Blood 源码、运行单测、构建两个 CLI，然后用同一个本机假网关分别调用它们。产物放在 `blood/bin/`，不会覆盖已安装的 brain。只构建 Blood 版可在本目录执行以下命令。
+验收脚本检查 Blood 源码、运行单测、构建 Go 与 Blood CLI，然后用同一个本机假网关分别调用它们。产物放在 `blood/bin/`，不会覆盖已安装的 brain。只构建 Blood 版可在本目录执行以下命令。
 
 ```sh
 mkdir -p bin
-./bloodw build -o bin/brain
+./bloodw build --frozen -o bin/brain
 ```
 
 `bloodw` 优先使用 `${XDG_CACHE_HOME:-$HOME/.cache}/brain-blood/0.0.30/` 下解压的官方工具链，否则使用 PATH 中的 blood。缓存内若存在 Debian 12 amd64 的 `llvm/usr/bin/clang-19`，默认仅在编译器进程内启用它。可显式设置 BLOOD_CC 选择其他版本。工具链、系统库和可执行文件均不进入仓库。
@@ -48,6 +63,10 @@ rmdir "$tmp"
 ```
 
 ## 黑盒验收
+
+[跨命令测试](tests/commands.py) 覆盖双语帮助、零请求预览、并发屏障、部分失败、中断退出码、两套绘图协议、决策结果、配置和缓存互通等 19 组场景。变更 Go 版帮助后，可在本目录执行 `python3 tools/help.py`，从刚构建的 `bin/brain-go` 更新[帮助快照](src/help.blood)，然后重新验收。
+
+[升级测试](tests/update.py) 在独立网络命名空间内模拟 GitHub 和安装脚本。它检查限流回退时不会跨主机传递令牌、仅检查时不调用安装器、失败返回 37 并恢复文件，以及成功替换。需要允许创建网络命名空间并在其中监听 443 端口。
 
 [测试程序](tests/contract.py) 用临时 HOME 和空白凭据环境启动 CLI，注入假密钥和本机随机端口，两版均通过临时配置关闭重试。请求按路径、头和解析后的 JSON 比较。响应按退出码、正文换行和 JSON 比较，耗时只校验类型和范围，错误消息只检查非空。两版都不能输出测试密钥。
 

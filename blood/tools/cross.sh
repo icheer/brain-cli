@@ -12,6 +12,7 @@ if [[ $# == 0 ]]; then
 fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
+budget_failed=0
 for variant do
     ext=
     case "$variant" in
@@ -31,8 +32,8 @@ for variant do
         cp bin/brain-slim "$slim"
     else
         if [[ ! -d $BRAIN_CROSS_SDK ]]; then echo "missing SDK: $BRAIN_CROSS_SDK" >&2; exit 1; fi
-        backend=curl; lto=thin
-        if [[ $variant == windows-* ]]; then backend=winhttp; lto=full; fi
+        backend=curl
+        if [[ $variant == windows-* ]]; then backend=winhttp; fi
         dir=$stage/$backend
         if [[ ! -e $dir/package.blood ]]; then
             mkdir -p "$dir"
@@ -41,13 +42,14 @@ for variant do
             sed -i 's/linux: Link/common: Link/; /lib_dirs:/d; /include_dirs:/d; /libs: /d' "$dir/package.blood"
         fi
         (cd "$dir"; BLOOD_CC="$root/tools/cross-clang" "$root/bloodw" build brain.main \
-            --target "$target" --release --opt z --lto "$lto" --frozen -o "$slim")
+            --target "$target" --release --opt z --lto full --frozen -o "$slim")
     fi
     size=$(stat -c %s "$slim")
     if (( size > ${BRAIN_MAX_BYTES:-1000000} )); then
         echo "$variant: $size bytes exceeds size budget" >&2
-        exit 1
+        budget_failed=1
     fi
     stat -c '%n %s' "$go" "$slim"
     file "$slim"
 done
+exit "$budget_failed"

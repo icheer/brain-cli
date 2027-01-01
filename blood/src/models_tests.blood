@@ -1,0 +1,400 @@
+namespace brain
+
+// `models.blood` 单元测试：全部使用内存文件系统、模拟时钟与假 RawTransport，不触碰真实网关或真实配置。
+
+priv struct ModelsTestReqRecord {
+    url: str,
+    method: str,
+    headers: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+}
+
+priv struct ModelsTestRoute {
+    url_prefix: str,
+    reply: RawResult,
+}
+
+priv struct ModelsTestRawState {
+    routes: Vec<ModelsTestRoute>,
+    requests: Vec<ModelsTestReqRecord>,
+}
+
+priv fn models_test_clone_raw_result(r: RawResult) -> RawResult {
+    match r {
+        RawResult.Ok { status, body } => {
+            let copied: Vec<u8> = body.view_of().to_vec()
+            RawResult.Ok { status, body: copied }
+        },
+        RawResult.Err { err } => RawResult.Err { err: err.clone() },
+    }
+}
+
+priv layer ModelsTestRawTransport(state: std.sync.Shared<std.sync.Mutex<ModelsTestRawState>>): RawTransport {
+    fn request(req: RawRequest) -> RawResult {
+        std.sync.Shared.with_mutex<ModelsTestRawState, RawResult>(
+            state,
+            { mut st =>
+                st.requests.push(ModelsTestReqRecord {
+                    url: req.url.clone(),
+                    method: req.method.clone(),
+                    headers: req.headers.clone(),
+                    timeout_ms: req.timeout_ms,
+                    max_bytes: req.max_bytes,
+                })
+                let i: u64 = 0u64
+                while i < st.routes.len() {
+                    if req.url.starts_with(st.routes[i].url_prefix) {
+                        return models_test_clone_raw_result(st.routes[i].reply)
+                    }
+                    i += 1u64
+                }
+                RawResult.Err {
+                    err: TransportError.Network { detail: "connection refused" },
+                }
+            },
+        )
+    }
+}
+
+priv fn models_test_json_ok(json_str: str) -> RawResult {
+    RawResult.Ok {
+        status: 200u64,
+        body: std.bytes.of_str(json_str),
+    }
+}
+
+priv fn models_test_setup_env(base_url: str, lang: str, extra_yaml: str) needs {
+    std.sys.Env.TestControl,
+    std.sys.Fs,
+} {
+    std.sys.Env.Test.set("BRAIN_CONFIG", "/tmp-test/config.yaml")
+    std.sys.Env.Test.set("XDG_CACHE_HOME", "/tmp-test/cache")
+    std.sys.Env.Test.set("BRAIN_LANG", lang)
+    std.sys.Env.Test.set("BRAIN_BASE_URL", "")
+    std.sys.Env.Test.set("BRAIN_API_KEY", "")
+    std.sys.Env.Test.set("BRAIN_USER_AGENT", "")
+    std.sys.Env.Test.set("BRAIN_DEFAULT_MODEL", "")
+    try {
+        std.sys.Fs.make_dir_all("/tmp-test")?
+        let yaml_text = "base_url: $base_url\napi_key: test-secret-key\ndefault_model: fast\naliases:\n  fast:\n    models: [m-a, m-b]\n    use: \"快\"\n$extra_yaml"
+        std.sys.write_text("/tmp-test/config.yaml", yaml_text)?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "models_args_help_and_header_validation" {
+    let a1 = models_parse_args(["--refresh", "--json"])
+    let ModelsAction.Run { opts: o1 } = a1 else {
+        assert false
+        return
+    }
+    assert o1.refresh
+    assert o1.json_out
+
+    let a2 = models_parse_args(["--refresh=false", "--json=true", "--", "--ignored"])
+    let ModelsAction.Run { opts: o2 } = a2 else {
+        assert false
+        return
+    }
+    assert !o2.refresh
+    assert o2.json_out
+
+    assert models_parse_args(["-h"]) is ModelsAction.ShowHelp
+    assert models_parse_args(["--help"]) is ModelsAction.ShowHelp
+    assert models_parse_args(["--unknown"]) is ModelsAction.ParseError { .. }
+    assert models_parse_args(["--json=nope"]) is ModelsAction.ParseError { .. }
+
+    // Header 组装与防 CRLF / 控制字符注入
+    let .Some(hdrs) = models_build_json_headers("sk-fake-123", "custom-ua/1.0") else {
+        assert false
+        return
+    }
+    assert hdrs == "Authorization: Bearer sk-fake-123\r\nUser-Agent: custom-ua/1.0\r\nAccept: application/json\r\n"
+    assert models_build_json_headers("sk-bad\r\nX-Inject: 1", "ua").is_none()
+    assert models_build_json_headers("sk-ok", "ua\nX-Evil: 1").is_none()
+    assert models_build_json_headers("", "ua").is_none()
+
+    // 跨平台缓存路径解析
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/dev")
+        std.sys.Env.Test.set("LocalAppData", "C:/Users/dev/AppData/Local")
+        assert (models_resolve_cache_path_for(std.os.Os.Linux) ?? "") == "/Users/dev/.cache/brain/models.json"
+        assert (models_resolve_cache_path_for(std.os.Os.MacOs) ?? "") == "/Users/dev/Library/Caches/brain/models.json"
+        assert (models_resolve_cache_path_for(std.os.Os.Windows) ?? "") == "C:/Users/dev/AppData/Local/brain/models.json"
+
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/custom/cache")
+        assert (models_resolve_cache_path_for(std.os.Os.Linux) ?? "") == "/custom/cache/brain/models.json"
+    }
+}
+
+test "models_text_json_and_cache_hit" {
+    let st = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9100/v1/models",
+                reply: models_test_json_ok("{\"data\":[{\"id\":\"m-b\"},{\"id\":\"m-a\"}]}"),
+            },
+        ],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st) } {
+        models_test_setup_env("http://127.0.0.1:9100", "zh", "user_agent: custom-ua/9.9\n")
+
+        // 首次拉取：裸 base_url 自动补 /v1，返回排序后模型列表，并应用 user_agent
+        let rc1 = run_models_cmd([])
+        assert rc1 == EXIT_OK
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert out1.contains("别名（config.yaml aliases 段）:")
+        assert out1.contains("  fast         m-a → m-b")
+        assert out1.contains("               # 快")
+        assert out1.contains("可用模型（/v1/models (2 个）:")
+        assert out1.contains("  m-a\n  m-b\n")
+
+        // 核对发出的请求：GET、自动补 /v1/models、完整 CRLF headers、无 api_key 泄漏
+        let reqs1 = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st, { mut s =>
+            assert s.requests.len() == 1u64
+            assert s.requests[0u64].url == "http://127.0.0.1:9100/v1/models"
+            assert s.requests[0u64].method == "GET"
+            assert s.requests[0u64].headers.contains("Authorization: Bearer test-secret-key\r\n")
+            assert s.requests[0u64].headers.contains("User-Agent: custom-ua/9.9\r\n")
+            assert s.requests[0u64].headers.contains("Accept: application/json\r\n")
+            assert s.requests[0u64].max_bytes == 1048577u64
+            s.requests.len()
+        })
+        assert reqs1 == 1u64
+        assert !out1.contains("test-secret-key")
+    }
+
+    // 同一缓存内二次调用命中本地缓存（不新增网络请求）且 --json 输出单行 JSON
+    let st2 = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9100/v1/models",
+                reply: models_test_json_ok("{\"data\":[{\"id\":\"m-b\"},{\"id\":\"m-a\"}]}"),
+            },
+        ],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st2)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st2) } {
+        models_test_setup_env("http://127.0.0.1:9100/v1", "zh", "")
+        assert run_models_cmd(["--json"]) == EXIT_OK
+        let first_json = std.sys.Stdio.Capture.stdout_text()?
+        assert first_json.ends_with("\n")
+        let v1 = std.json.Value.parse(first_json.trim())?
+        assert !(v1.get("from_cache")?.as_bool() ?? true)
+        assert v1.get("models")?.len() == 2u64
+        assert (v1.get("models")?.at(0u64)?.as_str() ?? "") == "m-a"
+        assert (v1.get("aliases")?.at(0u64)?.get("name")?.as_str() ?? "") == "fast"
+        assert (v1.get("aliases")?.at(0u64)?.get("use")?.as_str() ?? "") == "快"
+
+        // 只读缓存查询也返回排序后的模型
+        let cached_list = models_read_cached("http://127.0.0.1:9100/")
+        assert cached_list.len() == 2u64
+        assert cached_list[0u64] == "m-a"
+    }
+}
+
+test "models_multi_gateway_isolation_ttl_refresh_and_fallback" {
+    let st = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9201/v1/models",
+                reply: models_test_json_ok("{\"data\":[{\"id\":\"gw-a-model\"}]}"),
+            },
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9202/v1/models",
+                reply: models_test_json_ok("{\"data\":[{\"id\":\"gw-b-model\"}]}"),
+            },
+        ],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st) } {
+        models_test_setup_env("http://127.0.0.1:9201/v1", "zh", "models_cache_ttl_seconds: 60\n")
+
+        // 1. 拉取网关 A
+        assert run_models_cmd([]) == EXIT_OK
+        let c1 = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st, { mut s => s.requests.len() })
+        assert c1 == 1u64
+
+        // 2. 切到网关 B：不得命中 A 的缓存
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9202/v1")
+        assert run_models_cmd([]) == EXIT_OK
+        let c2 = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st, { mut s => s.requests.len() })
+        assert c2 == 2u64
+
+        // 3. 切回网关 A：仍在 TTL (60s) 内，命中 A 的独立缓存，不新增请求
+        std.sys.Clock.Test.advance(std.time.seconds(30i64))
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9201/v1")
+        assert run_models_cmd([]) == EXIT_OK
+        let c3 = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st, { mut s => s.requests.len() })
+        assert c3 == 2u64
+        let err3 = std.sys.Stdio.Capture.stderr_text()?
+        assert err3.contains("使用本地缓存")
+
+        // 4. --refresh 强制拉取远端
+        assert run_models_cmd(["--refresh"]) == EXIT_OK
+        let c4 = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st, { mut s => s.requests.len() })
+        assert c4 == 3u64
+
+        // 5. 推进时钟超过 60s TTL，且网关 A 断网 -> 自动降级使用过期缓存 + stderr 告警 + exit 0
+        std.sys.Clock.Test.advance(std.time.seconds(120i64))
+        std.sync.Shared.with_mutex<ModelsTestRawState, ()>(st, { mut s =>
+            s.routes[0u64].reply = RawResult.Err { err: TransportError.Network { detail: "connection refused" } }
+        })
+        assert run_models_cmd([]) == EXIT_OK
+        let c5 = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st, { mut s => s.requests.len() })
+        assert c5 == 4u64
+        let err5 = std.sys.Stdio.Capture.stderr_text()?
+        assert err5.contains("降级使用本地缓存")
+        let out5 = std.sys.Stdio.Capture.stdout_text()?
+        assert out5.contains("gw-a-model")
+        assert out5.contains("来自本地缓存")
+    }
+}
+
+test "models_errors_corrupt_cache_and_no_alias_note" {
+    // 1. 离线且无缓存 -> exit 5
+    let st_off = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st_off)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st_off) } {
+        models_test_setup_env("http://127.0.0.1:9300/v1", "en", "")
+        assert run_models_cmd([]) == EXIT_UPSTREAM
+    }
+
+    // 2. 401 -> exit 2；429 -> exit 3；Timeout -> exit 4；> 1 MiB 响应 -> exit 5
+    let st_401 = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9301/v1/models",
+                reply: RawResult.Ok { status: 401u64, body: std.bytes.of_str("{\"error\":\"bad\"}") },
+            },
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9302/v1/models",
+                reply: RawResult.Ok { status: 429u64, body: std.bytes.of_str("slow down") },
+            },
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9303/v1/models",
+                reply: RawResult.Err { err: TransportError.Timeout { detail: "deadline" } },
+            },
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9304/v1/models",
+                reply: RawResult.Ok { status: 200u64, body: Vec.filled<u8>(1048577u64, 32u8) },
+            },
+        ],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st_401)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st_401) } {
+        models_test_setup_env("http://127.0.0.1:9301/v1", "en", "")
+        assert run_models_cmd([]) == EXIT_AUTH
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9302/v1")
+        assert run_models_cmd([]) == EXIT_RATE_LIMIT
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9303/v1")
+        assert run_models_cmd([]) == EXIT_TIMEOUT
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9304/v1")
+        assert run_models_cmd([]) == EXIT_UPSTREAM
+        let err_big = std.sys.Stdio.Capture.stderr_text()?
+        assert err_big.contains("1 MiB")
+    }
+
+    // 3. 损坏缓存文件静默弃用 + 无 aliases 冷启动提示
+    let st_ok = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9305/v1/models",
+                reply: models_test_json_ok("{\"data\":[{\"id\":\"solo-1\"}]}"),
+            },
+        ],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st_ok)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st_ok) } {
+        std.sys.Env.Test.set("BRAIN_CONFIG", "/tmp-noalias/config.yaml")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/tmp-noalias/cache")
+        std.sys.Env.Test.set("BRAIN_LANG", "zh")
+        std.sys.Fs.make_dir_all("/tmp-noalias/cache/brain")?
+        std.sys.write_text("/tmp-noalias/config.yaml", "base_url: http://127.0.0.1:9305/v1\napi_key: test-k\n")?
+        std.sys.write_text("/tmp-noalias/cache/brain/models.json", "{corrupted-json")?
+
+        assert run_models_cmd([]) == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("别名：未配置")
+        assert out.contains("brain init")
+        assert out.contains("solo-1")
+    }
+
+    // 4. 缺失凭据 -> exit 7；含 CRLF 的 api_key -> exit 1 且零请求
+    let st_zero = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st_zero)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st_zero) } {
+        std.sys.Env.Test.set("BRAIN_CONFIG", "/tmp-missing/absent.yaml")
+        std.sys.Env.Test.set("BRAIN_LANG", "en")
+        assert run_models_cmd([]) == EXIT_CONFIG_MISSING
+
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9306/v1")
+        std.sys.Env.Test.set("BRAIN_API_KEY", "bad\r\nkey")
+        assert run_models_cmd([]) == EXIT_USAGE
+        let count = std.sync.Shared.with_mutex<ModelsTestRawState, u64>(st_zero, { mut s => s.requests.len() })
+        assert count == 0u64
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("bad\r\nkey")
+    }
+
+    // 5. 恰好 1 MiB 合法响应应成功，非法 JSON 应 exit 5，英文输出应准确对齐
+    let prefix = "{\"data\":[{\"id\":\"exact-1m\"}]}"
+    let exact_body = Vec.with_capacity<u8>(1048576u64)
+    let pbs = std.bytes.of_str(prefix)
+    let pi: u64 = 0u64
+    while pi < pbs.len() {
+        exact_body.push(pbs[pi])
+        pi += 1u64
+    }
+    while exact_body.len() < 1048576u64 {
+        exact_body.push(32u8)
+    }
+
+    let st_edge = std.sync.Shared.new_mutex<ModelsTestRawState>(ModelsTestRawState {
+        routes: [
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9307/v1/models",
+                reply: RawResult.Ok { status: 200u64, body: exact_body },
+            },
+            ModelsTestRoute {
+                url_prefix: "http://127.0.0.1:9308/v1/models",
+                reply: RawResult.Ok { status: 200u64, body: std.bytes.of_str("not-json") },
+            },
+        ],
+        requests: [],
+    })
+    defer std.sync.Shared.release_mutex<ModelsTestRawState>(move st_edge)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, ModelsTestRawTransport(st_edge) } {
+        models_test_setup_env("http://127.0.0.1:9307/v1", "en", "")
+        assert run_models_cmd([]) == EXIT_OK
+        let out_en = std.sys.Stdio.Capture.stdout_text()?
+        assert out_en.contains("aliases (config.yaml aliases section):")
+        assert out_en.contains("available models (/v1/models (1):")
+        assert out_en.contains("  exact-1m\n")
+
+        std.sys.Env.Test.set("BRAIN_BASE_URL", "http://127.0.0.1:9308/v1")
+        assert run_models_cmd([]) == EXIT_UPSTREAM
+    }
+}

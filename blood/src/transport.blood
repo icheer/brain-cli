@@ -1,8 +1,8 @@
 namespace brain
 
-// 统一流式传输抽象（纯 Blood 定义，零 http/tls/libcurl 依赖）：
-// AWS-LC 构建通过 TransportAwsLc 实现，slim 构建通过 TransportCurl 实现，
-// 单测可注入 TransportHttpClient 或自定义桩层，彻底消除两套业务代码重复。
+// 统一流式传输与原始 HTTP 传输抽象（纯 Blood 定义，零 http/tls/libcurl 依赖）：
+// AWS-LC 构建通过 TransportAwsLc / RawAwsLc 实现，slim 构建通过 TransportCurl / RawCurl 实现，
+// 单测可注入 TransportHttpClient / RawHttpClient 或自定义桩层，彻底消除两套业务代码重复。
 
 @derive(std.Eq)
 pub struct ChatCall {
@@ -15,6 +15,22 @@ pub struct ChatCall {
     pub allow_http: bool,
     pub stream_stdout: bool,
     pub allow_incomplete: bool,
+    pub request_body: str = "",
+    pub extra_headers: str = "",
+    pub show_thinking: bool = false,
+    pub quiet: bool = false,
+}
+
+@derive(std.Eq)
+pub struct RawRequest {
+    pub url: str,
+    pub method: str = "POST",
+    pub headers: str = "",
+    pub body: Vec<u8> = [],
+    pub timeout_ms: u64 = 300000u64,
+    pub max_bytes: u64 = 16777216u64,
+    pub capture_location: bool = false,
+    pub capture_retry_after: bool = false,
 }
 
 @derive(std.Eq)
@@ -33,9 +49,35 @@ pub enum TransportResult {
     Err { err: TransportError },
 }
 
+@derive(std.Eq)
+pub enum RawResult {
+    Ok { status: u64, body: Vec<u8> },
+    Err { err: TransportError },
+}
+
 // 单次流式调用服务接口：由各构建的传输适配器提供具体 layer。
-pub service ChatTransport {
+pub shareable service ChatTransport {
+    fn cancel()
     fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult
+}
+
+// 通用原始 HTTP 请求服务接口（支持 GET/POST 二进制请求与响应，无重试、无重定向，保留上游状态码）。
+pub shareable service RawTransport {
+    fn request(req: RawRequest) -> RawResult
+}
+
+// 校验后的 RawRequest 目标 URL（区分 HTTPS 与显式本机回环明文 HTTP）。
+@derive(std.Eq)
+pub struct RawUrlTarget {
+    pub url: str,
+    pub is_https: bool,
+}
+
+// 解析后的单条 HTTP 请求头（Name: value）。
+@derive(std.Eq)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
 }
 
 // 解析 Retry-After 响应头（支持非负整数秒；非法或空串返回 0）。
@@ -80,6 +122,541 @@ pub fn bytes_to_valid_utf8_lossy(bs: [u8]) -> str {
             out.to_str() ?? ""
         },
     }
+}
+
+// ── 通用 URL / 请求头校验与错误脱敏辅助（纯 Blood，AWS-LC 与 slim 共同复用）──
+
+priv fn raw_is_ascii_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn raw_parse_port(bs: [u8]) -> Option<u16> {
+    if bs.len == 0u64 || bs.len > 5u64 || !raw_is_ascii_digits(bs) {
+        return .None
+    }
+    let port: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        port = port * 10u64 + (bs[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    if port == 0u64 || port > 65535u64 {
+        return .None
+    }
+    .Some(port.to_u16())
+}
+
+priv fn raw_is_valid_https_host(host: [u8]) -> bool {
+    if host.len == 0u64 || host.len > 253u64 {
+        return false
+    }
+    if host[0u64] == 91u8 {
+        if host.len < 4u64 || host[host.len - 1u64] != 93u8 {
+            return false
+        }
+        let inner = host[1u64..host.len - 1u64]
+        let has_colon: bool = false
+        let i: u64 = 0u64
+        while i < inner.len {
+            let b = inner[i]
+            let is_hex = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 70u8)
+                || (b >= 97u8 && b <= 102u8)
+            if b == 58u8 {
+                has_colon = true
+            } else if !is_hex && b != 46u8 {
+                return false
+            }
+            i += 1u64
+        }
+        return has_colon
+    }
+    if host[0u64] == 46u8 || host[host.len - 1u64] == 46u8 {
+        return false
+    }
+    let label_count: u64 = 0u64
+    let all_numeric_labels: bool = true
+    let ipv4_valid: bool = true
+    let pos: u64 = 0u64
+    while pos < host.len {
+        let dot = std.bytes.find_byte(host, pos, host.len, 46u8)
+        let label = host[pos..dot]
+        if label.len == 0u64 || label.len > 63u64 {
+            return false
+        }
+        if label[0u64] == 45u8 || label[label.len - 1u64] == 45u8 {
+            return false
+        }
+        let label_digits: bool = true
+        let octet: u64 = 0u64
+        let j: u64 = 0u64
+        while j < label.len {
+            let b = label[j]
+            let is_digit = b >= 48u8 && b <= 57u8
+            let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if !is_digit && !is_alpha && b != 45u8 {
+                return false
+            }
+            if is_digit {
+                if octet <= 255u64 {
+                    octet = octet * 10u64 + (b - 48u8).to_u64()
+                }
+            } else {
+                label_digits = false
+            }
+            j += 1u64
+        }
+        if !label_digits {
+            all_numeric_labels = false
+        } else if label.len > 3u64 || octet > 255u64 {
+            ipv4_valid = false
+        }
+        label_count += 1u64
+        if dot < host.len {
+            pos = dot + 1u64
+        } else {
+            pos = host.len
+        }
+    }
+    if all_numeric_labels {
+        return label_count == 4u64 && ipv4_valid
+    }
+    true
+}
+
+priv fn raw_is_valid_https_authority(auth: [u8]) -> bool {
+    if auth.len == 0u64 {
+        return false
+    }
+    // 禁止 userinfo 凭据（@）
+    if std.bytes.find_byte(auth, 0u64, auth.len, 64u8) < auth.len {
+        return false
+    }
+    if auth[0u64] == 91u8 {
+        let close = std.bytes.find_byte(auth, 0u64, auth.len, 93u8)
+        if close >= auth.len {
+            return false
+        }
+        let host = auth[0u64..close + 1u64]
+        if !raw_is_valid_https_host(host) {
+            return false
+        }
+        if close + 1u64 == auth.len {
+            return true
+        }
+        if auth[close + 1u64] != 58u8 {
+            return false
+        }
+        return raw_parse_port(auth[close + 2u64..]).is_some()
+    }
+    let colon = std.bytes.find_byte(auth, 0u64, auth.len, 58u8)
+    if colon < auth.len {
+        let host = auth[0u64..colon]
+        let port = auth[colon + 1u64..]
+        if std.bytes.find_byte(port, 0u64, port.len, 58u8) < port.len {
+            return false
+        }
+        return raw_is_valid_https_host(host) && raw_parse_port(port).is_some()
+    }
+    raw_is_valid_https_host(auth)
+}
+
+priv fn raw_is_valid_path_query(tail: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < tail.len {
+        let b = tail[i]
+        if b <= 32u8
+            || b >= 127u8
+            || b == 34u8
+            || b == 35u8
+            || b == 60u8
+            || b == 62u8
+            || b == 92u8
+            || b == 94u8
+            || b == 96u8
+            || b == 123u8
+            || b == 124u8
+            || b == 125u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn raw_find_authority_end(bs: [u8], start: u64) -> u64 {
+    let slash = std.bytes.find_byte(bs, start, bs.len, 47u8)
+    let qmark = std.bytes.find_byte(bs, start, bs.len, 63u8)
+    std.num.min(slash, qmark)
+}
+
+/// 校验 RawRequest URL：
+/// - 要求 HTTPS（`https://<有效主机>[:PORT][/path][?query]`），禁止 authority 中的 userinfo（`@`）；
+/// - 仅额外允许本机回环明文 `http://127.0.0.1:PORT[/path][?query]`；
+/// - 允许路径与查询串（如 Gemini `?key=...`），禁止 fragment（`#`）、空白、控制字符与反斜杠；
+/// - 错误文案绝不回显原始 URL（防止泄露查询串凭据）。
+pub fn validate_raw_url(raw: str) -> RawUrlTarget fails { TransportError } {
+    let bs: [u8] = raw
+    let n: u64 = bs.len
+    if n == 0u64 {
+        fail TransportError.InvalidHeader { detail: "URL must not be empty" }
+    }
+    let k: u64 = 0u64
+    while k < n {
+        let b = bs[k]
+        if b <= 32u8 || b >= 127u8 || b == 35u8 || b == 92u8 {
+            fail TransportError.InvalidHeader {
+                detail: "URL must not contain whitespace, fragment, control bytes, or backslashes",
+            }
+        }
+        k += 1u64
+    }
+
+    if raw.starts_with("http://") {
+        let prefix = "http://127.0.0.1:"
+        if !raw.starts_with(prefix) {
+            fail TransportError.InvalidHeader {
+                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT; use https:// for other hosts",
+            }
+        }
+        let p0: u64 = prefix.len()
+        let auth_end = raw_find_authority_end(bs, p0)
+        let port_slice = bs[p0..auth_end]
+        if raw_parse_port(port_slice).is_none() {
+            fail TransportError.InvalidHeader {
+                detail: "URL must specify a valid port in http://127.0.0.1:PORT",
+            }
+        }
+        if auth_end < n && !raw_is_valid_path_query(bs[auth_end..n]) {
+            fail TransportError.InvalidHeader { detail: "URL contains invalid path or query characters" }
+        }
+        return RawUrlTarget { url: raw.clone(), is_https: false }
+    }
+
+    if raw.starts_with("https://") {
+        let auth_start: u64 = 8u64
+        let auth_end = raw_find_authority_end(bs, auth_start)
+        let auth = bs[auth_start..auth_end]
+        if !raw_is_valid_https_authority(auth) {
+            fail TransportError.InvalidHeader {
+                detail: "https:// URL must have a valid host and optional :PORT without credentials",
+            }
+        }
+        if auth_end < n && !raw_is_valid_path_query(bs[auth_end..n]) {
+            fail TransportError.InvalidHeader { detail: "URL contains invalid path or query characters" }
+        }
+        return RawUrlTarget { url: raw.clone(), is_https: true }
+    }
+
+    fail TransportError.InvalidHeader {
+        detail: "URL must use https:// or local http://127.0.0.1:PORT",
+    }
+}
+
+priv fn is_header_token_byte(b: u8) -> bool {
+    if (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8) {
+        return true
+    }
+    b == 33u8
+        || b == 35u8
+        || b == 36u8
+        || b == 37u8
+        || b == 38u8
+        || b == 39u8
+        || b == 42u8
+        || b == 43u8
+        || b == 45u8
+        || b == 46u8
+        || b == 94u8
+        || b == 95u8
+        || b == 96u8
+        || b == 124u8
+        || b == 126u8
+}
+
+priv fn is_valid_header_value_bytes(bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if (b < 32u8 && b != 9u8) || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ab.len {
+        let x = ab[i]
+        let y = bb[i]
+        let xl = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// 解析 CRLF 结尾的多行请求头（每行 `Name: value\r\n`）。
+/// 严格拒绝 NUL、裸 CR、裸 LF、空行、非法头名与控制字符；错误文案不泄露任何头值。
+pub fn parse_crlf_headers(raw: str) -> Vec<HttpHeader> fails { TransportError } {
+    let out: Vec<HttpHeader> = []
+    let bs: [u8] = raw
+    let n: u64 = bs.len
+    if n == 0u64 {
+        return out
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_end: u64 = pos
+        let saw_crlf: bool = false
+        while line_end < n {
+            let b = bs[line_end]
+            if b == 0u8 {
+                fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+            }
+            if b == 10u8 {
+                // 裸 LF（前面没有 CR）
+                fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+            }
+            if b == 13u8 {
+                if line_end + 1u64 >= n || bs[line_end + 1u64] != 10u8 {
+                    // 裸 CR（后面不是 LF）
+                    fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+                }
+                saw_crlf = true
+                break
+            }
+            line_end += 1u64
+        }
+        let line = bs[pos..line_end]
+        if line.len == 0u64 {
+            // 拒绝空行（防止 header injection）
+            fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len, 58u8)
+        if colon == 0u64 || colon >= line.len {
+            fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+        }
+        let name_bs = line[0u64..colon]
+        let ni: u64 = 0u64
+        while ni < name_bs.len {
+            if !is_header_token_byte(name_bs[ni]) {
+                fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+            }
+            ni += 1u64
+        }
+        let val_start: u64 = colon + 1u64
+        let val_end: u64 = line.len
+        while val_start < val_end && (line[val_start] == 32u8 || line[val_start] == 9u8) {
+            val_start += 1u64
+        }
+        while val_end > val_start && (line[val_end - 1u64] == 32u8 || line[val_end - 1u64] == 9u8) {
+            val_end -= 1u64
+        }
+        let val_bs = line[val_start..val_end]
+        if !is_valid_header_value_bytes(val_bs) {
+            fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+        }
+        let name_str: str = try {
+            std.text.from_utf8_slice(name_bs)?
+        } catch {
+            std.Malformed { .. } => fail TransportError.InvalidHeader { detail: "invalid HTTP header" },
+        }
+        let val_str: str = try {
+            std.text.from_utf8_slice(val_bs)?
+        } catch {
+            std.Malformed { .. } => fail TransportError.InvalidHeader { detail: "invalid HTTP header" },
+        }
+        out.push(HttpHeader { name: name_str, value: val_str })
+        if saw_crlf {
+            pos = line_end + 2u64
+        } else {
+            pos = n
+        }
+    }
+    out
+}
+
+priv fn is_valid_bearer_token(token: str) -> bool {
+    let bs: [u8] = token
+    if bs.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn upsert_header(mut list: Vec<HttpHeader>, name: str, value: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if ascii_eq_ci(list[i].name, name) {
+            list[i] = HttpHeader { name: name.clone(), value: value.clone() }
+            return
+        }
+        i += 1u64
+    }
+    list.push(HttpHeader { name: name.clone(), value: value.clone() })
+}
+
+/// 组装 ChatCall 的完整 CRLF 请求头块（默认头 + extra_headers 覆盖/追加），
+/// 供 slim libcurl/WinHTTP 通道使用；调用方使用后应 zeroize。
+pub fn build_chat_headers_crlf(
+    api_key: str,
+    user_agent: str,
+    extra_headers: str,
+) -> std.bytes.Bytes fails { TransportError } {
+    if !is_valid_bearer_token(api_key) {
+        fail TransportError.InvalidHeader { detail: "invalid HTTP header (check api_key)" }
+    }
+    let ua_bs: [u8] = user_agent
+    if !is_valid_header_value_bytes(ua_bs) {
+        fail TransportError.InvalidHeader { detail: "invalid HTTP header" }
+    }
+    let extras = parse_crlf_headers(extra_headers)?
+
+    let merged: Vec<HttpHeader> = []
+    merged.push(HttpHeader { name: "Content-Type", value: "application/json" })
+    merged.push(HttpHeader { name: "Accept", value: "text/event-stream" })
+    let auth_val = std.text.with_capacity(7u64 + api_key.len())
+    auth_val.push("Bearer ")
+    auth_val.push(api_key)
+    merged.push(HttpHeader { name: "Authorization", value: auth_val })
+    let ua_val = if user_agent.len() > 0u64 { user_agent.clone() } else { "brain/blood-0.0.30-slim" }
+    merged.push(HttpHeader { name: "User-Agent", value: ua_val })
+
+    for h in extras {
+        upsert_header(mut merged, h.name, h.value)
+    }
+
+    let out = std.bytes.Bytes.new()
+    for h in merged {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out
+}
+
+/// 脱敏 URL 用于错误输出：移除 userinfo（`@` 前段）、`?query` 与 `#fragment`。
+pub fn redact_url_for_error(url: str) -> str {
+    let bs: [u8] = url
+    let n: u64 = bs.len
+    let cut_q = std.bytes.find_byte(bs, 0u64, n, 63u8)
+    let cut_h = std.bytes.find_byte(bs, 0u64, n, 35u8)
+    let end = std.num.min(cut_q, cut_h)
+    let prefix = url[0u64..end]
+    let scheme_len: u64 = if prefix.starts_with("https://") {
+        8u64
+    } else if prefix.starts_with("http://") {
+        7u64
+    } else {
+        return prefix.clone()
+    }
+    let pbs: [u8] = prefix
+    let slash = std.bytes.find_byte(pbs, scheme_len, pbs.len, 47u8)
+    let at = std.bytes.find_byte(pbs, scheme_len, slash, 64u8)
+    if at < slash {
+        let out = std.text.with_capacity(pbs.len)
+        out.push(prefix[0u64..scheme_len])
+        out.push(prefix[at + 1u64..pbs.len])
+        return out
+    }
+    prefix.clone()
+}
+
+priv fn is_token_delim(b: u8) -> bool {
+    b <= 32u8 || b == 34u8 || b == 39u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 60u8 || b == 62u8 || b == 93u8
+}
+
+priv fn starts_with_ci_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len > bs.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len {
+        let x = bs[pos + i]
+        let y = pat[i]
+        let xl = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// 脱敏传输层错误文本，防止查询串凭据（`?key=...`）、`Bearer <token>` 或 `x-goog-api-key` 泄漏。
+pub fn sanitize_error_detail(raw: str) -> str {
+    let bs: [u8] = raw
+    let n: u64 = bs.len
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 63u8 {
+            out.push_str("?[REDACTED]")
+            i += 1u64
+            while i < n && !is_token_delim(bs[i]) {
+                i += 1u64
+            }
+        } else if starts_with_ci_at(bs, i, "bearer ") {
+            out.push_str("Bearer [REDACTED]")
+            i += 7u64
+            while i < n && (bs[i] == 32u8 || bs[i] == 9u8) {
+                i += 1u64
+            }
+            while i < n && !is_token_delim(bs[i]) {
+                i += 1u64
+            }
+        } else if starts_with_ci_at(bs, i, "x-goog-api-key:") {
+            out.push_str("x-goog-api-key: [REDACTED]")
+            i += 15u64
+            while i < n && (bs[i] == 32u8 || bs[i] == 9u8) {
+                i += 1u64
+            }
+            while i < n && !is_token_delim(bs[i]) {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
 }
 
 // 将 TransportError 转为可读诊断文案（供 stderr 与 --json error.message 使用）。

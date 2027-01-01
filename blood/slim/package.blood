@@ -7,7 +7,10 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "brain_curl_cancel",
             "brain_curl_open",
+            "brain_curl_open_raw",
+            "brain_curl_get_location",
             "brain_curl_read",
             "brain_curl_close",
         ]

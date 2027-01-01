@@ -1,0 +1,15 @@
+namespace brain
+
+// 与 Go 版 internal/i18n 的优先级一致，时区仅用于没有 locale 的环境。
+pub fn cli_chinese() -> bool needs { std.sys.Env, std.sys.Clock } {
+    for name in ["BRAIN_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var_non_empty(name) is .Some(v) {
+            return std.text.ascii_lower_str(v).starts_with("zh")
+        }
+    }
+    try {
+        std.sys.Clock.zone_offset(std.sys.Clock.wall())? == 28800i64
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

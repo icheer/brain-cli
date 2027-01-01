@@ -1,6 +1,6 @@
 # Blood 首轮迁移验证记录
 
-> 本文记录提交 `7e7d330` 时的初始结果。后续已补齐精简版交叉工具链、配置和故障转移，最新实测见[体积与依赖](size.md)。
+> 本文记录提交 `7e7d330` 时的初始结果。后续已接入[十个命令](../README.md)和六平台交叉构建，最新实测见[体积与依赖](size.md)。
 
 2027-01-01，在 Debian 12 x86-64 上对照 Brain v0.13.9 后的提交 `347d59a` 和 [anomalyco/blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)。以下是实验分支的决策依据。Go 主线的发布规范仍以 [DESIGN](../../DESIGN.md) 和 [CUJ](../../CUJ.md) 为准。
 

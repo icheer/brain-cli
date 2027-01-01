@@ -71,7 +71,7 @@ mkdir -p "$BLOOD_DIR/bin"
 (
     cd "$STAGE"
     "$BLOODW" check --all-errors --frozen
-    "$BLOODW" build --release --opt z --lto thin --frozen -o "$OUT"
+    "$BLOODW" build --release --opt z --lto full --frozen -o "$OUT"
 )
 
 if command -v strip >/dev/null 2>&1; then

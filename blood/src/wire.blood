@@ -1,6 +1,7 @@
 namespace brain
 
-// Token 用量统计（对应 Go 版 gateway.Usage）。
+// OpenAI Chat Completions 请求与 ask / compare / council 输出的 RFC 8259 JSON 编码层。
+
 @derive(std.Eq, Copy)
 pub struct Usage {
     pub prompt_tokens: i64,
@@ -8,20 +9,93 @@ pub struct Usage {
     pub total_tokens: i64,
 }
 
-// --json 单行输出负载结构，避免调用方传多个相邻 str 参数错位。
 @derive(std.Eq)
 pub struct AskJsonPayload {
     pub content: str = "",
     pub thinking: str = "",
     pub model: str = "",
     pub requested_model: str = "",
+    pub reasoning_effort: str = "",
+    pub max_output_tokens: i64 = 0i64,
     pub usage: Option<Usage> = .None,
     pub latency_ms: u64 = 0u64,
     pub finish_reason: str = "",
     pub error: Option<ErrorInfo> = .None,
 }
 
-// 使用标准库 RFC 8259 转义函数序列化 error 对象，精确控制 omitempty 字段。
+@derive(std.Eq)
+pub struct CompareJsonLeg {
+    pub model: str,
+    pub ok: bool,
+    pub content: str = "",
+    pub thinking: str = "",
+    pub usage: Option<Usage> = .None,
+    pub latency_ms: u64 = 0u64,
+    pub finish_reason: str = "",
+    pub error: Option<ErrorInfo> = .None,
+}
+
+@derive(std.Eq)
+pub struct CouncilJsonSpeech {
+    pub round: i64,
+    pub speaker: str,
+    pub ok: bool,
+    pub content: str = "",
+    pub thinking: str = "",
+    pub usage: Option<Usage> = .None,
+    pub latency_ms: u64 = 0u64,
+    pub finish_reason: str = "",
+    pub error: Option<ErrorInfo> = .None,
+}
+
+@derive(std.Eq)
+pub struct CouncilJsonPayload {
+    pub status: str,
+    pub models: Vec<str>,
+    pub rounds: i64,
+    pub order: str,
+    pub rounds_completed: i64,
+    pub usage: Option<Usage>,
+    pub transcript: Vec<CouncilJsonSpeech>,
+    pub error: Option<ErrorInfo>,
+}
+
+@derive(std.Eq)
+pub struct DryRunOptions {
+    pub reasoning_effort: str = "",
+    pub max_output_tokens: i64 = 0i64,
+    pub extra_body: Vec<ExtraBodyEntry> = [],
+    pub extra_headers: Vec<ExtraHeaderEntry> = [],
+    pub text_bytes: u64 = 0u64,
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, items[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn push_usage_opt(mut out: std.bytes.Bytes, usage: Option<Usage>) {
+    if usage is .Some(u) {
+        out.push_str("{\"prompt_tokens\":")
+        out.push_i64(u.prompt_tokens)
+        out.push_str(",\"completion_tokens\":")
+        out.push_i64(u.completion_tokens)
+        out.push_str(",\"total_tokens\":")
+        out.push_i64(u.total_tokens)
+        out.push_byte(125u8)
+    } else {
+        out.push_str("null")
+    }
+}
+
 priv fn push_json_error(mut out: std.bytes.Bytes, e: ErrorInfo) {
     out.push_str("{\"code\":")
     out.push_u64(e.code.to_u64())
@@ -40,54 +114,227 @@ priv fn push_json_error(mut out: std.bytes.Bytes, e: ErrorInfo) {
         out.push_u64(e.upstream_status)
     }
     if e.attempted_models.len() > 0u64 {
-        out.push_str(",\"attempted_models\":[")
-        let i: u64 = 0u64
-        while i < e.attempted_models.len() {
-            if i > 0u64 {
-                out.push_byte(44u8)
-            }
-            std.json.push_str(mut out, e.attempted_models[i])
-            i += 1u64
-        }
-        out.push_byte(93u8)
+        out.push_str(",\"attempted_models\":")
+        push_str_array(mut out, e.attempted_models.view_of())
     }
     out.push_byte(125u8)
 }
 
-// 序列化 OpenAI Chat Completions 流式请求体（固定 stream=true + include_usage=true）。
-pub fn encode_chat_request(model: str, prompt: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(prompt.len() + model.len() + 128u64)
-    out.push_str("{\"model\":")
-    std.json.push_str(mut out, model)
-    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
-    std.json.push_str(mut out, prompt)
-    out.push_str("}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
-    out.to_str() ?? ""
-}
-
-// 序列化 --dry-run 单行 JSON（输出展开后的完整别名链 chain，零网络请求）。
-pub fn encode_dry_run(requested_model: str, chain: [str], prompt: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(prompt.len() + requested_model.len() + 128u64)
-    out.push_str("{\"requested_model\":")
-    std.json.push_str(mut out, requested_model)
-    out.push_str(",\"chain\":[")
+priv fn push_messages_json(mut out: std.bytes.Bytes, msgs: [Message]) {
+    out.push_byte(91u8)
     let i: u64 = 0u64
-    while i < chain.len {
+    while i < msgs.len {
         if i > 0u64 {
             out.push_byte(44u8)
         }
-        std.json.push_str(mut out, chain[i])
+        match msgs[i] {
+            Message.System { content } => {
+                out.push_str("{\"role\":\"system\",\"content\":")
+                std.json.push_str(mut out, content)
+                out.push_byte(125u8)
+            },
+            Message.User { parts } => {
+                out.push_str("{\"role\":\"user\",\"content\":[")
+                let j: u64 = 0u64
+                while j < parts.len() {
+                    if j > 0u64 {
+                        out.push_byte(44u8)
+                    }
+                    match parts[j] {
+                        ContentPart.Text { text } => {
+                            out.push_str("{\"type\":\"text\",\"text\":")
+                            std.json.push_str(mut out, text)
+                            out.push_byte(125u8)
+                        },
+                        ContentPart.ImageUrl { url } => {
+                            out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                            std.json.push_str(mut out, url)
+                            out.push_str("}}")
+                        },
+                    }
+                    j += 1u64
+                }
+                out.push_str("]}")
+            },
+        }
         i += 1u64
     }
-    out.push_str("],\"text_bytes\":")
-    out.push_u64(prompt.len())
-    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
-    std.json.push_str(mut out, prompt)
-    out.push_str("}]}]}")
+    out.push_byte(93u8)
+}
+
+priv fn push_extra_body_object(mut out: std.bytes.Bytes, entries: [ExtraBodyEntry]) {
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < entries.len {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, entries[i].key)
+        out.push_byte(58u8)
+        out.push_str(entries[i].raw_json)
+        i += 1u64
+    }
+    out.push_byte(125u8)
+}
+
+priv fn push_extra_headers_object(mut out: std.bytes.Bytes, entries: [ExtraHeaderEntry]) {
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < entries.len {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, entries[i].name)
+        out.push_byte(58u8)
+        std.json.push_str(mut out, entries[i].value)
+        i += 1u64
+    }
+    out.push_byte(125u8)
+}
+
+priv fn push_dry_run_extras(mut out: std.bytes.Bytes, opts: DryRunOptions) {
+    if opts.reasoning_effort.len() > 0u64 {
+        out.push_str(",\"reasoning_effort\":")
+        std.json.push_str(mut out, opts.reasoning_effort)
+    }
+    if opts.max_output_tokens > 0i64 {
+        out.push_str(",\"max_output_tokens\":")
+        out.push_i64(opts.max_output_tokens)
+    }
+    if opts.extra_body.len() > 0u64 {
+        out.push_str(",\"extra_body\":")
+        push_extra_body_object(mut out, opts.extra_body.view_of())
+    }
+    if opts.extra_headers.len() > 0u64 {
+        out.push_str(",\"extra_headers\":")
+        push_extra_headers_object(mut out, opts.extra_headers.view_of())
+    }
+    out.push_str(",\"text_bytes\":")
+    out.push_u64(opts.text_bytes)
+}
+
+// 兼容旧单文本请求体编码（供传输层在 request_body 为空时兜底）。
+pub fn encode_chat_request(model: str, prompt: str) -> str {
+    let msgs: Vec<Message> = [Message.User { parts: [ContentPart.Text { text: prompt.clone() }] }]
+    encode_chat_request_full(model, msgs.view_of(), "", 0i64, [])
+}
+
+// 完整 OpenAI Chat Completions 流式请求体：支持 system/多模态 messages、
+// reasoning_effort、max_tokens 及顶层合并 extra_body。
+pub fn encode_chat_request_full(
+    model: str,
+    messages: [Message],
+    reasoning_effort: str,
+    max_tokens: i64,
+    extra_body: [ExtraBodyEntry],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"messages\":")
+    push_messages_json(mut out, messages)
+    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    if reasoning_effort.len() > 0u64 {
+        out.push_str(",\"reasoning_effort\":")
+        std.json.push_str(mut out, reasoning_effort)
+    }
+    if max_tokens > 0i64 {
+        out.push_str(",\"max_tokens\":")
+        out.push_i64(max_tokens)
+    }
+    for e in extra_body {
+        // 快车道若已输出同名字段则跳过，防止重复键
+        if e.key == "reasoning_effort" && reasoning_effort.len() > 0u64 {
+            continue
+        }
+        if e.key == "max_tokens" && max_tokens > 0i64 {
+            continue
+        }
+        out.push_byte(44u8)
+        std.json.push_str(mut out, e.key)
+        out.push_byte(58u8)
+        out.push_str(e.raw_json)
+    }
+    out.push_byte(125u8)
     out.to_str() ?? ""
 }
 
-// 序列化早期互斥标志错误的 --json 精简外壳（对齐 Go 版 runAsk 前置 defer 输出）。
+// 兼容旧签名的 ask --dry-run 编码。
+pub fn encode_dry_run(requested_model: str, chain: [str], prompt: str) -> str {
+    let msgs: Vec<Message> = [Message.User { parts: [ContentPart.Text { text: prompt.clone() }] }]
+    encode_ask_dry_run(requested_model, chain, DryRunOptions { text_bytes: prompt.len() }, msgs.view_of())
+}
+
+// 完整 ask --dry-run 单行 JSON（与 Go 版 dryRunOut 字段逐项一致）。
+pub fn encode_ask_dry_run(
+    requested_model: str,
+    chain: [str],
+    opts: DryRunOptions,
+    messages: [Message],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"requested_model\":")
+    std.json.push_str(mut out, requested_model)
+    out.push_str(",\"chain\":")
+    push_str_array(mut out, chain)
+    push_dry_run_extras(mut out, opts)
+    out.push_str(",\"messages\":")
+    push_messages_json(mut out, messages)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+// compare --dry-run 单行 JSON（与 Go 版 compareDryRunOut 一致）。
+pub fn encode_compare_dry_run(
+    models: [str],
+    opts: DryRunOptions,
+    messages: [Message],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"models\":")
+    push_str_array(mut out, models)
+    push_dry_run_extras(mut out, opts)
+    out.push_str(",\"messages\":")
+    push_messages_json(mut out, messages)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+// council --dry-run 单行 JSON（与 Go 版 councilDryRunOut 一致）。
+pub fn encode_council_dry_run(
+    models: [str],
+    rounds: i64,
+    order: str,
+    opts: DryRunOptions,
+    system_rules: str,
+    schedule: [Vec<str>],
+    messages: [Message],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"models\":")
+    push_str_array(mut out, models)
+    out.push_str(",\"rounds\":")
+    out.push_i64(rounds)
+    out.push_str(",\"order\":")
+    std.json.push_str(mut out, order)
+    push_dry_run_extras(mut out, opts)
+    out.push_str(",\"system\":")
+    std.json.push_str(mut out, system_rules)
+    out.push_str(",\"schedule\":[")
+    let i: u64 = 0u64
+    while i < schedule.len {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_str_array(mut out, schedule[i].view_of())
+        i += 1u64
+    }
+    out.push_str("],\"messages\":")
+    push_messages_json(mut out, messages)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
 pub fn encode_early_error_json(e: ErrorInfo) -> str {
     let out = std.bytes.Bytes.with_capacity(128u64)
     out.push_str("{\"error\":")
@@ -96,7 +343,6 @@ pub fn encode_early_error_json(e: ErrorInfo) -> str {
     out.to_str() ?? ""
 }
 
-// 序列化完整 --json 单对象（成败恒定一个对象，thinking 仅非空时输出，usage/error 恒定存在）。
 pub fn encode_ask_json(p: AskJsonPayload) -> str {
     let out = std.bytes.Bytes.with_capacity(p.content.len() + p.thinking.len() + 256u64)
     out.push_str("{\"content\":")
@@ -109,18 +355,16 @@ pub fn encode_ask_json(p: AskJsonPayload) -> str {
     std.json.push_str(mut out, p.model)
     out.push_str(",\"requested_model\":")
     std.json.push_str(mut out, p.requested_model)
-    out.push_str(",\"usage\":")
-    if p.usage is .Some(u) {
-        out.push_str("{\"prompt_tokens\":")
-        out.push_i64(u.prompt_tokens)
-        out.push_str(",\"completion_tokens\":")
-        out.push_i64(u.completion_tokens)
-        out.push_str(",\"total_tokens\":")
-        out.push_i64(u.total_tokens)
-        out.push_byte(125u8)
-    } else {
-        out.push_str("null")
+    if p.reasoning_effort.len() > 0u64 {
+        out.push_str(",\"reasoning_effort\":")
+        std.json.push_str(mut out, p.reasoning_effort)
     }
+    if p.max_output_tokens > 0i64 {
+        out.push_str(",\"max_output_tokens\":")
+        out.push_i64(p.max_output_tokens)
+    }
+    out.push_str(",\"usage\":")
+    push_usage_opt(mut out, p.usage)
     out.push_str(",\"latency_ms\":")
     out.push_u64(p.latency_ms)
     out.push_str(",\"finish_reason\":")
@@ -135,7 +379,128 @@ pub fn encode_ask_json(p: AskJsonPayload) -> str {
     out.to_str() ?? ""
 }
 
-// 按 UTF-8 字符边界截断字符串，绝不切碎多字节汉字或 emoji。
+pub fn encode_compare_json(responses: [CompareJsonLeg], err: Option<ErrorInfo>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"responses\":")
+    if responses.len == 0u64 {
+        out.push_str("null")
+    } else {
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < responses.len {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            let r = responses[i]
+            out.push_str("{\"model\":")
+            std.json.push_str(mut out, r.model)
+            out.push_str(",\"ok\":")
+            out.push_str(if r.ok { "true" } else { "false" })
+            if r.content.len() > 0u64 {
+                out.push_str(",\"content\":")
+                std.json.push_str(mut out, r.content)
+            }
+            if r.thinking.len() > 0u64 {
+                out.push_str(",\"thinking\":")
+                std.json.push_str(mut out, r.thinking)
+            }
+            out.push_str(",\"usage\":")
+            push_usage_opt(mut out, r.usage)
+            out.push_str(",\"latency_ms\":")
+            out.push_u64(r.latency_ms)
+            if r.finish_reason.len() > 0u64 {
+                out.push_str(",\"finish_reason\":")
+                std.json.push_str(mut out, r.finish_reason)
+            }
+            if r.error is .Some(re) {
+                out.push_str(",\"error\":")
+                push_json_error(mut out, re)
+            }
+            out.push_byte(125u8)
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str(",\"error\":")
+    if err is .Some(e) {
+        push_json_error(mut out, e)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+pub fn encode_council_json(p: CouncilJsonPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"status\":")
+    std.json.push_str(mut out, p.status)
+    out.push_str(",\"models\":")
+    if p.models.len() == 0u64 {
+        out.push_str("null")
+    } else {
+        push_str_array(mut out, p.models.view_of())
+    }
+    out.push_str(",\"rounds\":")
+    out.push_i64(p.rounds)
+    out.push_str(",\"order\":")
+    std.json.push_str(mut out, p.order)
+    out.push_str(",\"rounds_completed\":")
+    out.push_i64(p.rounds_completed)
+    out.push_str(",\"usage\":")
+    push_usage_opt(mut out, p.usage)
+    out.push_str(",\"transcript\":")
+    if p.transcript.len() == 0u64 {
+        out.push_str("null")
+    } else {
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < p.transcript.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            let sp = p.transcript[i]
+            out.push_str("{\"round\":")
+            out.push_i64(sp.round)
+            out.push_str(",\"speaker\":")
+            std.json.push_str(mut out, sp.speaker)
+            out.push_str(",\"ok\":")
+            out.push_str(if sp.ok { "true" } else { "false" })
+            if sp.content.len() > 0u64 {
+                out.push_str(",\"content\":")
+                std.json.push_str(mut out, sp.content)
+            }
+            if sp.thinking.len() > 0u64 {
+                out.push_str(",\"thinking\":")
+                std.json.push_str(mut out, sp.thinking)
+            }
+            out.push_str(",\"usage\":")
+            push_usage_opt(mut out, sp.usage)
+            out.push_str(",\"latency_ms\":")
+            out.push_u64(sp.latency_ms)
+            if sp.finish_reason.len() > 0u64 {
+                out.push_str(",\"finish_reason\":")
+                std.json.push_str(mut out, sp.finish_reason)
+            }
+            if sp.error is .Some(se) {
+                out.push_str(",\"error\":")
+                push_json_error(mut out, se)
+            }
+            out.push_byte(125u8)
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str(",\"error\":")
+    if p.error is .Some(e) {
+        push_json_error(mut out, e)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
 pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
     if max_bytes == 0u64 {
         return ""
@@ -149,13 +514,11 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
     out
 }
 
-// 折叠换行为空格并按 UTF-8 边界截断，供单行日志和错误片段使用。
 pub fn one_line(s: str, max_bytes: u64) -> str {
     let folded = s.trim().replace("\r\n", " ").replace("\n", " ")
     truncate_utf8(folded, max_bytes)
 }
 
-// 保证正文以恰好一个换行符结尾（对齐 DESIGN.md 3.2 stdout 换行约定）。
 pub fn ensure_single_newline(s: str) -> str {
     let bs: [u8] = s
     let end: u64 = bs.len

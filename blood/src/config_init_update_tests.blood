@@ -1,0 +1,572 @@
+namespace brain
+
+// config / init / update 单元测试：
+// 全部限定于 MemFs 或临时目录、假凭据与模拟安装器/StubRawTransport；
+// 绝不触网、绝不读取 .env 或用户真实配置、绝不执行真实安装。
+
+priv struct StubRawReply {
+    status: u64,
+    body: str,
+    err: Option<TransportError> = .None,
+}
+
+priv struct StubRawState {
+    replies: Vec<StubRawReply>,
+    pos: u64,
+    seen_urls: Vec<str>,
+    seen_methods: Vec<str>,
+    seen_headers: Vec<str>,
+}
+
+priv layer StubRawTransport(state: std.sync.Shared<std.sync.Mutex<StubRawState>>): RawTransport {
+    fn request(req: RawRequest) -> RawResult {
+        let rep_opt: Option<StubRawReply> = std.sync.Shared.with_mutex<StubRawState, Option<StubRawReply>>(
+            state,
+            { mut st =>
+                st.seen_urls.push(req.url.clone())
+                st.seen_methods.push(req.method.clone())
+                st.seen_headers.push(req.headers.clone())
+                if st.pos < st.replies.len() {
+                    let idx = st.pos
+                    st.pos += 1u64
+                    let r = st.replies[idx]
+                    .Some(StubRawReply {
+                        status: r.status,
+                        body: r.body.clone(),
+                        err: r.err.clone(),
+                    })
+                } else {
+                    .None
+                }
+            },
+        )
+        let .Some(rep) = rep_opt else {
+            return RawResult.Err {
+                err: TransportError.Network { detail: "unexpected RawTransport call" },
+            }
+        }
+        if rep.err is .Some(e) {
+            return RawResult.Err { err: e }
+        }
+        RawResult.Ok {
+            status: rep.status,
+            body: std.bytes.of_str(rep.body),
+        }
+    }
+}
+
+priv fn test_write_mode_file(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, mode)?
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn test_write_exec_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    test_write_mode_file(path, content, 0o755u32)?
+}
+
+test "config_yaml_roundtrip_all_fields_aliases_and_env_override" {
+    let cfg = default_config()
+    cfg.base_url = "https://gw.test.local/v1"
+    cfg.api_key = "sk-fake-1234567890"
+    cfg.default_model = "fast"
+    cfg.timeout_seconds = 180i64
+    cfg.max_input_bytes = 2097152i64
+    cfg.heartbeat_seconds = 20i64
+    cfg.retry_max = 3i64
+    cfg.models_cache_ttl_seconds = 3600i64
+    cfg.user_agent = "brain/custom:1 \"test\""
+    cfg.require_finish_reason = false
+    cfg.require_finish_reason_set = true
+    cfg.draw = DrawConfig {
+        model: "gemini-image-fake",
+        base_url: "https://draw.test.local/v1beta",
+        api_key: "sk-draw-fake-987654",
+        kind: "gemini",
+    }
+    cfg.decide = DecideConfig {
+        model: "jev-fake-1",
+        base_url: "https://decide.test.local/v1",
+        api_key: "sk-decide-fake-543210",
+    }
+    cfg.aliases.insert("fast", Alias { models: ["m-fast-1", "m-fast-2"], use_case: "快速问答: \"test\"" })
+    cfg.aliases.insert("coding", Alias { models: ["m-code-1"], use_case: "code review #1" })
+    sync_config_fields(mut cfg)
+
+    let yaml_text = serialize_config_yaml(cfg)
+    let parsed = parse_config_yaml(std.bytes.of_str(yaml_text).view_of())?
+    assert parsed.base_url == cfg.base_url
+    assert parsed.api_key == cfg.api_key
+    assert parsed.default_model == cfg.default_model
+    assert parsed.timeout_seconds == 180i64
+    assert parsed.max_input_bytes == 2097152i64
+    assert parsed.heartbeat_seconds == 20i64
+    assert parsed.retry_max == 3i64
+    assert parsed.models_cache_ttl_seconds == 3600i64
+    assert parsed.user_agent == "brain/custom:1 \"test\""
+    assert !parsed.require_finish_reason
+    assert parsed.require_finish_reason_set
+    assert parsed.draw.model == "gemini-image-fake"
+    assert parsed.draw_model == "gemini-image-fake"
+    assert parsed.draw.base_url == "https://draw.test.local/v1beta"
+    assert parsed.draw.api_key == "sk-draw-fake-987654"
+    assert parsed.draw.kind == "gemini"
+    assert parsed.draw_type == "gemini"
+    assert parsed.decide.model == "jev-fake-1"
+    assert parsed.decide_model == "jev-fake-1"
+    assert parsed.decide.base_url == "https://decide.test.local/v1"
+    assert parsed.decide.api_key == "sk-decide-fake-543210"
+    assert parsed.aliases.len() == 2u64
+    let .Some(fast_a) = parsed.aliases.get_view("fast") else {
+        assert false
+        return
+    }
+    assert fast_a.models.len() == 2u64
+    assert fast_a.models[0u64] == "m-fast-1"
+    assert fast_a.models[1u64] == "m-fast-2"
+    assert fast_a.use_case == "快速问答: \"test\""
+
+    // 环境变量覆盖 draw / decide / 顶层，且 load_config_file 不混入环境变量
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BRAIN_CONFIG", "/sandbox/cfg/config.yaml")
+        save_config(cfg)?
+        std.sys.Env.Test.set("BRAIN_API_KEY", "sk-env-ephemeral-key")
+        std.sys.Env.Test.set("BRAIN_DRAW_MODEL", "gpt-image-env")
+        std.sys.Env.Test.set("BRAIN_DRAW_TYPE", "openai")
+        std.sys.Env.Test.set("BRAIN_DECIDE_MODEL", "jev-env")
+
+        let file_only = load_config_file()?
+        assert file_only.cfg.api_key == "sk-fake-1234567890"
+        assert file_only.cfg.draw_model == "gemini-image-fake"
+        assert file_only.cfg.decide_model == "jev-fake-1"
+
+        let merged = load_config()?
+        assert merged.cfg.api_key == "sk-env-ephemeral-key"
+        assert merged.cfg.draw.model == "gpt-image-env"
+        assert merged.cfg.draw_model == "gpt-image-env"
+        assert merged.cfg.draw.kind == "openai"
+        assert merged.cfg.decide.model == "jev-env"
+        assert merged.cfg.decide_model == "jev-env"
+    }
+}
+
+test "config_cmd_path_get_set_list_and_secret_masking" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("BRAIN_LANG", "en")
+        std.sys.Env.Test.set("BRAIN_CONFIG", "/virt/brain/config.yaml")
+
+        // path
+        assert run_config_cmd(["path"]) == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "/virt/brain/config.yaml\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 预置别名与假凭据，验证 set 保留别名且绝不将环境变量密钥写盘、不向终端回显密钥
+        let seed = default_config()
+        seed.aliases.insert("fast", Alias { models: ["m-keep-1"], use_case: "keep" })
+        save_config(seed)?
+
+        std.sys.Env.Test.set("BRAIN_API_KEY", "sk-ephemeral-env-never-save")
+        assert run_config_cmd(["set", "base_url", "https://gw.test.local/v1"]) == EXIT_OK
+        assert run_config_cmd(["set", "api_key", "sk-file-secret-abcd1234"]) == EXIT_OK
+        assert run_config_cmd(["set", "draw.model", "gemini-img-fake"]) == EXIT_OK
+        assert run_config_cmd(["set", "draw.api_key", "sk-draw-secret-99998888"]) == EXIT_OK
+        assert run_config_cmd(["set", "draw.type", "GEMINI"]) == EXIT_OK
+        assert run_config_cmd(["set", "decide.model", "jev-fake"]) == EXIT_OK
+        assert run_config_cmd(["set", "decide.api_key", "short"]) == EXIT_OK
+        assert run_config_cmd(["set", "max_input_bytes", "524288"]) == EXIT_OK
+        assert run_config_cmd(["set", "heartbeat_seconds", "25"]) == EXIT_OK
+        assert run_config_cmd(["set", "retry_max", "0"]) == EXIT_OK
+        assert run_config_cmd(["set", "require_finish_reason", "false"]) == EXIT_OK
+
+        // stderr 不应泄露任何密钥原文
+        let set_err = std.sys.Stdio.Capture.stderr_text()?
+        assert !set_err.contains("sk-file-secret-abcd1234")
+        assert !set_err.contains("sk-draw-secret-99998888")
+        assert !set_err.contains("sk-ephemeral-env-never-save")
+
+        // 磁盘中保留原有 aliases，且磁盘 api_key 是 set 的值而非临时 env 值
+        let on_disk = load_config_file()?
+        assert on_disk.cfg.aliases.contains("fast")
+        assert on_disk.cfg.api_key == "sk-file-secret-abcd1234"
+        assert on_disk.cfg.draw.kind == "gemini"
+        assert on_disk.cfg.max_input_bytes == 524288i64
+        assert on_disk.cfg.heartbeat_seconds == 25i64
+        assert !on_disk.cfg.require_finish_reason
+
+        // get（api_key 原样输出，优先环境变量）
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_config_cmd(["get", "api_key"]) == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "sk-ephemeral-env-never-save\n"
+
+        // list（所有敏感键均打码，原文不外泄）
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_config_cmd(["list"]) == EXIT_OK
+        let list_out = std.sys.Stdio.Capture.stdout_text()?
+        assert list_out.contains("api_key = sk-****save\n")
+        assert list_out.contains("draw.api_key = sk-****8888\n")
+        assert list_out.contains("decide.api_key = ****\n")
+        assert list_out.contains("require_finish_reason = false\n")
+        assert list_out.contains("heartbeat_seconds = 25\n")
+        assert !list_out.contains("sk-ephemeral-env-never-save")
+        assert !list_out.contains("sk-draw-secret-99998888")
+        assert !list_out.contains("short")
+
+        // 校验非法参数与损坏文件自愈
+        assert run_config_cmd(["set", "timeout_seconds", "-1"]) == EXIT_USAGE
+        assert run_config_cmd(["set", "max_input_bytes", "0"]) == EXIT_USAGE
+        assert run_config_cmd(["set", "draw.type", "invalid"]) == EXIT_USAGE
+        assert run_config_cmd(["set", "require_finish_reason", "maybe"]) == EXIT_USAGE
+        assert run_config_cmd(["get", "no_such_key"]) == EXIT_USAGE
+
+        std.sys.write_text("/virt/brain/config.yaml", "aliases: [\n")?
+        assert run_config_cmd(["set", "default_model", "recovered"]) == EXIT_OK
+        let rec = load_config_file()?
+        assert rec.cfg.default_model == "recovered"
+    }
+}
+
+test "config_real_0600_atomic_and_edit_command" {
+    // 验证 split_command_args 对齐 Go TestSplitCommandArgs
+    let a1 = cfg_split_command_args("code --wait")?
+    assert a1.len() == 2u64 && a1[0u64] == "code" && a1[1u64] == "--wait"
+    let a2 = cfg_split_command_args("vim -u NONE -c \"set binary\"")?
+    assert a2.len() == 5u64 && a2[4u64] == "set binary"
+    let a3 = cfg_split_command_args("'/Applications/Visual Studio Code.app/bin/code' --wait")?
+    assert a3.len() == 2u64 && a3[0u64] == "/Applications/Visual Studio Code.app/bin/code"
+    let a4 = cfg_split_command_args("\"C:\\Program Files\\Editor\\ed.exe\" --flag")?
+    assert a4.len() == 2u64 && a4[0u64] == "C:\\Program Files\\Editor\\ed.exe"
+    let a5 = cfg_split_command_args("vim -c \"echo \\\"ok\\\"\"")?
+    assert a5.len() == 3u64 && a5[2u64] == "echo \"ok\""
+    let unclosed_failed: bool = try {
+        let _ = cfg_split_command_args("vim \"unclosed")?
+        false
+    } catch {
+        ConfigCmdError { .. } => true,
+    }
+    assert unclosed_failed
+
+    // 在独立临时目录验证真实 0600 权限、原子替换（无残留临时文件）与 config edit 编辑器启动
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let pid = std.sys.Process.pid()
+        let stamp = std.sys.Clock.now()
+        let tmp_dir = "/tmp/brain-blood-cfg-test-$pid-$stamp"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        defer {
+            let _ = try {
+                std.sys.Fs.remove_tree(tmp_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+
+        let cfg_dir = std.path.join(tmp_dir, "priv_cfg")
+        let cfg_path = std.path.join(cfg_dir, "config.yaml")
+        std.sys.Env.Test.set("BRAIN_LANG", "en")
+        std.sys.Env.Test.set("BRAIN_CONFIG", cfg_path)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+
+        // 先放一个宽松 0644 文件，再 save_config 验证权限收紧到 0600 且无临时文件残留
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        test_write_mode_file(cfg_path, "base_url: old\n", 0o644u32)?
+
+        let c = default_config()
+        c.base_url = "https://gw.test.local/v1"
+        c.api_key = "sk-fake-perm-test-0001"
+        save_config(c)?
+
+        if std.os.target() != std.os.Os.Windows {
+            let st = std.sys.Fs.stat(cfg_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+        let entries = std.sys.Fs.list(cfg_dir)?
+        assert entries.len() == 1u64
+
+        // 测试 config edit：1) VISUAL 带参数，且 config.yaml 不存在时先自动生成 0600 默认模板
+        let edit_cfg = std.path.join(tmp_dir, "edit_case/config.yaml")
+        std.sys.Env.Test.set("BRAIN_CONFIG", edit_cfg)
+        let ed_script = std.path.join(tmp_dir, "editor.sh")
+        test_write_exec_file(
+            ed_script,
+            "#!/bin/sh\nif [ \"$$1\" != \"--append-tag\" ]; then exit 2; fi\necho \"# edited-with-flag\" >> \"$$2\"\n",
+        )?
+        std.sys.Env.Test.set("VISUAL", "$ed_script --append-tag")
+        std.sys.Env.Test.set("EDITOR", "")
+
+        assert run_config_cmd(["edit"]) == EXIT_OK
+        let edited_text = std.sys.Fs.read_text(edit_cfg)?
+        assert edited_text.contains("base_url:")
+        assert edited_text.contains("# edited-with-flag")
+
+        // 测试 config edit：2) EDITOR 路径自身含空格（未加引号），命中 which 快路径
+        let spaced_dir = std.path.join(tmp_dir, "dir with spaces")
+        std.sys.Fs.make_dir_all(spaced_dir)?
+        let spaced_ed = std.path.join(spaced_dir, "my editor")
+        test_write_exec_file(spaced_ed, "#!/bin/sh\necho \"# edited-from-spaced\" >> \"$$1\"\n")?
+        std.sys.Env.Test.set("VISUAL", "")
+        std.sys.Env.Test.set("EDITOR", spaced_ed)
+
+        assert run_config_cmd(["edit"]) == EXIT_OK
+        let edited_text2 = std.sys.Fs.read_text(edit_cfg)?
+        assert edited_text2.contains("# edited-from-spaced")
+    }
+}
+
+test "init_cmd_wizard_env_fallback_overwrite_preserve_and_models" {
+    // pick_models 支持中文标点、序号、字面 ID 与保序去重
+    let picked = init_pick_models("1，3、custom-m, 1", ["alpha-1", "beta-2", "gamma-3"])
+    assert picked.len() == 3u64
+    assert picked[0u64] == "alpha-1"
+    assert picked[1u64] == "gamma-3"
+    assert picked[2u64] == "custom-m"
+
+    let st = std.sync.Shared.new_mutex<StubRawState>(StubRawState {
+        replies: [
+            StubRawReply {
+                status: 200u64,
+                body: "{\"data\":[{\"id\":\"gamma-3\"},{\"id\":\"alpha-1\"},{\"id\":\"beta-2\"}]}",
+            },
+        ],
+        pos: 0u64,
+        seen_urls: [],
+        seen_methods: [],
+        seen_headers: [],
+    })
+    defer std.sync.Shared.release_mutex<StubRawState>(move st)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, StubRawTransport(st) } {
+        std.sys.Env.Test.set("BRAIN_LANG", "en")
+        std.sys.Env.Test.set("BRAIN_CONFIG", "/init-virt/config.yaml")
+        std.sys.Env.Test.set("BRAIN_API_KEY", "sk-init-env-fake-9999")
+
+        // 拒绝 --api-key flag
+        assert run_init_cmd(["--api-key", "nope"]) == EXIT_USAGE
+
+        // 完整引导：api_key 留空走 BRAIN_API_KEY；default_model 留空；别名选单选 1,3（排序后 alpha-1, gamma-3）；
+        // 顺手设 default_model=fast；配置 draw（非法 type 回退空）与 decide
+        std.sys.Stdio.Capture.feed_text("\n\ny\n1, 3\n2\n\n\ny\ny\ngemini-img\n\n\nweird\ny\njev-latest\nhttps://decide.test.local/v1\n\n")
+        assert run_init_cmd(["--base-url", "https://gw.test.local/v1"]) == EXIT_OK
+
+        let saved = load_config_file()?
+        assert saved.cfg.base_url == "https://gw.test.local/v1"
+        assert saved.cfg.api_key == "sk-init-env-fake-9999"
+        assert saved.cfg.default_model == "fast"
+        assert saved.cfg.aliases.len() == 2u64
+        let .Some(fast_a) = saved.cfg.aliases.get_view("fast") else {
+            assert false
+            return
+        }
+        assert fast_a.models.len() == 2u64
+        assert fast_a.models[0u64] == "alpha-1"
+        assert fast_a.models[1u64] == "gamma-3"
+        assert saved.cfg.draw.model == "gemini-img"
+        assert saved.cfg.draw.kind == ""
+        assert saved.cfg.decide.model == "jev-latest"
+        assert saved.cfg.decide.base_url == "https://decide.test.local/v1"
+
+        // 先设 require_finish_reason: false，再测取消覆盖（默认 N）
+        saved.cfg.require_finish_reason = false
+        saved.cfg.require_finish_reason_set = true
+        save_config(saved.cfg)?
+
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert run_init_cmd([]) == EXIT_OK
+        assert load_config_file()?.cfg.base_url == "https://gw.test.local/v1"
+
+        // --force 覆盖重建：默认保留 aliases / draw / decide / require_finish_reason
+        std.sys.Stdio.Capture.feed_text("sk-rebuilt-key-0001\n\nn\nn\nn\n")
+        assert run_init_cmd(["--force", "--base-url", "https://gw2.test.local/v1", "--default-model", "reason"]) == EXIT_OK
+        let rebuilt = load_config_file()?
+        assert rebuilt.cfg.base_url == "https://gw2.test.local/v1"
+        assert rebuilt.cfg.api_key == "sk-rebuilt-key-0001"
+        assert rebuilt.cfg.default_model == "reason"
+        assert rebuilt.cfg.aliases.len() == 2u64
+        assert rebuilt.cfg.draw.model == "gemini-img"
+        assert rebuilt.cfg.decide.model == "jev-latest"
+        assert !rebuilt.cfg.require_finish_reason
+    }
+}
+
+test "update_cmd_discovery_version_check_rollback_upgrade_and_preserve" {
+    // 语义版本比对（对齐 Go TestCmpVersion）
+    assert upd_cmp_version("0.12.1", "v0.12.1") == 0i32
+    assert upd_cmp_version("0.12.1", "v0.13.0") == -1i32
+    assert upd_cmp_version("0.13.0", "v0.12.9") == 1i32
+    assert upd_cmp_version("dev", "v0.13.0") == -1i32
+    assert upd_cmp_version("0.12", "v0.12.0") == 0i32
+    assert upd_cmp_version("1.0.0", "v0.99.99") == 1i32
+
+    let st = std.sync.Shared.new_mutex<StubRawState>(StubRawState {
+        replies: [
+            // 1. --check
+            StubRawReply { status: 200u64, body: "{\"tag_name\":\"v99.0.0\"}" },
+            // 2. up-to-date / ahead (no downgrade)
+            StubRawReply { status: 200u64, body: "{\"tag_name\":\"v99.0.0\"}" },
+            // 3. rollback (install.sh exit 37)
+            StubRawReply { status: 200u64, body: "{\"tag_name\":\"v99.0.0\"}" },
+            // 4. upgrade (install.sh writes new-version)
+            StubRawReply { status: 200u64, body: "{\"tag_name\":\"v99.0.0\"}" },
+            // 5. unrelated binary preservation (candidate skill dir)
+            StubRawReply { status: 200u64, body: "{\"tag_name\":\"v99.0.0\"}" },
+            // 6. version fetch fail (500 x3 -> exit 5)
+            StubRawReply { status: 500u64, body: "boom" },
+            StubRawReply { status: 500u64, body: "boom" },
+            StubRawReply { status: 500u64, body: "boom" },
+        ],
+        pos: 0u64,
+        seen_urls: [],
+        seen_methods: [],
+        seen_headers: [],
+    })
+    defer std.sync.Shared.release_mutex<StubRawState>(move st)
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Signals.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        StubRawTransport(st),
+    } {
+        let pid = std.sys.Process.pid()
+        let tmp_dir = "/tmp/brain-blood-upd-test-$pid"
+        let _ = try {
+            std.sys.Fs.remove_tree(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        defer {
+            let _ = try {
+                std.sys.Fs.remove_tree(tmp_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+
+        let skill = std.path.join(tmp_dir, "skill with spaces")
+        let bin_dir = std.path.join(skill, "bin")
+        let fake_home = std.path.join(tmp_dir, "home")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(fake_home)?
+
+        let exe = std.path.join(bin_dir, "brain")
+        let marker = std.path.join(skill, "called")
+        let mode_file = std.path.join(skill, "mode")
+        std.sys.write_text(std.path.join(skill, "SKILL.md"), "# skill\n")?
+        test_write_exec_file(exe, "original-binary-bytes")?
+        test_write_exec_file(
+            std.path.join(skill, "install.sh"),
+            "#!/bin/bash\nset -eu\ncd \"$$(dirname \"$$0\")\"\nmode=\"$$(cat mode)\"\nprintf %s \"$$mode\" > called\nif [[ \"$$mode\" == rollback ]]; then exit 37; fi\nprintf new-version > bin/brain\n",
+        )?
+        // 预置陈旧 .old 验证启动清尸
+        std.sys.write_text("$exe.old", "stale-old")?
+
+        std.sys.Env.Test.set("BRAIN_LANG", "en")
+        std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_fake_token_never_leak")
+
+        let rt = UpdateRuntime {
+            current_version: "0.13.9",
+            api_url: UPD_API_URL,
+            exe_path_override: .Some(exe.clone()),
+            home_dir_override: .Some(fake_home.clone()),
+        }
+
+        // 1. --check：发现走实路径向上两级，清理陈旧 .old，不执行 install.sh
+        assert run_update_with_runtime(["--check"], rt) == EXIT_OK
+        let check_out = std.sys.Stdio.Capture.stdout_text()?
+        assert check_out.contains("0.13.9")
+        assert check_out.contains("v99.0.0")
+        assert check_out.contains(skill)
+        assert !std.sys.Fs.exists(marker)?
+        assert !std.sys.Fs.exists("$exe.old")?
+
+        // 2. 当前版本高于远端：不得降级，不执行 install.sh
+        std.sys.Stdio.Capture.clear_stdout()
+        let rt_ahead = UpdateRuntime {
+            current_version: "100.0.0",
+            api_url: UPD_API_URL,
+            exe_path_override: .Some(exe.clone()),
+            home_dir_override: .Some(fake_home.clone()),
+        }
+        assert run_update_with_runtime([], rt_ahead) == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("already the latest")
+        assert !std.sys.Fs.exists(marker)?
+
+        // 3. rollback：install.sh 退出 37 -> 原样转发 37，二进制回滚复位，不残留 .old
+        std.sys.write_text(mode_file, "rollback")?
+        assert run_update_with_runtime(["--skill-dir", skill.clone()], rt) == 37u8
+        assert std.sys.Fs.read_text(marker)? == "rollback"
+        assert std.sys.Fs.read_text(exe)? == "original-binary-bytes"
+        assert !std.sys.Fs.exists("$exe.old")?
+
+        // 4. upgrade：install.sh 写入 new-version 退出 0 -> 原位更新且无 .old
+        std.sys.write_text(mode_file, "upgrade")?
+        assert run_update_with_runtime(["--skill-dir", skill.clone()], rt) == EXIT_OK
+        assert std.sys.Fs.read_text(marker)? == "upgrade"
+        assert std.sys.Fs.read_text(exe)? == "new-version"
+        assert !std.sys.Fs.exists("$exe.old")?
+
+        // 5. 无关路径二进制（模拟 go install）+ 候选目录 ~/.codex/skills/brain：
+        // install.sh 退出 0 但未覆盖原二进制 -> 回滚保留原二进制并输出警告
+        let codex_skill = std.path.join(fake_home, ".codex/skills/brain")
+        std.sys.Fs.make_dir_all(std.path.join(codex_skill, "bin"))?
+        std.sys.write_text(std.path.join(codex_skill, "SKILL.md"), "# codex\n")?
+        test_write_exec_file(
+            std.path.join(codex_skill, "install.sh"),
+            "#!/bin/bash\nset -eu\nprintf upgraded > \"$$(dirname \"$$0\")/bin/brain\"\n",
+        )?
+        let go_bin = std.path.join(tmp_dir, "go/bin/brain")
+        std.sys.Fs.make_dir_all(std.path.join(tmp_dir, "go/bin"))?
+        test_write_exec_file(go_bin, "original-go-bin")?
+        let rt_go = UpdateRuntime {
+            current_version: "0.13.9",
+            api_url: UPD_API_URL,
+            exe_path_override: .Some(go_bin.clone()),
+            home_dir_override: .Some(fake_home.clone()),
+        }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_update_with_runtime([], rt_go) == EXIT_OK
+        assert std.sys.Fs.read_text(go_bin)? == "original-go-bin"
+        assert !std.sys.Fs.exists("$go_bin.old")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning:")
+
+        // 6. 版本查询失败（500 重试 3 次）-> exit 5 且绝不泄露 GITHUB_TOKEN
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_update_with_runtime(["--skill-dir", skill.clone()], rt) == EXIT_UPSTREAM
+        let err_500 = std.sys.Stdio.Capture.stderr_text()?
+        assert err_500.contains("HTTP 500")
+        assert !err_500.contains("ghp_fake_token_never_leak")
+
+        // 7. 未发现技能目录 -> exit 1
+        let rt_miss = UpdateRuntime {
+            current_version: "0.13.9",
+            api_url: UPD_API_URL,
+            exe_path_override: .Some(std.path.join(tmp_dir, "orphan/brain")),
+            home_dir_override: .Some(std.path.join(tmp_dir, "empty_home")),
+        }
+        assert run_update_with_runtime([], rt_miss) == EXIT_USAGE
+        assert run_update_with_runtime(["--skill-dir", fake_home.clone()], rt_miss) == EXIT_USAGE
+    }
+
+    // 校验 RawRequest 使用 method=GET、CRLF headers 并携带 GITHUB_TOKEN Bearer 头
+    let (urls, methods, hdrs) = std.sync.Shared.with_mutex<StubRawState, (Vec<str>, Vec<str>, Vec<str>)>(
+        st,
+        { s => (s.seen_urls.clone(), s.seen_methods.clone(), s.seen_headers.clone()) },
+    )
+    assert urls.len() == 8u64
+    assert urls[0u64] == UPD_API_URL
+    assert methods[0u64] == "GET"
+    assert hdrs[0u64].ends_with("\r\n")
+    assert hdrs[0u64].contains("Authorization: Bearer ghp_fake_token_never_leak\r\n")
+}

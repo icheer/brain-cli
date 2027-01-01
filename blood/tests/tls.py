@@ -15,7 +15,7 @@ from contract import DONE, FINISH, HELLO, KEY, MODEL, Gateway
 ROOTS = "/etc/ssl/certs/ca-certificates.crt"
 
 
-def certificate_files(tmp):
+def certificate_files(tmp, names=("localhost", "mismatch.invalid")):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=tmp, check=True, stderr=subprocess.PIPE)
 
@@ -24,7 +24,7 @@ def certificate_files(tmp):
             "-keyout", "ca.key", "-out", "ca.pem")
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
             "-keyout", "server.key", "-out", "server.csr")
-    for name in ["localhost", "mismatch.invalid"]:
+    for name in names:
         (tmp / "extensions").write_text(
             f"subjectAltName=DNS:{name}\nbasicConstraints=CA:FALSE\n"
             "keyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n")

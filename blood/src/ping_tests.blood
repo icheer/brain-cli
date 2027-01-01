@@ -1,0 +1,409 @@
+namespace brain
+
+// `ping.blood` 单元测试：使用假 RawTransport + 假 ChatTransport，覆盖连通性/鉴权/默认模型/逐模型探测/--json/退出码。
+
+priv struct PingTestState {
+    models_reply: RawResult,
+    probe_replies: Map<str, TransportResult>,
+    raw_calls: Vec<RawRequest>,
+    chat_calls: Vec<ChatCall>,
+}
+
+priv fn ping_test_clone_raw_result(r: RawResult) -> RawResult {
+    match r {
+        RawResult.Ok { status, body } => RawResult.Ok { status, body: body.view_of().to_vec() },
+        RawResult.Err { err } => RawResult.Err { err: err.clone() },
+    }
+}
+
+priv layer PingTestRaw(state: std.sync.Shared<std.sync.Mutex<PingTestState>>): RawTransport {
+    fn request(req: RawRequest) -> RawResult {
+        std.sync.Shared.with_mutex<PingTestState, RawResult>(
+            state,
+            { mut st =>
+                st.raw_calls.push(RawRequest {
+                    url: req.url.clone(),
+                    method: req.method.clone(),
+                    headers: req.headers.clone(),
+                    body: req.body.view_of().to_vec(),
+                    timeout_ms: req.timeout_ms,
+                    max_bytes: req.max_bytes,
+                })
+                ping_test_clone_raw_result(st.models_reply)
+            },
+        )
+    }
+}
+
+priv fn ping_test_clone_transport_result(r: view TransportResult) -> TransportResult {
+    match r {
+        TransportResult.Ok { result } => TransportResult.Ok {
+            result: ChatResult {
+                content: result.content.clone(),
+                thinking: result.thinking.clone(),
+                finish_reason: result.finish_reason.clone(),
+                incomplete: result.incomplete,
+                usage: result.usage,
+            },
+        },
+        TransportResult.Err { err } => {
+            let owned_err = match err {
+                TransportError.Status { status, body, retry_after_ms } => TransportError.Status {
+                    status,
+                    body: body.clone(),
+                    retry_after_ms,
+                },
+                TransportError.Incomplete { end, chars } => TransportError.Incomplete {
+                    end: end.clone(),
+                    chars,
+                },
+                TransportError.Timeout { detail } => TransportError.Timeout {
+                    detail: detail.clone(),
+                },
+                TransportError.Network { detail } => TransportError.Network {
+                    detail: detail.clone(),
+                },
+                TransportError.InvalidHeader { detail } => TransportError.InvalidHeader {
+                    detail: detail.clone(),
+                },
+                TransportError.StdoutWriteFailed { detail } => TransportError.StdoutWriteFailed {
+                    detail: detail.clone(),
+                },
+            }
+            TransportResult.Err { err: owned_err }
+        },
+    }
+}
+
+priv layer PingTestChat(state: std.sync.Shared<std.sync.Mutex<PingTestState>>): ChatTransport {
+    fn cancel() {}
+    fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult {
+        let _unused = streamed_out
+        std.sync.Shared.with_mutex<PingTestState, TransportResult>(
+            state,
+            { mut st =>
+                st.chat_calls.push(call.clone())
+                if st.probe_replies.get_view(call.model) is .Some(rep) {
+                    ping_test_clone_transport_result(rep)
+                } else {
+                    TransportResult.Err {
+                        err: TransportError.Status {
+                            status: 404u64,
+                            body: "{\"error\":{\"message\":\"no such model\",\"code\":404}}",
+                            retry_after_ms: 0u64,
+                        },
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn ping_test_models_ok() -> RawResult {
+    RawResult.Ok {
+        status: 200u64,
+        body: std.bytes.of_str("{\"data\":[{\"id\":\"m-a\"},{\"id\":\"m-b\"}]}"),
+    }
+}
+
+priv fn ping_test_chat_ok(content: str) -> TransportResult {
+    TransportResult.Ok {
+        result: ChatResult {
+            content: content.clone(),
+            thinking: "",
+            finish_reason: "stop",
+            incomplete: false,
+            usage: .None,
+        },
+    }
+}
+
+priv fn ping_test_write_cfg(yaml_text: str, lang: str) needs { std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.set("BRAIN_CONFIG", "/tmp-ping/config.yaml")
+    std.sys.Env.Test.set("BRAIN_LANG", lang)
+    std.sys.Env.Test.set("BRAIN_BASE_URL", "")
+    std.sys.Env.Test.set("BRAIN_API_KEY", "")
+    std.sys.Env.Test.set("BRAIN_USER_AGENT", "")
+    std.sys.Env.Test.set("BRAIN_DEFAULT_MODEL", "")
+    try {
+        std.sys.Fs.make_dir_all("/tmp-ping")?
+        std.sys.write_text("/tmp-ping/config.yaml", yaml_text)?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+test "ping_args_human_millis_and_timeout_clamp" {
+    assert ping_human_millis(0u64) == "0ms"
+    assert ping_human_millis(999u64) == "999ms"
+    assert ping_human_millis(1000u64) == "1.0s"
+    assert ping_human_millis(1250u64) == "1.3s"
+    assert ping_human_millis(13940u64) == "13.9s"
+
+    let a1 = ping_parse_args(["-m", "fast", "--timeout", "15", "--json"])
+    let PingAction.Run { opts: o1 } = a1 else {
+        assert false
+        return
+    }
+    assert o1.model == "fast"
+    assert o1.timeout == 15i64
+    assert o1.json_out
+
+    assert ping_parse_args(["--timeout", "abc"]) is PingAction.ParseError { .. }
+    assert ping_parse_args(["--bad"]) is PingAction.ParseError { .. }
+    assert ping_parse_args(["--help"]) is PingAction.ShowHelp
+
+    // --timeout 越界（0 与 86401）：exit 1 且 --json 输出 error.code=1、type=usage，零网络请求
+    let st = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: ping_test_models_ok(),
+        probe_replies: Map.new(),
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st), PingTestChat(st) } {
+        ping_test_write_cfg("base_url: http://127.0.0.1:9400/v1\napi_key: test-k\n", "en")
+        assert run_ping_cmd(["--timeout=0", "--json"]) == EXIT_USAGE
+        let out0 = std.sys.Stdio.Capture.stdout_text()?
+        let v0 = std.json.Value.parse(out0.trim())?
+        assert (v0.get("error")?.get("code")?.as_u64() ?? 0u64) == 1u64
+        assert (v0.get("error")?.get("type")?.as_str() ?? "") == "usage"
+        let err0 = std.sys.Stdio.Capture.stderr_text()?
+        assert err0.contains("--timeout ")
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st), PingTestChat(st) } {
+        ping_test_write_cfg("base_url: http://127.0.0.1:9400/v1\napi_key: test-k\n", "zh")
+        assert run_ping_cmd(["--timeout=86401", "--json"]) == EXIT_USAGE
+        let calls = std.sync.Shared.with_mutex<PingTestState, u64>(st, { mut s => s.raw_calls.len() })
+        assert calls == 0u64
+    }
+}
+
+test "ping_ok_bad_key_bad_default_and_no_default" {
+    // 1. 正常 OK（中文）+ 裸 base_url 自动补 /v1 + user_agent 透传
+    let st_ok = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: ping_test_models_ok(),
+        probe_replies: Map.new(),
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st_ok)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_ok), PingTestChat(st_ok) } {
+        ping_test_write_cfg(
+            "base_url: http://127.0.0.1:9401\napi_key: test-key\ndefault_model: fast\nuser_agent: ping-ua/2.0\naliases:\n  fast:\n    models: [m-a, m-b]\n",
+            "zh",
+        )
+        assert run_ping_cmd([]) == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("连通性 OK")
+        assert out.contains("鉴权 OK")
+        assert out.contains("模型清单 OK")
+        assert out.contains("默认模型 OK")
+        assert out.contains("fast → m-a")
+        std.sync.Shared.with_mutex<PingTestState, ()>(st_ok, { mut s =>
+            assert s.raw_calls.len() == 1u64
+            assert s.raw_calls[0u64].url == "http://127.0.0.1:9401/v1/models"
+            assert s.raw_calls[0u64].headers.contains("User-Agent: ping-ua/2.0\r\n")
+        })
+    }
+
+    // 2. 401 -> exit 2，--json 含 connectivity=fail, error.code=2, type=auth，不泄漏 key
+    let st_401 = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: RawResult.Ok { status: 401u64, body: std.bytes.of_str("{\"error\":\"invalid\"}") },
+        probe_replies: Map.new(),
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st_401)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_401), PingTestChat(st_401) } {
+        ping_test_write_cfg("base_url: http://127.0.0.1:9402/v1\napi_key: secret-wrong-key\n", "zh")
+        assert run_ping_cmd(["--json"]) == EXIT_AUTH
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("api_key")
+        assert !out.contains("secret-wrong-key")
+        assert !err.contains("secret-wrong-key")
+        let v = std.json.Value.parse(out.trim())?
+        assert (v.get("connectivity")?.as_str() ?? "") == "fail"
+        assert (v.get("error")?.get("code")?.as_u64() ?? 0u64) == 2u64
+        assert (v.get("error")?.get("type")?.as_str() ?? "") == "auth"
+    }
+
+    // 3. default_model 不在网关列表 -> exit 1
+    let st_bad_dm = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: ping_test_models_ok(),
+        probe_replies: Map.new(),
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st_bad_dm)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_bad_dm), PingTestChat(st_bad_dm) } {
+        ping_test_write_cfg(
+            "base_url: http://127.0.0.1:9403/v1\napi_key: test-key\ndefault_model: fast\naliases:\n  fast:\n    models: [m-missing]\n",
+            "zh",
+        )
+        assert run_ping_cmd(["--json"]) == EXIT_USAGE
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("不在网关可用列表")
+        let v = std.json.Value.parse(out.trim())?
+        assert !(v.get("default_model")?.get("ok")?.as_bool() ?? true)
+        assert (v.get("default_model")?.get("resolved")?.as_str() ?? "") == "m-missing"
+        assert (v.get("error")?.get("code")?.as_u64() ?? 0u64) == 1u64
+    }
+
+    // 4. 未设置 default_model 仍 exit 0
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_ok), PingTestChat(st_ok) } {
+        ping_test_write_cfg("base_url: http://127.0.0.1:9404/v1\napi_key: test-key\n", "zh")
+        assert run_ping_cmd([]) == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("鉴权 OK")
+        assert err.contains("未设置 default_model")
+    }
+}
+
+test "ping_probe_chain_partial_all_fail_and_json" {
+    // 1. -m fast：主模型 m-a 挂、备模型 m-b 通 -> exit 0 + stderr 明示主模型失败
+    let replies1: Map<str, TransportResult> = Map.new()
+    replies1.insert("m-b", ping_test_chat_ok("OK"))
+    let st1 = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: ping_test_models_ok(),
+        probe_replies: replies1,
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st1)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st1), PingTestChat(st1) } {
+        ping_test_write_cfg(
+            "base_url: http://127.0.0.1:9410/v1\napi_key: test-key\ndefault_model: fast\nrequire_finish_reason: false\naliases:\n  fast:\n    models: [m-a, m-b]\n",
+            "zh",
+        )
+        // --timeout 1：清单检查得 1000ms，逐模型探测下限钳制为 5000ms
+        assert run_ping_cmd(["-m", "fast", "--timeout", "1"]) == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("探测 OK  m-b")
+        assert err.contains("探测失败 m-a")
+        assert err.contains("主模型探测失败")
+        std.sync.Shared.with_mutex<PingTestState, ()>(st1, { mut s =>
+            assert s.raw_calls.len() == 1u64
+            assert s.raw_calls[0u64].timeout_ms == 1000u64
+            assert s.chat_calls.len() == 2u64
+            assert s.chat_calls[0u64].timeout_ms == 5000u64
+            assert s.chat_calls[1u64].timeout_ms == 5000u64
+            assert s.chat_calls[0u64].allow_incomplete
+            assert s.chat_calls[0u64].request_body.contains("\"只回复:OK\"")
+        })
+    }
+
+    // 2. -m fast --json：全部探测成功
+    let replies2: Map<str, TransportResult> = Map.new()
+    replies2.insert("m-a", ping_test_chat_ok("OK"))
+    replies2.insert("m-b", ping_test_chat_ok("OK"))
+    let st2 = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: ping_test_models_ok(),
+        probe_replies: replies2,
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st2)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st2), PingTestChat(st2) } {
+        ping_test_write_cfg(
+            "base_url: http://127.0.0.1:9411/v1\napi_key: test-key\ndefault_model: fast\naliases:\n  fast:\n    models: [m-a, m-b]\n",
+            "zh",
+        )
+        assert run_ping_cmd(["-m", "fast", "--json"]) == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        let v = std.json.Value.parse(out.trim())?
+        assert (v.get("connectivity")?.as_str() ?? "") == "ok"
+        assert (v.get("auth")?.as_str() ?? "") == "ok"
+        assert (v.get("model_count")?.as_u64() ?? 0u64) == 2u64
+        assert (v.get("default_model")?.get("ok")?.as_bool() ?? false)
+        assert (v.get("default_model")?.get("resolved")?.as_str() ?? "") == "m-a"
+        assert v.get("probes")?.len() == 2u64
+        assert (v.get("probes")?.at(0u64)?.get("ok")?.as_bool() ?? false)
+        assert (v.get("probes")?.at(1u64)?.get("ok")?.as_bool() ?? false)
+        assert v.get("error")?.is_null()
+    }
+
+    // 3. -m fast --json：全部失败（m-a 空正文，m-b 404）-> exit 5 且 JSON 含 probes 与 error.code=5
+    let replies3: Map<str, TransportResult> = Map.new()
+    replies3.insert("m-a", ping_test_chat_ok(""))
+    let st3 = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: ping_test_models_ok(),
+        probe_replies: replies3,
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st3)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st3), PingTestChat(st3) } {
+        ping_test_write_cfg(
+            "base_url: http://127.0.0.1:9412/v1\napi_key: test-key\ndefault_model: fast\naliases:\n  fast:\n    models: [m-a, m-b]\n",
+            "zh",
+        )
+        assert run_ping_cmd(["-m", "fast", "--json"]) == EXIT_UPSTREAM
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let v = std.json.Value.parse(out.trim())?
+        assert v.get("probes")?.len() == 2u64
+        assert !(v.get("probes")?.at(0u64)?.get("ok")?.as_bool() ?? true)
+        assert (v.get("probes")?.at(0u64)?.get("error")?.as_str() ?? "").contains("空正文")
+        assert !(v.get("probes")?.at(1u64)?.get("ok")?.as_bool() ?? true)
+        assert (v.get("error")?.get("code")?.as_u64() ?? 0u64) == 5u64
+        assert (v.get("error")?.get("type")?.as_str() ?? "") == "upstream"
+    }
+
+    // 4. 缺失凭据 -> exit 7；429 -> exit 3；Timeout -> exit 4；英文输出检查
+    let st_429 = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: RawResult.Ok { status: 429u64, body: std.bytes.of_str("too many") },
+        probe_replies: Map.new(),
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st_429)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_429), PingTestChat(st_429) } {
+        std.sys.Env.Test.set("BRAIN_CONFIG", "/tmp-ping-missing/absent.yaml")
+        std.sys.Env.Test.set("BRAIN_LANG", "en")
+        assert run_ping_cmd(["--json"]) == EXIT_CONFIG_MISSING
+        let out_miss = std.sys.Stdio.Capture.stdout_text()?
+        let vm = std.json.Value.parse(out_miss.trim())?
+        assert (vm.get("error")?.get("code")?.as_u64() ?? 0u64) == 7u64
+        assert (vm.get("error")?.get("type")?.as_str() ?? "") == "config_missing"
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_429), PingTestChat(st_429) } {
+        ping_test_write_cfg("base_url: http://127.0.0.1:9413/v1\napi_key: test-key\n", "en")
+        assert run_ping_cmd(["--json"]) == EXIT_RATE_LIMIT
+        let out_rl = std.sys.Stdio.Capture.stdout_text()?
+        let vr = std.json.Value.parse(out_rl.trim())?
+        assert (vr.get("error")?.get("code")?.as_u64() ?? 0u64) == 3u64
+        assert (vr.get("error")?.get("type")?.as_str() ?? "") == "rate_limited"
+    }
+
+    let st_to = std.sync.Shared.new_mutex<PingTestState>(PingTestState {
+        models_reply: RawResult.Err { err: TransportError.Timeout { detail: "deadline" } },
+        probe_replies: Map.new(),
+        raw_calls: [],
+        chat_calls: [],
+    })
+    defer std.sync.Shared.release_mutex<PingTestState>(move st_to)
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, PingTestRaw(st_to), PingTestChat(st_to) } {
+        ping_test_write_cfg("base_url: http://127.0.0.1:9414/v1\napi_key: test-key\n", "en")
+        assert run_ping_cmd(["--json"]) == EXIT_TIMEOUT
+        let out_to = std.sys.Stdio.Capture.stdout_text()?
+        let vt = std.json.Value.parse(out_to.trim())?
+        assert (vt.get("error")?.get("code")?.as_u64() ?? 0u64) == 4u64
+        assert (vt.get("error")?.get("type")?.as_str() ?? "") == "timeout"
+    }
+}

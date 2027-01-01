@@ -1,0 +1,679 @@
+namespace brain
+
+// `brain init` 交互式配置向导（对照 Go 版 cmd/init.go 与 DESIGN.md 2.4）：
+// - 支持 --base-url / --default-model / --force；刻意不设 --api-key flag（防泄漏进 history/ps）；
+// - 覆盖重建时默认保留原有 aliases / draw / decide / require_finish_reason；
+// - 可选复用 models_list_from_gateway（RawTransport，零 http/tls 依赖，兼容 AWS-LC 与 slim）
+//   拉取 /v1/models 做别名选单（不可达时降级为手输 ID）；
+// - 可选配置 draw 与 decide 段，最后以 0600 原子写入 config.yaml。
+
+const INIT_MODELS_TIMEOUT_MS: u64 = 10_000u64
+const INIT_MODELS_SHOW_MAX: u64 = 40u64
+
+@derive(std.Eq)
+pub struct InitOpts {
+    pub base_url: str = "",
+    pub default_model: str = "",
+    pub force: bool = false,
+    pub show_help: bool = false,
+}
+
+@derive(std.Eq)
+pub struct InitParseError {
+    pub message: str,
+}
+
+priv fn init_write_out_checked(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn init_help_text() -> str needs { std.sys.Env, std.sys.Clock } {
+    cfg_t(
+        "用法: brain init [--base-url <url>] [--default-model <别名>] [--force]\n\n首次使用引导：依次询问 base_url、api_key、default_model，原子写入 config.yaml（0600）。\napi_key 刻意不设 flag（避免进入 shell history / ps 输出）：交互输入或留空使用 BRAIN_API_KEY。\n随后可选生成 aliases 段（fast/reason/coding/vision，拉取 /v1/models 做选单），\n以及可选配置 draw / decide 段；覆盖重建时默认保留原有别名与 draw/decide 配置。\n\n标志:\n  --base-url <url>        网关地址（缺省进入交互询问）\n  --default-model <name>  默认模型别名或 ID（缺省进入交互询问，可留空跳过）\n  --force                 已存在 config.yaml 时跳过覆盖确认\n  -h, --help              显示帮助\n",
+        "Usage: brain init [--base-url <url>] [--default-model <alias>] [--force]\n\nInteractive first-time setup: asks for base_url, api_key, default_model and\natomically writes config.yaml (0600). api_key deliberately has no flag\n(keeps it out of shell history / ps): type it interactively or leave blank to\nuse BRAIN_API_KEY. Optionally generates aliases (fast/reason/coding/vision)\nand draw / decide sections; rebuilding keeps existing aliases/draw/decide.\n\nFlags:\n  --base-url <url>        gateway URL (interactive prompt if omitted)\n  --default-model <name>  default model alias or ID (interactive if omitted)\n  --force                 skip overwrite confirmation when config.yaml exists\n  -h, --help              help for init\n",
+    )
+}
+
+pub fn init_parse_args(args: [str]) -> InitOpts fails { InitParseError } {
+    let opts = InitOpts {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return opts
+        }
+        if a == "--force" {
+            opts.force = true
+            i += 1u64
+            continue
+        }
+        if a == "--base-url" {
+            if i + 1u64 >= args.len {
+                fail InitParseError { message: "flag needs an argument: --base-url" }
+            }
+            opts.base_url = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--base-url=") {
+            opts.base_url = a[11u64..].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--default-model" {
+            if i + 1u64 >= args.len {
+                fail InitParseError { message: "flag needs an argument: --default-model" }
+            }
+            opts.default_model = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--default-model=") {
+            opts.default_model = a[16u64..].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--api-key" || a.starts_with("--api-key=") {
+            fail InitParseError {
+                message: "--api-key flag is intentionally unsupported (type interactively or use BRAIN_API_KEY)",
+            }
+        }
+        if a.starts_with("-") {
+            fail InitParseError { message: "unknown flag: $a" }
+        }
+        fail InitParseError { message: "unexpected argument: $a" }
+    }
+    opts
+}
+
+// 跨提示复用的缓冲行读取器（避免多次读 stdin 丢失同一块缓冲内的后续行）。
+priv struct InitLineReader {
+    buf: std.bytes.Bytes,
+    pos: u64,
+    eof: bool,
+}
+
+priv fn init_reader_new() -> InitLineReader {
+    InitLineReader {
+        buf: std.bytes.Bytes.new(),
+        pos: 0u64,
+        eof: false,
+    }
+}
+
+priv fn init_reader_read_line(mut r: InitLineReader) -> str needs { std.sys.Stdio } {
+    loop {
+        let view = r.buf.view_of()
+        let nl = std.bytes.find_byte(view, r.pos, view.len, 10u8)
+        if nl < view.len {
+            let line_end = if nl > r.pos && view[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+            let raw = bytes_to_valid_utf8_lossy(view[r.pos..line_end])
+            r.pos = nl + 1u64
+            return raw.trim().clone()
+        }
+        if r.eof {
+            let line_end = view.len
+            let raw = if r.pos < line_end {
+                bytes_to_valid_utf8_lossy(view[r.pos..line_end])
+            } else {
+                ""
+            }
+            r.pos = line_end
+            return raw.trim().clone()
+        }
+        let n_opt: Option<u64> = try {
+            let n = std.sys.Stdio.read_in(mut r.buf)?
+            .Some(n)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(n) = n_opt else {
+            r.eof = true
+            continue
+        }
+        if n == 0u64 {
+            r.eof = true
+        }
+    }
+}
+
+priv fn init_ask(mut r: InitLineReader, prompt: str) -> str needs { std.sys.Stdio } {
+    let _ = init_write_out_checked(prompt)
+    init_reader_read_line(mut r)
+}
+
+priv fn init_eq_ignore_ascii(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+priv fn init_valid_http_prefix(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+// 解析用户别名选择输入（逗号/空格/Tab/中文逗号/顿号分隔；支持 1-based 序号或完整模型 ID，保序去重）。
+pub fn init_pick_models(input: str, list: [str]) -> Vec<str> {
+    let normalized = input
+        .replace("，", " ")
+        .replace("、", " ")
+        .replace(",", " ")
+        .replace("\t", " ")
+    let bs: [u8] = normalized
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0u64
+    while i < bs.len {
+        while i < bs.len && bs[i] == 32u8 {
+            i += 1u64
+        }
+        if i >= bs.len {
+            break
+        }
+        let start = i
+        while i < bs.len && bs[i] != 32u8 {
+            i += 1u64
+        }
+        let tok = normalized[start..i]
+        let chosen: str = tok.clone()
+        if list.len > 0u64 {
+            let parsed: Option<i64> = try {
+                let n = std.num.parse_i64(tok)?
+                .Some(n)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) {
+                if n >= 1i64 && n.to_u64() <= list.len {
+                    chosen = list[n.to_u64() - 1u64].clone()
+                }
+            }
+        }
+        if chosen.len() > 0u64 && !seen.contains(chosen) {
+            seen.insert(chosen.clone(), true)
+            out.push(move chosen)
+        }
+    }
+    out
+}
+
+priv fn init_format_index_line(idx: u64, model: str) -> str {
+    let num = idx + 1u64
+    let prefix = if num < 10u64 { "   " } else { "  " }
+    "$prefix$num. $model\n"
+}
+
+// 复用 models.blood 的 models_list_from_gateway 拉取 /v1/models（支持去重与排序；错误不外泄 api_key）。
+priv fn init_fetch_gateway_models(cfg: Config) -> (Vec<str>, Option<str>) needs { std.sys.Env, std.sys.Clock, RawTransport } {
+    let zh = cfg_is_zh()
+    let target_opt: Option<BaseUrlTarget> = try {
+        let t = validate_and_normalize_base_url(cfg.base_url)?
+        .Some(t)
+    } catch {
+        BaseUrlError.Missing => .None,
+        BaseUrlError.Disallowed { detail } => {
+            return ([], .Some(detail))
+        },
+    }
+    let .Some(target) = target_opt else {
+        return ([], .Some("base_url is empty"))
+    }
+    let ua = models_effective_user_agent(cfg)
+    match models_list_from_gateway(target.base_url, cfg.api_key, ua, INIT_MODELS_TIMEOUT_MS) {
+        ModelsGatewayResult.Ok { models } => {
+            let deduped: Vec<str> = []
+            let seen: Map<str, bool> = Map.new()
+            let i: u64 = 0u64
+            while i < models.len() {
+                let m = models[i].trim()
+                if m.len() > 0u64 && !seen.contains(m) {
+                    seen.insert(m.clone(), true)
+                    deduped.push(m.clone())
+                }
+                i += 1u64
+            }
+            (deduped, .None)
+        },
+        ModelsGatewayResult.Err { err } => {
+            ([], .Some(models_gateway_err_message(err, zh)))
+        },
+    }
+}
+
+priv fn init_run_aliases_wizard(
+    mut reader: InitLineReader,
+    mut cfg: Config,
+) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, RawTransport } {
+    let (models_list, fetch_err) = init_fetch_gateway_models(cfg)
+    if fetch_err is .Some(message) {
+        let _ = init_write_out_checked(
+            cfg_t(
+                "网关模型清单不可达（$message）：可直接粘贴完整模型 ID\n",
+                "gateway model listing unreachable ($message): paste full model IDs instead\n",
+            ),
+        )
+    } else if models_list.len() > 0u64 {
+        let total = models_list.len()
+        let _ = init_write_out_checked(
+            cfg_t(
+                "网关可用模型（$total 个，仅列前 $INIT_MODELS_SHOW_MAX；序号或完整 ID 均可）：\n",
+                "gateway models ($total total, showing first $INIT_MODELS_SHOW_MAX; index or full ID both work):\n",
+            ),
+        )
+        let idx: u64 = 0u64
+        while idx < total {
+            if idx >= INIT_MODELS_SHOW_MAX {
+                let rem = total - INIT_MODELS_SHOW_MAX
+                let _ = init_write_out_checked(
+                    cfg_t("  …（其余 $rem 个见 brain models）\n", "  ... ($rem more; see brain models)\n"),
+                )
+                break
+            }
+            let _ = init_write_out_checked(init_format_index_line(idx, models_list[idx]))
+            idx += 1u64
+        }
+    }
+
+    let names: Vec<str> = ["fast", "reason", "coding", "vision"]
+    let uses: Vec<str> = [
+        cfg_t("快速问答、简单总结", "quick Q&A, light summarization"),
+        cfg_t("复杂推理、方案交叉验证", "hard reasoning, cross-checking"),
+        cfg_t("代码审查、重构建议", "code review, refactoring advice"),
+        cfg_t("图表/截图解析（需多模态模型）", "charts/screenshots (needs a multimodal model)"),
+    ]
+
+    let aliases: Map<str, Alias> = Map.new()
+    let k: u64 = 0u64
+    while k < names.len() {
+        let name = names[k]
+        let use_desc = uses[k]
+        let input = init_ask(mut reader, "$name ($use_desc) -> ")
+        let picked = init_pick_models(input, models_list.view_of())
+        if picked.len() > 0u64 {
+            aliases.insert(name.clone(), Alias { models: move picked, use_case: use_desc.clone() })
+        }
+        k += 1u64
+    }
+
+    if aliases.len() == 0u64 {
+        let _ = init_write_out_checked(
+            cfg_t(
+                "未选择任何别名（-m 按字面模型 ID 处理）\n",
+                "no aliases selected (-m is treated as a literal model ID)\n",
+            ),
+        )
+        return
+    }
+
+    let alias_count = aliases.len()
+    let has_fast = aliases.contains("fast")
+    cfg.aliases = move aliases
+    let _ = init_write_out_checked(
+        cfg_t(
+            "别名 $alias_count 个将写入 config.yaml\n",
+            "$alias_count alias(es) will be written into config.yaml\n",
+        ),
+    )
+
+    // 闭环：没设 default_model 时若配出了 fast，顺手设为默认
+    if cfg.default_model.len() == 0u64 && has_fast {
+        let ans = init_ask(
+            mut reader,
+            cfg_t("把 default_model 设为 fast？[Y/n] ", "set default_model to fast? [Y/n] "),
+        )
+        if !init_eq_ignore_ascii(ans, "n") {
+            cfg.default_model = "fast"
+            let _ = init_write_out_checked(
+                cfg_t("default_model 已设为 fast\n", "default_model set to fast\n"),
+            )
+        }
+    }
+}
+
+// `brain init` 总入口：args 仅含 `init` 之后的参数（不含 `brain` 与 `init`）。
+// 仅依赖 std 与 RawTransport（经由 models.blood），兼容 AWS-LC 与 slim 两种主力构建。
+pub fn run_init_cmd(args: [str]) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    RawTransport,
+} {
+    let opts: InitOpts = try {
+        init_parse_args(args)?
+    } catch {
+        InitParseError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+    if opts.show_help {
+        return if init_write_out_checked(init_help_text()) { EXIT_OK } else { EXIT_USAGE }
+    }
+
+    let .Some(p) = resolve_config_path() else {
+        cfg_eprint_t("无法定位用户配置目录", "cannot locate user config dir")
+        return EXIT_USAGE
+    }
+
+    let reader = init_reader_new()
+    let file_exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if file_exists && !opts.force {
+        let ans = init_ask(
+            mut reader,
+            cfg_t(
+                "config.yaml 已存在（$p），覆盖重建？[y/N] ",
+                "config.yaml already exists ($p); rebuild? [y/N] ",
+            ),
+        )
+        if !init_eq_ignore_ascii(ans, "y") {
+            cfg_eprint_t("已取消（未做任何修改）", "cancelled (nothing changed)")
+            return EXIT_OK
+        }
+    }
+
+    // 覆盖重建时从现有磁盘文件保留 aliases / draw / decide / require_finish_reason（不引入一次性环境变量）
+    let old_aliases: Map<str, Alias> = Map.new()
+    let old_draw = DrawConfig {}
+    let old_decide = DecideConfig {}
+    let old_require_finish: bool = true
+    let old_require_finish_set: bool = false
+    let old_opt: Option<Config> = try {
+        let loaded = load_config_file()?
+        .Some(loaded.cfg)
+    } catch {
+        ConfigLoadError { .. } => .None,
+    }
+    if old_opt is .Some(old) {
+        old_aliases = old.aliases
+        old_draw = old.draw
+        old_decide = old.decide
+        old_require_finish = old.require_finish_reason
+        old_require_finish_set = old.require_finish_reason_set
+    }
+    let old_alias_count = old_aliases.len()
+    if old_alias_count > 0u64 {
+        let _ = init_write_out_checked(
+            cfg_t(
+                "将保留原有别名 $old_alias_count 个（brain config edit 可修改）\n",
+                "keeping $old_alias_count existing alias(es) (edit via brain config edit)\n",
+            ),
+        )
+    }
+
+    let cfg = default_config()
+    cfg.aliases = move old_aliases
+    cfg.draw = old_draw.clone()
+    cfg.decide = old_decide.clone()
+    cfg.require_finish_reason = old_require_finish
+    cfg.require_finish_reason_set = old_require_finish_set
+    sync_config_fields(mut cfg)
+
+    let base_url = opts.base_url.clone()
+    if base_url.len() == 0u64 {
+        base_url = init_ask(
+            mut reader,
+            cfg_t(
+                "base_url（任意 OpenAI 兼容 API，如 https://api.openai.com/v1）: ",
+                "base_url (any OpenAI-compatible API, e.g. https://api.openai.com/v1): ",
+            ),
+        )
+    }
+    if base_url.len() == 0u64 || !init_valid_http_prefix(base_url) {
+        cfg_eprint_t("base_url 不能为空且须以 http(s):// 开头", "base_url must be non-empty and start with http(s)://")
+        return EXIT_USAGE
+    }
+    cfg.base_url = base_url
+
+    // api_key 不设 flag（DESIGN.md 2.4）；留空回落 BRAIN_API_KEY 环境变量
+    let api_key = init_ask(
+        mut reader,
+        cfg_t(
+            "api_key（输入会回显；留空则使用 BRAIN_API_KEY 环境变量）: ",
+            "api_key (input is echoed; blank uses BRAIN_API_KEY): ",
+        ),
+    )
+    if api_key.len() == 0u64 {
+        if std.sys.Env.var("BRAIN_API_KEY") is .Some(env_key) {
+            if env_key.len() > 0u64 {
+                api_key = env_key
+                let _ = init_write_out_checked(
+                    cfg_t("已使用 BRAIN_API_KEY 环境变量。\n", "using BRAIN_API_KEY from the environment.\n"),
+                )
+            }
+        }
+    }
+    if api_key.len() == 0u64 {
+        cfg_eprint_t(
+            "缺少 api_key：请交互输入，或设置 BRAIN_API_KEY 环境变量",
+            "missing api_key: type it interactively or set BRAIN_API_KEY",
+        )
+        return EXIT_USAGE
+    }
+    cfg.api_key = api_key
+
+    if opts.default_model.len() == 0u64 {
+        cfg.default_model = init_ask(
+            mut reader,
+            cfg_t("default_model（别名或模型 ID，可留空跳过）: ", "default_model (alias or model ID; blank to skip): "),
+        )
+    } else {
+        cfg.default_model = opts.default_model.clone()
+    }
+
+    // 别名生成向导
+    let regen: bool = old_alias_count == 0u64
+    if old_alias_count > 0u64 {
+        let ans = init_ask(
+            mut reader,
+            cfg_t("重新生成别名映射？[y/N] ", "regenerate alias mappings? [y/N] "),
+        )
+        regen = init_eq_ignore_ascii(ans, "y")
+    } else {
+        let ans = init_ask(
+            mut reader,
+            cfg_t(
+                "生成别名映射 fast/reason/coding/vision？[Y/n] ",
+                "generate alias mappings fast/reason/coding/vision? [Y/n] ",
+            ),
+        )
+        if init_eq_ignore_ascii(ans, "n") {
+            regen = false
+            let _ = init_write_out_checked(
+                cfg_t(
+                    "已跳过（-m 按字面模型 ID 处理；完整示例见仓库 config.example.yaml）\n",
+                    "skipped (-m is treated as a literal model ID; see config.example.yaml in the repo)\n",
+                ),
+            )
+        }
+    }
+    if regen {
+        init_run_aliases_wizard(mut reader, mut cfg)
+    }
+
+    // 图像生成（draw）段可选引导（回车/EOF 安全跳过；已有默认保留）
+    let has_old_draw = old_draw.model.len() > 0u64
+        || old_draw.base_url.len() > 0u64
+        || old_draw.api_key.len() > 0u64
+        || old_draw.kind.len() > 0u64
+    let setup_draw: bool = if has_old_draw {
+        let _ = init_write_out_checked(
+            cfg_t(
+                "已保留现有 draw 配置（model=${old_draw.model}）\n",
+                "keeping existing draw config (model=${old_draw.model})\n",
+            ),
+        )
+        init_eq_ignore_ascii(
+            init_ask(mut reader, cfg_t("重新配置图像生成？[y/N] ", "reconfigure image generation? [y/N] ")),
+            "y",
+        )
+    } else {
+        init_eq_ignore_ascii(
+            init_ask(
+                mut reader,
+                cfg_t(
+                    "配置图像生成 brain draw？（可选，回车跳过）[y/N] ",
+                    "set up image generation brain draw? (optional, Enter skips) [y/N] ",
+                ),
+            ),
+            "y",
+        )
+    }
+    if setup_draw {
+        let d = DrawConfig {}
+        d.model = init_ask(
+            mut reader,
+            cfg_t(
+                "draw.model 生图模型 ID（名字含 gemini 走 Gemini 原生，其余走 OpenAI Images）: ",
+                "draw.model image model ID (a name containing gemini goes Gemini native, anything else OpenAI Images): ",
+            ),
+        )
+        if d.model.len() == 0u64 {
+            let _ = init_write_out_checked(
+                cfg_t(
+                    "未填模型，draw 配置已跳过（之后 brain config set draw.model 可补）\n",
+                    "no model given; draw setup skipped (add later via brain config set draw.model)\n",
+                ),
+            )
+        } else {
+            d.base_url = init_ask(
+                mut reader,
+                cfg_t(
+                    "draw.base_url（留空=用顶层 base_url；末尾 /v1、/v1beta 可写可不写）: ",
+                    "draw.base_url (blank = top-level base_url; trailing /v1 or /v1beta optional): ",
+                ),
+            )
+            if d.base_url.len() > 0u64 && !init_valid_http_prefix(d.base_url) {
+                cfg_eprint_t("draw.base_url 须以 http(s):// 开头", "draw.base_url must start with http(s)://")
+                return EXIT_USAGE
+            }
+            d.api_key = init_ask(
+                mut reader,
+                cfg_t(
+                    "draw.api_key（留空=用顶层 api_key；输入会回显）: ",
+                    "draw.api_key (blank = top-level api_key; input is echoed): ",
+                ),
+            )
+            let dt = std.text.ascii_lower_str(
+                init_ask(
+                    mut reader,
+                    cfg_t(
+                        "draw.type（gemini|openai，回车=按模型名推断）: ",
+                        "draw.type (gemini|openai; Enter = infer from the model name): ",
+                    ),
+                ),
+            )
+            if dt.len() > 0u64 && dt != "gemini" && dt != "openai" {
+                let _ = init_write_out_checked(
+                    cfg_t(
+                        "draw.type 仅支持 gemini|openai，已按留空（模型名推断）处理\n",
+                        "draw.type accepts gemini|openai only; treated as blank (inferred)\n",
+                    ),
+                )
+                d.kind = ""
+            } else {
+                d.kind = dt
+            }
+            cfg.draw = d
+            sync_config_fields(mut cfg)
+        }
+    }
+
+    // 决策（decide）段可选引导（同 draw 待遇，无 type 字段）
+    let has_old_decide = old_decide.model.len() > 0u64
+        || old_decide.base_url.len() > 0u64
+        || old_decide.api_key.len() > 0u64
+    let setup_decide: bool = if has_old_decide {
+        let _ = init_write_out_checked(
+            cfg_t(
+                "已保留现有 decide 配置（model=${old_decide.model}）\n",
+                "keeping existing decide config (model=${old_decide.model})\n",
+            ),
+        )
+        init_eq_ignore_ascii(
+            init_ask(mut reader, cfg_t("重新配置决策模型？[y/N] ", "reconfigure the decision model? [y/N] ")),
+            "y",
+        )
+    } else {
+        init_eq_ignore_ascii(
+            init_ask(
+                mut reader,
+                cfg_t(
+                    "配置决策原语 brain decide？（可选，回车跳过）[y/N] ",
+                    "set up the decision primitive brain decide? (optional, Enter skips) [y/N] ",
+                ),
+            ),
+            "y",
+        )
+    }
+    if setup_decide {
+        let dc = DecideConfig {}
+        dc.model = init_ask(
+            mut reader,
+            cfg_t(
+                "decide.model 决策模型 ID（如 jev-latest，走 TypeSafe wire /v1/systemone）: ",
+                "decide.model decision model ID (e.g. jev-latest, TypeSafe wire /v1/systemone): ",
+            ),
+        )
+        if dc.model.len() == 0u64 {
+            let _ = init_write_out_checked(
+                cfg_t(
+                    "未填模型，decide 配置已跳过（之后 brain config set decide.model 可补）\n",
+                    "no model given; decide setup skipped (add later via brain config set decide.model)\n",
+                ),
+            )
+        } else {
+            dc.base_url = init_ask(
+                mut reader,
+                cfg_t(
+                    "decide.base_url（留空=用顶层 base_url；末尾 /v1 可写可不写）: ",
+                    "decide.base_url (blank = top-level base_url; trailing /v1 optional): ",
+                ),
+            )
+            if dc.base_url.len() > 0u64 && !init_valid_http_prefix(dc.base_url) {
+                cfg_eprint_t("decide.base_url 须以 http(s):// 开头", "decide.base_url must start with http(s)://")
+                return EXIT_USAGE
+            }
+            dc.api_key = init_ask(
+                mut reader,
+                cfg_t(
+                    "decide.api_key（留空=用顶层 api_key；输入会回显）: ",
+                    "decide.api_key (blank = top-level api_key; input is echoed): ",
+                ),
+            )
+            cfg.decide = dc
+            sync_config_fields(mut cfg)
+        }
+    }
+
+    try {
+        save_config(cfg)?
+    } catch {
+        ConfigSaveError { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+    }
+
+    let ok1 = init_write_out_checked(cfg_t("已写入 $p（0600）\n", "written $p (0600)\n"))
+    let ok2 = init_write_out_checked(
+        cfg_t(
+            "下一步：brain ping 自检（brain ping -m <别名> 可逐模型探测链可用性）\n",
+            "next: brain ping to self-check (brain ping -m <alias> probes each model in the chain)\n",
+        ),
+    )
+    if !ok1 || !ok2 {
+        cfg_eprint_t("写入 stdout 失败", "failed writing to stdout")
+        return EXIT_USAGE
+    }
+    EXIT_OK
+}
