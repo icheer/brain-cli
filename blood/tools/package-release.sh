@@ -6,9 +6,9 @@ set -euo pipefail
 VER="${1:?usage: package-release.sh <version-without-v, e.g. 0.14.0>}"
 VER="${VER#v}"
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-BLOOD_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-REPO_DIR="$(CDPATH= cd -- "$BLOOD_DIR/.." && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+BLOOD_DIR="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
+REPO_DIR="$(CDPATH='' cd -- "$BLOOD_DIR/.." && pwd)"
 MATRIX_DIR="$BLOOD_DIR/bin/matrix"
 OUT_DIR="$BLOOD_DIR/bin/release/v${VER}"
 

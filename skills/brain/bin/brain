@@ -16,7 +16,7 @@ if command -v readlink >/dev/null 2>&1; then
     _b_hop=$((_b_hop + 1))
   done
 fi
-_b_bin_dir="$(CDPATH= cd -- "$(dirname -- "$_b_self")" && pwd)"
+_b_bin_dir="$(CDPATH='' cd -- "$(dirname -- "$_b_self")" && pwd)"
 
 case "$(uname -s)" in
   Darwin) _b_os="darwin"; _b_ext="" ;;
