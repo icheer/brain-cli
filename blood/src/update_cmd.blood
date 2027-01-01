@@ -9,7 +9,7 @@ namespace brain
 // - 明确升级时：信号保护（SIGINT/SIGTERM）→ 判定安装形态 → 自身改名 .old → 委托 bash <skill>/install.sh
 //   （argv 直传，支持含空格目录）→ 退出码原样转发 → 失败/中断/未覆盖均回滚 .old → 成功清 .old。
 
-const UPD_DEFAULT_VERSION: str = "dev"
+const UPD_DEFAULT_VERSION: str = BRAIN_VERSION
 const UPD_API_URL: str = "https://api.github.com/repos/icheer/brain-cli/releases/latest"
 const UPD_API_TIMEOUT_MS: u64 = 15_000u64
 const UPD_API_MAX_BODY: u64 = 1048576u64
@@ -455,13 +455,21 @@ pub fn upd_installer_args(exe_real: str, skill_dir: str, rt: UpdateRuntime) -> (
     let flavor = std.path.host_flavor()
     let script = std.path.join_in(flavor, skill_dir, "install.sh")
     let bin = if std.os.target() == std.os.Os.Windows { "brain.exe" } else { "brain" }
+    let hidden_bin = if std.os.target() == std.os.Os.Windows { ".brain.exe" } else { ".brain" }
 
     let inst_dir: str = if std.sys.Env.var("BRAIN_INSTALL_DIR") is .Some(v) {
         if v.len() > 0u64 { v } else { std.path.join_in(flavor, skill_dir, "bin") }
     } else {
         std.path.join_in(flavor, skill_dir, "bin")
     }
-    let skill_bin = std.path.join_in(flavor, inst_dir, bin)
+    let legacy_skill_bin = std.path.join_in(flavor, inst_dir, bin)
+    let hidden_skill_bin = std.path.join_in(flavor, inst_dir, hidden_bin)
+    let has_shim = upd_file_exists(std.path.join_in(flavor, inst_dir, "brain.cmd"))
+    let skill_bin = if has_shim || upd_file_exists(hidden_skill_bin) || upd_same_path(exe_real, hidden_skill_bin) {
+        hidden_skill_bin.clone()
+    } else {
+        legacy_skill_bin.clone()
+    }
 
     let global_dir: str = if std.sys.Env.var("BRAIN_GLOBAL_BIN") is .Some(v) {
         if v.len() > 0u64 {
@@ -480,7 +488,12 @@ pub fn upd_installer_args(exe_real: str, skill_dir: str, rt: UpdateRuntime) -> (
     if exe_real.len() > 0u64 && global_dir.len() > 0u64 {
         let global_bin = std.path.join_in(flavor, global_dir, bin)
         if upd_same_path(exe_real, global_bin) {
-            if !upd_file_exists(skill_bin) {
+            let has_local = if has_shim {
+                upd_file_exists(hidden_skill_bin)
+            } else {
+                upd_file_exists(hidden_skill_bin) || upd_file_exists(legacy_skill_bin)
+            }
+            if !has_local {
                 return ([script, "--global"], skill_bin)
             }
             if std.os.target() == std.os.Os.Windows {

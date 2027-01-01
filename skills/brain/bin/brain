@@ -1,0 +1,153 @@
+#!/bin/sh
+# brain-shim: thin launcher that lazily downloads the SHA256-verified native
+# binary on first run (~550-670 KB compressed), then execs it directly.
+# All bootstrap notices go to stderr so stdout stays pure on every invocation.
+set -eu
+
+_b_self="$0"
+if command -v readlink >/dev/null 2>&1; then
+  _b_hop=0
+  while [ -L "$_b_self" ] && [ "$_b_hop" -lt 16 ]; do
+    _b_link="$(readlink "$_b_self")"
+    case "$_b_link" in
+      /*) _b_self="$_b_link" ;;
+      *) _b_self="$(dirname -- "$_b_self")/$_b_link" ;;
+    esac
+    _b_hop=$((_b_hop + 1))
+  done
+fi
+_b_bin_dir="$(CDPATH= cd -- "$(dirname -- "$_b_self")" && pwd)"
+
+case "$(uname -s)" in
+  Darwin) _b_os="darwin"; _b_ext="" ;;
+  Linux) _b_os="linux"; _b_ext="" ;;
+  MINGW*|MSYS*|CYGWIN*) _b_os="windows"; _b_ext=".exe" ;;
+  *)
+    printf 'brain-shim: unsupported OS: %s\n' "$(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+_b_real="${_b_bin_dir}/.brain${_b_ext}"
+_b_cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/brain/bin"
+_b_cache_real="${_b_cache_dir}/.brain${_b_ext}"
+
+# Fast path: native binary already present (zero network, zero stdout).
+if [ -x "$_b_real" ]; then
+  exec "$_b_real" "$@"
+fi
+if [ -x "$_b_cache_real" ]; then
+  exec "$_b_cache_real" "$@"
+fi
+
+case "$(uname -m)" in
+  x86_64|amd64) _b_arch="amd64" ;;
+  aarch64|arm64) _b_arch="arm64" ;;
+  *)
+    printf 'brain-shim: unsupported architecture: %s\n' "$(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+  printf 'brain-shim: curl and tar are required for first-run bootstrap\n' >&2
+  exit 1
+fi
+
+_b_repo="icheer/brain-cli"
+_b_dl_base="${BRAIN_RELEASE_BASE:-https://github.com/${_b_repo}/releases/download}"
+
+_b_resolve_ver() {
+  if [ -n "${BRAIN_VERSION:-}" ]; then
+    case "$BRAIN_VERSION" in
+      v*) printf '%s\n' "$BRAIN_VERSION" ;;
+      *) printf 'v%s\n' "$BRAIN_VERSION" ;;
+    esac
+    return 0
+  fi
+  _b_tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  _b_json=""
+  if [ -n "$_b_tok" ]; then
+    _b_json="$(curl -fsSL -H "Authorization: Bearer ${_b_tok}" "https://api.github.com/repos/${_b_repo}/releases/latest" 2>/dev/null || true)"
+  else
+    _b_json="$(curl -fsSL "https://api.github.com/repos/${_b_repo}/releases/latest" 2>/dev/null || true)"
+  fi
+  _b_ver=""
+  if [ -n "$_b_json" ]; then
+    _b_ver="$(printf '%s\n' "$_b_json" | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"v/v/;s/"$//' || true)"
+  fi
+  if [ -n "$_b_ver" ]; then
+    printf '%s\n' "$_b_ver"
+    return 0
+  fi
+  _b_eff="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${_b_repo}/releases/latest" 2>/dev/null || true)"
+  case "$_b_eff" in
+    */releases/tag/*)
+      _b_ver="${_b_eff##*/releases/tag/}"
+      _b_ver="${_b_ver%%\?*}"
+      _b_ver="${_b_ver%%/}"
+      if [ -n "$_b_ver" ]; then
+        printf '%s\n' "$_b_ver"
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+_b_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+  else
+    printf 'brain-shim: sha256sum, shasum, or openssl is required for verification\n' >&2
+    return 1
+  fi
+}
+
+_b_ver="$(_b_resolve_ver || true)"
+if [ -z "$_b_ver" ]; then
+  printf 'brain-shim: failed to resolve latest release for %s\n' "$_b_repo" >&2
+  exit 1
+fi
+
+_b_base="brain_${_b_ver#v}_${_b_os}_${_b_arch}"
+_b_target_dir="$_b_bin_dir"
+_b_target="$_b_real"
+if [ ! -w "$_b_target_dir" ]; then
+  mkdir -p "$_b_cache_dir"
+  _b_target_dir="$_b_cache_dir"
+  _b_target="$_b_cache_real"
+fi
+
+_b_tmp="$(mktemp -d "${TMPDIR:-/tmp}/brain-shim.XXXXXX")"
+trap 'rm -rf "$_b_tmp"' EXIT INT TERM
+
+printf 'brain: first run — downloading %s (%s/%s)...\n' "$_b_ver" "$_b_os" "$_b_arch" >&2
+curl -fsSL "${_b_dl_base}/${_b_ver}/${_b_base}.tar.gz" -o "${_b_tmp}/${_b_base}.tar.gz"
+curl -fsSL "${_b_dl_base}/${_b_ver}/SHA256SUMS" -o "${_b_tmp}/SHA256SUMS"
+
+_b_want="$(awk -v f="${_b_base}.tar.gz" '$2 == f || $2 == "*"f {print tolower($1); exit}' "${_b_tmp}/SHA256SUMS")"
+if [ -z "$_b_want" ]; then
+  printf 'brain-shim: %s.tar.gz not found in SHA256SUMS\n' "$_b_base" >&2
+  exit 1
+fi
+_b_got="$(_b_sha256 "${_b_tmp}/${_b_base}.tar.gz")"
+if [ "$_b_got" != "$_b_want" ]; then
+  printf 'brain-shim: SHA256 mismatch (expected %s, got %s)\n' "$_b_want" "$_b_got" >&2
+  exit 1
+fi
+
+tar -xzf "${_b_tmp}/${_b_base}.tar.gz" -C "$_b_tmp" "brain${_b_ext}"
+_b_stage="${_b_target_dir}/.brain.tmp.$$"
+cp "${_b_tmp}/brain${_b_ext}" "$_b_stage"
+chmod 0755 "$_b_stage"
+mv -f "$_b_stage" "$_b_target"
+
+rm -rf "$_b_tmp"
+trap - EXIT INT TERM
+
+exec "$_b_target" "$@"
