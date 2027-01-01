@@ -1,0 +1,253 @@
+namespace brain
+
+// 非 2xx 错误体最多读取 1 MiB（再按 400 字节 UTF-8 截断展示），防止上游巨型错误页打爆内存。
+const MAX_ERROR_BODY_BYTES: u64 = 1048576u64
+const READ_CHUNK_BYTES: u64 = 4096u64
+const USER_AGENT: str = "brain/blood-0.0.30-exp"
+
+// 单次流式调用入参封装，避免多个相邻 str 参数错位。
+@derive(std.Eq)
+pub struct ChatCall {
+    pub base_url: str,
+    pub api_key: str,
+    pub model: str,
+    pub prompt: str,
+    pub timeout_secs: u64,
+    pub stream_stdout: bool,
+}
+
+@derive(std.Eq)
+pub enum GatewayOutcome {
+    Ok { result: ChatResult },
+    Err { info: ErrorInfo },
+    StdoutWriteFailed { detail: str },
+}
+
+// 归类传输层/TLS/超时错误；错误消息中绝不回显 API key。
+priv fn classify_client_error(err: http.ClientError, model: str) -> ErrorInfo {
+    let attempted: Vec<str> = [model.clone()]
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => {
+            ErrorInfo {
+                code: EXIT_TIMEOUT,
+                kind: "timeout",
+                message: "request timeout",
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: move attempted,
+            }
+        },
+        _ => {
+            let detail = err.describe()
+            ErrorInfo {
+                code: EXIT_UPSTREAM,
+                kind: "network",
+                message: "network error: $detail",
+                retryable: true,
+                upstream_status: 0u64,
+                attempted_models: move attempted,
+            }
+        },
+    }
+}
+
+priv fn bytes_to_valid_utf8_lossy(bs: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => {
+            let out = std.bytes.Bytes.with_capacity(bs.len)
+            let i: u64 = 0u64
+            while i < bs.len {
+                let b = bs[i]
+                if b < 128u8 {
+                    out.push_byte(b)
+                }
+                i += 1u64
+            }
+            out.to_str() ?? ""
+        },
+    }
+}
+
+/// 发起单次流式 POST `/chat/completions`（实验版零重试、零重定向）：
+/// - 经由 `http.Client.open` + `read_body` 增量拉取响应体并即时送入 `SseParser`；
+/// - `--stream` 开启时，每解析出非空正文增量立即写 stdout，已输出后不重试；
+/// - 非 2xx（含 3xx 重定向、401/403/429/404/5xx）一律直接返回对应错误，绝不跟随重定向或降级明文。
+pub fn stream_chat(
+    call: ChatCall,
+    mut streamed_out: bool,
+) -> GatewayOutcome needs { http.Client, std.sys.Stdio } {
+    let url = call.base_url.clone()
+    url.push("/chat/completions")
+    let req_body = encode_chat_request(call.model, call.prompt)
+    let budget_ms = call.timeout_secs * 1000u64
+    let connect_ms = std.num.min(10_000u64, budget_ms)
+    let timeout_cfg = http.ClientTimeout {
+        connect_ms,
+        headers_ms: budget_ms,
+        total_ms: budget_ms,
+        idle_ms: budget_ms,
+    }
+
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post(url)
+            .with_json_body(req_body)
+            .with_bearer(call.api_key)?
+            .with_header("Accept", "text/event-stream")?
+            .with_header("User-Agent", USER_AGENT)?
+            .with_timeout(timeout_cfg)
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => {
+            return GatewayOutcome.Err {
+                info: ErrorInfo {
+                    code: EXIT_USAGE,
+                    kind: "usage",
+                    message: "invalid HTTP header (check BRAIN_API_KEY)",
+                    retryable: false,
+                    upstream_status: 0u64,
+                    attempted_models: [],
+                },
+            }
+        },
+    }
+
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        e => return GatewayOutcome.Err { info: classify_client_error(e, call.model) },
+    }
+
+    let (status, _hdrs, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    // 非 2xx（含 3xx 重定向）均不放行、不跟随，读取截断错误体后分类返回。
+    if status < 200u16 || status >= 300u16 {
+        let err_buf = std.bytes.Bytes.new()
+        loop {
+            let chunk_res: Option<http.ClientBodyChunk> = try {
+                let c = http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+                .Some(c)
+            } catch {
+                http.ClientError.Request { .. } => .None,
+                http.ClientError.Response { .. } => .None,
+            }
+            let .Some(c) = chunk_res else { break }
+            if c.data.len() > 0u64 {
+                let remaining = MAX_ERROR_BODY_BYTES - err_buf.len()
+                if remaining > 0u64 {
+                    let take = std.num.min(remaining, c.data.len())
+                    err_buf.push_bytes(c.data.view_of()[0u64..take])
+                }
+            }
+            if c.done || err_buf.len() >= MAX_ERROR_BODY_BYTES {
+                break
+            }
+        }
+        let body_text = truncate_utf8(bytes_to_valid_utf8_lossy(err_buf.view_of()), 400u64)
+        return GatewayOutcome.Err {
+            info: classify_status_error(status.to_u64(), body_text, [call.model.clone()]),
+        }
+    }
+
+    let parser = SseParser.new()
+    let write_failed: Option<str> = .None
+    loop {
+        let c: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, READ_CHUNK_BYTES)?
+        } catch {
+            e => return GatewayOutcome.Err { info: classify_client_error(e, call.model) },
+        }
+        if c.data.len() > 0u64 {
+            let deltas = parser.feed_bytes(c.data.view_of())
+            if call.stream_stdout && write_failed.is_none() {
+                for d in deltas {
+                    if d.content.len() > 0u64 {
+                        try {
+                            std.sys.Stdio.write_out(d.content)?
+                            streamed_out = true
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                write_failed = .Some("failed writing streamed output to stdout")
+                                break
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        if c.done || parser.is_stopped() || write_failed.is_some() {
+            break
+        }
+    }
+
+    let trailing: Vec<Delta> = []
+    let outcome = parser.finish(mut trailing)
+    if call.stream_stdout && write_failed.is_none() {
+        for d in trailing {
+            if d.content.len() > 0u64 {
+                try {
+                    std.sys.Stdio.write_out(d.content)?
+                    streamed_out = true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        write_failed = .Some("failed writing streamed output to stdout")
+                        break
+                    },
+                }
+            }
+        }
+    }
+
+    if write_failed is .Some(detail) {
+        return GatewayOutcome.StdoutWriteFailed { detail }
+    }
+
+    match outcome {
+        StreamFinish.Ok { result } => GatewayOutcome.Ok { result },
+        StreamFinish.StatusError { err } => {
+            GatewayOutcome.Err {
+                info: classify_status_error(err.status, err.body, [call.model.clone()]),
+            }
+        },
+        StreamFinish.Incomplete { end, chars } => {
+            GatewayOutcome.Err {
+                info: ErrorInfo {
+                    code: EXIT_UPSTREAM,
+                    kind: "incomplete",
+                    message: "stream ended without finish_reason ($end, $chars chars received) - the answer may be truncated",
+                    retryable: true,
+                    upstream_status: 0u64,
+                    attempted_models: [call.model.clone()],
+                },
+            }
+        },
+        StreamFinish.Empty { detail } => {
+            GatewayOutcome.Err {
+                info: ErrorInfo {
+                    code: EXIT_UPSTREAM,
+                    kind: "network",
+                    message: detail,
+                    retryable: true,
+                    upstream_status: 0u64,
+                    attempted_models: [call.model.clone()],
+                },
+            }
+        },
+        StreamFinish.Interrupted { detail } => {
+            GatewayOutcome.Err {
+                info: ErrorInfo {
+                    code: EXIT_UPSTREAM,
+                    kind: "network",
+                    message: detail,
+                    retryable: true,
+                    upstream_status: 0u64,
+                    attempted_models: [call.model.clone()],
+                },
+            }
+        },
+    }
+}

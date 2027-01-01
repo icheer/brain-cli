@@ -1,0 +1,466 @@
+namespace brain
+
+// SSE 行缓冲、跨行 JSON 片段与非 SSE 响应兜底缓冲上限（对齐 Go 版 internal/gateway/sse.go）。
+const MAX_SSE_LINE_BYTES: u64 = 1048576u64
+const MAX_SSE_FRAGMENT_BYTES: u64 = 1048576u64
+const MAX_NON_SSE_BYTES: u64 = 4096u64
+
+@derive(std.Eq)
+pub struct Delta {
+    pub content: str,
+    pub reasoning: str,
+}
+
+@derive(std.Eq)
+pub struct StreamStatusError {
+    pub status: u64,
+    pub body: str,
+}
+
+@derive(std.Eq)
+pub struct ChatResult {
+    pub content: str,
+    pub thinking: str,
+    pub finish_reason: str,
+    pub usage: Option<Usage>,
+}
+
+// SSE 流收尾判定结果：成功 / 流内错误 / 缺 finish_reason 截断 / 空响应 / 行超限中断。
+@derive(std.Eq)
+pub enum StreamFinish {
+    Ok { result: ChatResult },
+    StatusError { err: StreamStatusError },
+    Incomplete { end: str, chars: u64 },
+    Empty { detail: str },
+    Interrupted { detail: str },
+}
+
+priv struct ParsedStreamError {
+    message: str,
+    err_type: str,
+    code_str: str,
+    has_code: bool,
+    code_num: Option<i64>,
+}
+
+priv struct ParsedChunk {
+    error: Option<ParsedStreamError>,
+    has_choices: bool,
+    content: str,
+    reasoning: str,
+    finish_reason: str,
+    usage: Option<Usage>,
+}
+
+// 将流内 error 的字符串 code/type 归一为 HTTP 状态语义（对齐 Go 版 mapErrorCodeString）。
+priv fn map_error_code_string(s: str) -> u64 {
+    let lower = std.text.ascii_lower_str(s.trim())
+    match lower {
+        "model_not_found" => 404u64,
+        "invalid_api_key" | "authentication_error" | "unauthorized" => 401u64,
+        "insufficient_quota" | "permission_denied" | "forbidden" => 403u64,
+        "rate_limit_exceeded" | "rate_limited" => 429u64,
+        "invalid_request_error" | "bad_request" => 400u64,
+        _ => 0u64,
+    }
+}
+
+// 将流内 error 事件的 code/type 归一为 HTTP 状态码；无法解析时兜底 502。
+priv fn err_event_code(e: ParsedStreamError) -> u64 {
+    if e.code_num is .Some(n) {
+        if n >= 100i64 && n < 600i64 {
+            return n.to_u64()
+        }
+    }
+    if e.code_str.len() > 0u64 {
+        let parsed: Option<i64> = try {
+            let n = std.num.parse_i64(e.code_str)?
+            .Some(n)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) {
+            if n >= 100i64 && n < 600i64 {
+                return n.to_u64()
+            }
+        }
+        let mapped = map_error_code_string(e.code_str)
+        if mapped != 0u64 {
+            return mapped
+        }
+    }
+    let mapped_type = map_error_code_string(e.err_type)
+    if mapped_type != 0u64 {
+        return mapped_type
+    }
+    502u64
+}
+
+priv fn status_err_from_stream_error(e: ParsedStreamError) -> StreamStatusError {
+    let body = if e.has_code && e.code_str.len() > 0u64 {
+        "${e.message} (type=${e.err_type}, code=${e.code_str})"
+    } else {
+        "${e.message} (type=${e.err_type})"
+    }
+    StreamStatusError {
+        status: err_event_code(e),
+        body: truncate_utf8(body, 400u64),
+    }
+}
+
+priv fn extract_stream_error(ev: view std.json.Value) -> Option<ParsedStreamError> {
+    if !ev.is_object() {
+        return .None
+    }
+    let message: str = if ev.get_view("message") is .Some(mv) {
+        mv.as_str() ?? ""
+    } else {
+        ""
+    }
+    let err_type: str = if ev.get_view("type") is .Some(tv) {
+        tv.as_str() ?? ""
+    } else {
+        ""
+    }
+    let has_code: bool = false
+    let code_str: str = ""
+    let code_num: Option<i64> = .None
+    if ev.get_view("code") is .Some(cv) {
+        if !cv.is_null() {
+            has_code = true
+            if cv.as_i64() is .Some(n) {
+                code_num = .Some(n)
+                let s = std.text.with_capacity(16u64)
+                std.text.push_i64(mut s, n)
+                code_str = s
+            } else if cv.as_f64() is .Some(f) {
+                let n = f.to_i64()
+                code_num = .Some(n)
+                let s = std.text.with_capacity(16u64)
+                std.text.push_i64(mut s, n)
+                code_str = s
+            } else if cv.as_str() is .Some(s) {
+                code_str = s
+            }
+        }
+    }
+    .Some(ParsedStreamError {
+        message,
+        err_type,
+        code_str,
+        has_code,
+        code_num,
+    })
+}
+
+// 解析单条 SSE data 负载：仅当包含 error / choices(非空) / usage 之一时视为有效块；
+// 空 JSON 对象（如 {} 或多行缩进中单独成行的嵌套对象）返回 None，留给后续片段拼接。
+priv fn parse_chunk(payload: str) -> Option<ParsedChunk> {
+    let val: std.json.Value = try {
+        std.json.Value.parse(payload)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !val.is_object() {
+        return .None
+    }
+
+    let err_opt: Option<ParsedStreamError> = .None
+    if val.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            let .Some(parsed_err) = extract_stream_error(ev) else {
+                return .None
+            }
+            err_opt = .Some(parsed_err)
+        }
+    }
+
+    let has_choices: bool = false
+    let content: str = ""
+    let reasoning: str = ""
+    let finish_reason: str = ""
+    if val.get_view("choices") is .Some(cv) {
+        if cv.is_array() && cv.len() > 0u64 {
+            has_choices = true
+            if cv.at_view(0u64) is .Some(c0) {
+                if c0.is_object() {
+                    if c0.get_view("finish_reason") is .Some(fr) {
+                        finish_reason = fr.as_str() ?? ""
+                    }
+                    if c0.get_view("delta") is .Some(dv) {
+                        if dv.is_object() {
+                            if dv.get_view("content") is .Some(v) {
+                                content = v.as_str() ?? ""
+                            }
+                            // 优先读取 reasoning_content（DeepSeek/one-api），否则回退 reasoning（OpenRouter）
+                            let rc: str = if dv.get_view("reasoning_content") is .Some(v) {
+                                v.as_str() ?? ""
+                            } else {
+                                ""
+                            }
+                            if rc.len() > 0u64 {
+                                reasoning = rc
+                            } else if dv.get_view("reasoning") is .Some(v) {
+                                reasoning = v.as_str() ?? ""
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let usage_opt: Option<Usage> = .None
+    if val.get_view("usage") is .Some(uv) {
+        if uv.is_object() {
+            let pt = if uv.get_view("prompt_tokens") is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+            let ct = if uv.get_view("completion_tokens") is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+            let tt = if uv.get_view("total_tokens") is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+            usage_opt = .Some(Usage {
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                total_tokens: tt,
+            })
+        }
+    }
+
+    if err_opt.is_none() && !has_choices && usage_opt.is_none() {
+        return .None
+    }
+    .Some(ParsedChunk {
+        error: err_opt,
+        has_choices,
+        content,
+        reasoning,
+        finish_reason,
+        usage: usage_opt,
+    })
+}
+
+// 统计有效 UTF-8 字节串的 Unicode 标量数（对应 Go 版 len([]rune(...))）。
+priv fn count_utf8_chars(bytes: [u8]) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+// 增量 SSE 帧解析器：支持任意分片边界（含切开 UTF-8 / BOM / CRLF / 多行 data JSON）。
+pub struct SseParser {
+    line_buf: std.bytes.Bytes,
+    fragment: std.bytes.Bytes,
+    non_sse_buf: std.bytes.Bytes,
+    content: std.bytes.Bytes,
+    thinking: std.bytes.Bytes,
+    finish_reason: str,
+    usage: Option<Usage>,
+    stream_error: Option<StreamStatusError>,
+    first_line: bool,
+    saw_sse_data: bool,
+    saw_done: bool,
+    line_overflow: bool,
+}
+
+pub fn SseParser.new() -> SseParser {
+    SseParser {
+        line_buf: std.bytes.Bytes.new(),
+        fragment: std.bytes.Bytes.new(),
+        non_sse_buf: std.bytes.Bytes.new(),
+        content: std.bytes.Bytes.new(),
+        thinking: std.bytes.Bytes.new(),
+        finish_reason: "",
+        usage: .None,
+        stream_error: .None,
+        first_line: true,
+        saw_sse_data: false,
+        saw_done: false,
+        line_overflow: false,
+    }
+}
+
+pub fn SseParser.is_stopped(p: SseParser) -> bool {
+    p.saw_done || p.stream_error.is_some() || p.line_overflow
+}
+
+// 处理一行完整文本（不含 LF）：剥离首行 UTF-8 BOM 与行尾 CR，再按 WHATWG SSE 规则拼接解析。
+priv fn process_line(mut p: SseParser, raw_line: [u8], mut deltas: Vec<Delta>) {
+    let start: u64 = 0u64
+    if p.first_line {
+        p.first_line = false
+        // 剥离代理可能注入的流首 UTF-8 BOM（EF BB BF），避免首块正文丢失。
+        if raw_line.len >= 3u64 && raw_line[0u64] == 0xEFu8 && raw_line[1u64] == 0xBBu8 && raw_line[2u64] == 0xBFu8 {
+            start = 3u64
+        }
+    }
+    let end: u64 = raw_line.len
+    if end > start && raw_line[end - 1u64] == 13u8 {
+        end -= 1u64
+    }
+    let line = raw_line[start..end]
+    if line.len == 0u64 {
+        // 空行是事件边界：未闭合的多行片段作废。
+        p.fragment.clear()
+        return
+    }
+    if line[0u64] == 58u8 {
+        // 网关 keep-alive 注释行（以 ':' 开头）。
+        return
+    }
+    if !std.bytes.starts_with(line, "data:") {
+        // 兜底缓存前 4 KiB 非 SSE 行，用于识别 HTTP 200 下网关直出的普通 JSON 错误体。
+        if !p.saw_sse_data && p.non_sse_buf.len() < MAX_NON_SSE_BYTES {
+            p.non_sse_buf.push_bytes(line)
+            p.non_sse_buf.push_byte(10u8)
+        }
+        return
+    }
+    p.saw_sse_data = true
+    let payload_bytes = std.bytes.trim_ascii(line[5u64..])
+    if std.bytes.eq(payload_bytes, "[DONE]") {
+        p.saw_done = true
+        return
+    }
+    let payload_str: str = try {
+        std.text.from_utf8_slice(payload_bytes)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+
+    // 跨多行 data 事件按 LF 拼接；若已有 '{' 开头的片段，先拼接再解析，防止嵌套对象行被提前误派发。
+    let payload: str = payload_str
+    if p.fragment.len() > 0u64 {
+        let frag_str = p.fragment.to_str() ?? ""
+        let joined = std.text.with_capacity(frag_str.len() + 1u64 + payload.len())
+        joined.push(frag_str)
+        joined.push("\n")
+        joined.push(payload)
+        if parse_chunk(joined).is_some() || frag_str.trim().starts_with("{") {
+            payload = joined
+        }
+    }
+    let parsed = parse_chunk(payload)
+    p.fragment.clear()
+    let .Some(ch) = parsed else {
+        if payload.len() <= MAX_SSE_FRAGMENT_BYTES {
+            p.fragment.push_str(payload)
+        }
+        return
+    }
+
+    if ch.error is .Some(se) {
+        p.stream_error = .Some(status_err_from_stream_error(se))
+        return
+    }
+    if ch.usage is .Some(u) {
+        p.usage = .Some(u)
+    }
+    if !ch.has_choices {
+        return
+    }
+    if ch.content.len() > 0u64 || ch.reasoning.len() > 0u64 {
+        p.content.push_str(ch.content)
+        p.thinking.push_str(ch.reasoning)
+        deltas.push(Delta {
+            content: ch.content,
+            reasoning: ch.reasoning,
+        })
+    }
+    if ch.finish_reason.len() > 0u64 {
+        p.finish_reason = ch.finish_reason
+    }
+}
+
+/// 增量喂入原始响应体字节分片，每遇到完整 LF 行立即解析并返回本批产出的增量。
+pub fn SseParser.feed_bytes(mut p: SseParser, chunk: [u8]) -> Vec<Delta> {
+    let deltas: Vec<Delta> = []
+    if p.is_stopped() || chunk.len == 0u64 {
+        return deltas
+    }
+    let pos: u64 = 0u64
+    let n: u64 = chunk.len
+    while pos < n && !p.is_stopped() {
+        let nl = std.bytes.find_byte(chunk, pos, n, 10u8)
+        let seg = chunk[pos..nl]
+        if p.line_buf.len() + seg.len > MAX_SSE_LINE_BYTES {
+            p.line_overflow = true
+            break
+        }
+        p.line_buf.push_bytes(seg)
+        if nl < n {
+            let line_copy = p.line_buf.view_of().to_vec()
+            p.line_buf.clear()
+            process_line(mut p, line_copy.view_of(), mut deltas)
+            pos = nl + 1u64
+        } else {
+            pos = n
+        }
+    }
+    deltas
+}
+
+/// 在流结束（EOF 或 [DONE]）时刷出尾部未换行残留，并校验 finish_reason 完整性。
+pub fn SseParser.finish(mut p: SseParser, mut trailing_deltas: Vec<Delta>) -> StreamFinish {
+    if p.line_overflow {
+        return StreamFinish.Interrupted { detail: "stream interrupted: SSE line exceeds 1 MiB limit" }
+    }
+    if !p.is_stopped() && p.line_buf.len() > 0u64 {
+        let line_copy = p.line_buf.view_of().to_vec()
+        p.line_buf.clear()
+        process_line(mut p, line_copy.view_of(), mut trailing_deltas)
+    }
+    if p.stream_error is .Some(se) {
+        return StreamFinish.StatusError { err: StreamStatusError { status: se.status, body: se.body.clone() } }
+    }
+    let content_str = p.content.to_str() ?? ""
+    let thinking_str = p.thinking.to_str() ?? ""
+    if content_str.len() == 0u64 && thinking_str.len() == 0u64 && p.finish_reason.len() == 0u64 {
+        let raw_non_sse = (p.non_sse_buf.to_str() ?? "").trim()
+        if raw_non_sse.len() > 0u64 {
+            let plain_err: Option<StreamStatusError> = try {
+                let v = std.json.Value.parse(raw_non_sse)?
+                if v.is_object() {
+                    if v.get_view("error") is .Some(ev) {
+                        if extract_stream_error(ev) is .Some(se) {
+                            if se.message.len() > 0u64 || se.err_type.len() > 0u64 || se.has_code {
+                                return StreamFinish.StatusError { err: status_err_from_stream_error(se) }
+                            }
+                        }
+                    }
+                }
+                .None
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if plain_err is .Some(se) {
+                return StreamFinish.StatusError { err: se }
+            }
+            let snippet = one_line(raw_non_sse, 200u64)
+            return StreamFinish.Empty {
+                detail: "stream produced no content (gateway misbehaving) (response snippet: $snippet)",
+            }
+        }
+        return StreamFinish.Empty {
+            detail: "stream produced no content (gateway misbehaving)",
+        }
+    }
+    // 严格要求以非空 finish_reason 收尾，防止中转站补发 [DONE] 掩盖截断（exit 5 / incomplete）。
+    if p.finish_reason.len() == 0u64 {
+        let end = if p.saw_done { "done" } else { "eof" }
+        let chars = count_utf8_chars(p.content.view_of()) + count_utf8_chars(p.thinking.view_of())
+        return StreamFinish.Incomplete { end, chars }
+    }
+    StreamFinish.Ok {
+        result: ChatResult {
+            content: content_str,
+            thinking: thinking_str,
+            finish_reason: p.finish_reason.clone(),
+            usage: p.usage,
+        },
+    }
+}

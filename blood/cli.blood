@@ -1,0 +1,143 @@
+namespace brain
+
+// ask 子命令的解析结果（阶段 1-2 仅开放声明范围内的标志，其余显式报错）。
+@derive(std.Eq)
+pub struct AskOpts {
+    pub model: str = "",
+    pub json_out: bool = false,
+    pub stream: bool = false,
+    pub dry_run: bool = false,
+    pub timeout: i64 = 0i64,
+    pub prompts: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub enum CliAction {
+    ShowRootHelp,
+    ShowAskHelp,
+    RunAsk { opts: AskOpts },
+    ParseError { message: str },
+}
+
+// 根帮助文案：明确标注实验版、blood 0.0.30 与仅限测试数据使用。
+pub fn root_help_text() -> str {
+    "brain (experimental / blood 0.0.30, test data only) - OpenAI-compatible LLM CLI\n\nNotice:\n  Experimental Blood 0.0.30 build for local/test gateways and test data only.\n  Do not use real production API keys or sensitive data.\n\nUsage:\n  brain ask [-m MODEL] [--json|--stream|--dry-run] [--timeout N] PROMPT\n\nEnvironment:\n  BRAIN_BASE_URL       https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]\n  BRAIN_API_KEY        Bearer token (test key only)\n  BRAIN_DEFAULT_MODEL  Default model ID when -m is omitted\n"
+}
+
+// ask 子命令帮助文案：同样显式声明实验版/blood 0.0.30/仅测试数据及支持标志范围。
+pub fn ask_help_text() -> str {
+    "brain ask (experimental / blood 0.0.30, test data only)\n\nUsage:\n  brain ask [-m MODEL] [--json|--stream|--dry-run] [--timeout N] PROMPT\n\nFlags:\n  -m, --model MODEL    model ID (defaults to BRAIN_DEFAULT_MODEL)\n  --json               single-line JSON output\n  --stream             stream content deltas to stdout incrementally\n  --dry-run            print assembled request shape as single-line JSON (zero network)\n  --timeout N          timeout in seconds (0-86400; default 300)\n  -h, --help           help for ask\n"
+}
+
+priv fn parse_timeout_i64(raw: str) -> Option<i64> {
+    try {
+        let v = std.num.parse_i64(raw)?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+// 手写严格参数解析器：
+// - 支持 -m/--model、--json、--stream、--dry-run、--timeout、-h/--help 与 -- 分隔符；
+// - 声明范围外的子命令和标志全部显式返回 ParseError（exit 1），不静默忽略；
+// - --timeout 允许负数通过词法解析，交由 run_ask 范围校验以匹配 Go 版 --json 完整错误壳。
+pub fn parse_cli(args: [str]) -> CliAction {
+    if args.len == 0u64 {
+        return CliAction.ShowRootHelp
+    }
+    let first = args[0u64]
+    if first == "-h" || first == "--help" || first == "help" {
+        if first == "help" && args.len >= 2u64 && args[1u64] == "ask" {
+            return CliAction.ShowAskHelp
+        }
+        return CliAction.ShowRootHelp
+    }
+    if first != "ask" {
+        if first.starts_with("-") {
+            return CliAction.ParseError { message: "unknown flag: $first" }
+        }
+        return CliAction.ParseError { message: "unsupported command \"$first\" (experimental build supports: ask)" }
+    }
+
+    let opts = AskOpts {}
+    let i: u64 = 1u64
+    let end_of_flags: bool = false
+    while i < args.len {
+        let arg = args[i]
+        if end_of_flags {
+            opts.prompts.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            end_of_flags = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            return CliAction.ShowAskHelp
+        }
+        if arg == "--json" {
+            opts.json_out = true
+            i += 1u64
+            continue
+        }
+        if arg == "--stream" {
+            opts.stream = true
+            i += 1u64
+            continue
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+            continue
+        }
+        if arg == "-m" || arg == "--model" {
+            if i + 1u64 >= args.len {
+                return CliAction.ParseError { message: "flag needs an argument: $arg" }
+            }
+            opts.model = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--model=") {
+            opts.model = arg[8u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-m=") {
+            opts.model = arg[3u64..].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "--timeout" {
+            if i + 1u64 >= args.len {
+                return CliAction.ParseError { message: "flag needs an argument: --timeout" }
+            }
+            let raw = args[i + 1u64]
+            let .Some(v) = parse_timeout_i64(raw) else {
+                return CliAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("--timeout=") {
+            let raw = arg[10u64..]
+            let .Some(v) = parse_timeout_i64(raw) else {
+                return CliAction.ParseError { message: "invalid argument \"$raw\" for \"--timeout\" flag" }
+            }
+            opts.timeout = v
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            return CliAction.ParseError { message: "unsupported or unknown flag: $arg" }
+        }
+        opts.prompts.push(arg.clone())
+        i += 1u64
+    }
+    CliAction.RunAsk { opts }
+}

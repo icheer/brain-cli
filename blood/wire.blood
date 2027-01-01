@@ -1,0 +1,162 @@
+namespace brain
+
+// Token 用量统计（对应 Go 版 gateway.Usage）。
+@derive(std.Eq, Copy)
+pub struct Usage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+}
+
+// --json 单行输出负载结构，避免调用方传多个相邻 str 参数错位。
+@derive(std.Eq)
+pub struct AskJsonPayload {
+    pub content: str = "",
+    pub thinking: str = "",
+    pub model: str = "",
+    pub requested_model: str = "",
+    pub usage: Option<Usage> = .None,
+    pub latency_ms: u64 = 0u64,
+    pub finish_reason: str = "",
+    pub error: Option<ErrorInfo> = .None,
+}
+
+// 使用标准库 RFC 8259 转义函数序列化 error 对象，精确控制 omitempty 字段。
+priv fn push_json_error(mut out: std.bytes.Bytes, e: ErrorInfo) {
+    out.push_str("{\"code\":")
+    out.push_u64(e.code.to_u64())
+    out.push_str(",\"type\":")
+    std.json.push_str(mut out, e.kind)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"retryable\":")
+    if e.retryable {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    if e.upstream_status > 0u64 {
+        out.push_str(",\"upstream_status\":")
+        out.push_u64(e.upstream_status)
+    }
+    if e.attempted_models.len() > 0u64 {
+        out.push_str(",\"attempted_models\":[")
+        let i: u64 = 0u64
+        while i < e.attempted_models.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, e.attempted_models[i])
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+}
+
+// 序列化 OpenAI Chat Completions 流式请求体（固定 stream=true + include_usage=true）。
+pub fn encode_chat_request(model: str, prompt: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prompt.len() + model.len() + 128u64)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, prompt)
+    out.push_str("}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+    out.to_str() ?? ""
+}
+
+// 序列化 --dry-run 单行 JSON（与 Go 版 dryRunOut 核对字段一致，零网络请求）。
+pub fn encode_dry_run(model: str, prompt: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prompt.len() + model.len() + 128u64)
+    out.push_str("{\"requested_model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"chain\":[")
+    std.json.push_str(mut out, model)
+    out.push_str("],\"text_bytes\":")
+    out.push_u64(prompt.len())
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, prompt)
+    out.push_str("}]}]}")
+    out.to_str() ?? ""
+}
+
+// 序列化早期互斥标志错误的 --json 精简外壳（对齐 Go 版 runAsk 前置 defer 输出）。
+pub fn encode_early_error_json(e: ErrorInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"error\":")
+    push_json_error(mut out, e)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+// 序列化完整 --json 单对象（成败恒定一个对象，thinking 仅非空时输出，usage/error 恒定存在）。
+pub fn encode_ask_json(p: AskJsonPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.content.len() + p.thinking.len() + 256u64)
+    out.push_str("{\"content\":")
+    std.json.push_str(mut out, p.content)
+    if p.thinking.len() > 0u64 {
+        out.push_str(",\"thinking\":")
+        std.json.push_str(mut out, p.thinking)
+    }
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, p.model)
+    out.push_str(",\"requested_model\":")
+    std.json.push_str(mut out, p.requested_model)
+    out.push_str(",\"usage\":")
+    if p.usage is .Some(u) {
+        out.push_str("{\"prompt_tokens\":")
+        out.push_i64(u.prompt_tokens)
+        out.push_str(",\"completion_tokens\":")
+        out.push_i64(u.completion_tokens)
+        out.push_str(",\"total_tokens\":")
+        out.push_i64(u.total_tokens)
+        out.push_byte(125u8)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"latency_ms\":")
+    out.push_u64(p.latency_ms)
+    out.push_str(",\"finish_reason\":")
+    std.json.push_str(mut out, p.finish_reason)
+    out.push_str(",\"error\":")
+    if p.error is .Some(e) {
+        push_json_error(mut out, e)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+// 按 UTF-8 字符边界截断字符串，绝不切碎多字节汉字或 emoji。
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    let out = s[0u64..cut].clone()
+    out.push("…")
+    out
+}
+
+// 折叠换行为空格并按 UTF-8 边界截断，供单行日志和错误片段使用。
+pub fn one_line(s: str, max_bytes: u64) -> str {
+    let folded = s.trim().replace("\r\n", " ").replace("\n", " ")
+    truncate_utf8(folded, max_bytes)
+}
+
+// 保证正文以恰好一个换行符结尾（对齐 DESIGN.md 3.2 stdout 换行约定）。
+pub fn ensure_single_newline(s: str) -> str {
+    let bs: [u8] = s
+    let end: u64 = bs.len
+    while end > 0u64 && bs[end - 1u64] == 10u8 {
+        end -= 1u64
+    }
+    let out = std.text.with_capacity(end + 1u64)
+    out.push(s[0u64..end])
+    out.push("\n")
+    out
+}

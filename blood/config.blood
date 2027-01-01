@@ -1,0 +1,319 @@
+namespace brain
+
+// 默认整体超时 300 秒、上限 86400 秒（与 Go 版 config.go / cmd/errors.go 对齐）。
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300u64
+pub const MAX_TIMEOUT_SECS: i64 = 86400i64
+
+// 实验版仅从环境变量读取配置，绝不读取 .env 或宿主真实 config.yaml。
+@derive(std.Eq)
+pub struct EnvConfig {
+    pub base_url: str,
+    pub api_key: str,
+    pub default_model: str,
+}
+
+// 校验并归一化后的网关目标，显式区分明文回环与 HTTPS，用于约束 Client.Reactor 配置。
+@derive(std.Eq)
+pub struct BaseUrlTarget {
+    pub base_url: str,
+    pub is_https: bool,
+}
+
+@derive(std.Eq)
+pub enum BaseUrlError {
+    Missing,
+    Disallowed { detail: str },
+}
+
+// 仅读取 BRAIN_BASE_URL / BRAIN_API_KEY / BRAIN_DEFAULT_MODEL，不引入自定义 CA 环境变量。
+pub fn load_env_config() -> EnvConfig needs { std.sys.Env } {
+    EnvConfig {
+        base_url: std.sys.Env.var("BRAIN_BASE_URL") ?? "",
+        api_key: std.sys.Env.var("BRAIN_API_KEY") ?? "",
+        default_model: std.sys.Env.var("BRAIN_DEFAULT_MODEL") ?? "",
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let end: u64 = bs.len
+    while end > 0u64 && bs[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn is_ascii_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_port_bytes(bs: [u8]) -> Option<u16> {
+    if bs.len == 0u64 || bs.len > 5u64 || !is_ascii_digits(bs) {
+        return .None
+    }
+    let port: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        port = port * 10u64 + (bs[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    if port == 0u64 || port > 65535u64 {
+        return .None
+    }
+    .Some(port.to_u16())
+}
+
+// 校验 HTTPS 主机名：允许合法 DNS 主机名（含 localhost）、IPv4 或方括号 IPv6 字面量。
+priv fn is_valid_https_host(host: [u8]) -> bool {
+    if host.len == 0u64 || host.len > 253u64 {
+        return false
+    }
+    // 方括号包裹的 IPv6 字面量，例如 [::1]
+    if host[0u64] == 91u8 {
+        if host.len < 4u64 || host[host.len - 1u64] != 93u8 {
+            return false
+        }
+        let inner = host[1u64..host.len - 1u64]
+        let has_colon: bool = false
+        let i: u64 = 0u64
+        while i < inner.len {
+            let b = inner[i]
+            let is_hex = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 70u8)
+                || (b >= 97u8 && b <= 102u8)
+            if b == 58u8 {
+                has_colon = true
+            } else if !is_hex && b != 46u8 {
+                return false
+            }
+            i += 1u64
+        }
+        return has_colon
+    }
+    // 禁止首尾为 '.' 或 '-'，禁止连续 ".."
+    if host[0u64] == 46u8 || host[host.len - 1u64] == 46u8 {
+        return false
+    }
+    let label_count: u64 = 0u64
+    let all_numeric_labels: bool = true
+    let ipv4_valid: bool = true
+    let pos: u64 = 0u64
+    while pos < host.len {
+        let dot = std.bytes.find_byte(host, pos, host.len, 46u8)
+        let label = host[pos..dot]
+        if label.len == 0u64 || label.len > 63u64 {
+            return false
+        }
+        if label[0u64] == 45u8 || label[label.len - 1u64] == 45u8 {
+            return false
+        }
+        let label_digits: bool = true
+        let octet: u64 = 0u64
+        let j: u64 = 0u64
+        while j < label.len {
+            let b = label[j]
+            let is_digit = b >= 48u8 && b <= 57u8
+            let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if !is_digit && !is_alpha && b != 45u8 {
+                return false
+            }
+            if is_digit {
+                if octet <= 255u64 {
+                    octet = octet * 10u64 + (b - 48u8).to_u64()
+                }
+            } else {
+                label_digits = false
+            }
+            j += 1u64
+        }
+        if !label_digits {
+            all_numeric_labels = false
+        } else if label.len > 3u64 || octet > 255u64 {
+            ipv4_valid = false
+        }
+        label_count += 1u64
+        if dot < host.len {
+            pos = dot + 1u64
+        } else {
+            pos = host.len
+        }
+    }
+    // 全数字标签必须恰好是合法的 4 段 IPv4（拒绝 999.999.999.999 或单段纯数字主机）
+    if all_numeric_labels {
+        return label_count == 4u64 && ipv4_valid
+    }
+    true
+}
+
+// 校验 HTTPS authority（host[:port]），拒绝空端口、多重冒号与非法主机。
+priv fn is_valid_https_authority(auth: [u8]) -> bool {
+    if auth.len == 0u64 {
+        return false
+    }
+    if auth[0u64] == 91u8 {
+        let close = std.bytes.find_byte(auth, 0u64, auth.len, 93u8)
+        if close >= auth.len {
+            return false
+        }
+        let host = auth[0u64..close + 1u64]
+        if !is_valid_https_host(host) {
+            return false
+        }
+        if close + 1u64 == auth.len {
+            return true
+        }
+        if auth[close + 1u64] != 58u8 {
+            return false
+        }
+        return parse_port_bytes(auth[close + 2u64..]).is_some()
+    }
+    let colon = std.bytes.find_byte(auth, 0u64, auth.len, 58u8)
+    if colon < auth.len {
+        let host = auth[0u64..colon]
+        let port = auth[colon + 1u64..]
+        // 端口段内不允许再出现冒号
+        if std.bytes.find_byte(port, 0u64, port.len, 58u8) < port.len {
+            return false
+        }
+        return is_valid_https_host(host) && parse_port_bytes(port).is_some()
+    }
+    is_valid_https_host(auth)
+}
+
+// 判断 base_url 是否已含 OpenAI 兼容版本段（/v<数字> 或 /v<数字>beta/openai）。
+priv fn has_openai_version_suffix(base: str) -> bool {
+    let bs: [u8] = base
+    let n: u64 = bs.len
+    if base.ends_with("beta/openai") {
+        let prefix_len = n - 11u64
+        let slash = prefix_len
+        while slash > 0u64 && bs[slash - 1u64] != 47u8 {
+            slash -= 1u64
+        }
+        if slash > 0u64 && prefix_len >= slash + 2u64 && bs[slash] == 118u8 {
+            if is_ascii_digits(bs[slash + 1u64..prefix_len]) {
+                return true
+            }
+        }
+    }
+    let slash = n
+    while slash > 0u64 && bs[slash - 1u64] != 47u8 {
+        slash -= 1u64
+    }
+    if slash > 0u64 && n >= slash + 2u64 && bs[slash] == 118u8 {
+        if is_ascii_digits(bs[slash + 1u64..n]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_v1_if_needed(trimmed: str) -> str {
+    if has_openai_version_suffix(trimmed) {
+        trimmed
+    } else {
+        let out = trimmed.clone()
+        out.push("/v1")
+        out
+    }
+}
+
+/// 校验并归一化 BRAIN_BASE_URL：
+/// - 明文 HTTP 仅允许显式本机回环 `http://127.0.0.1:PORT[/prefix]`；
+/// - HTTPS 允许 `https://<有效主机>[:PORT][/prefix]`；
+/// - 禁止 URL 凭据（@）、查询串（?）、fragment（#）、空白、反斜杠与控制字符；
+/// - 末尾未带 `/v<数字>` 或 `/v<数字>beta/openai` 时自动补全 `/v1`。
+pub fn validate_and_normalize_base_url(raw: str) -> BaseUrlTarget fails { BaseUrlError } {
+    let trimmed = trim_trailing_slashes(raw.trim())
+    if trimmed.len() == 0u64 {
+        fail BaseUrlError.Missing
+    }
+    let bs: [u8] = trimmed
+    let n: u64 = bs.len
+    // 禁止凭据（@）、查询（?）、fragment（#）、反斜杠与非可见 ASCII 字符。
+    let k: u64 = 0u64
+    while k < n {
+        let b = bs[k]
+        if b <= 32u8 || b >= 127u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            fail BaseUrlError.Disallowed {
+                detail: "BRAIN_BASE_URL must not contain credentials, query, fragment, or whitespace",
+            }
+        }
+        k += 1u64
+    }
+
+    if trimmed.starts_with("http://") {
+        let prefix = "http://127.0.0.1:"
+        if !trimmed.starts_with(prefix) {
+            fail BaseUrlError.Disallowed {
+                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT; use https:// for other hosts",
+            }
+        }
+        let p0: u64 = prefix.len()
+        let slash = std.bytes.find_byte(bs, p0, n, 47u8)
+        let port_slice = bs[p0..slash]
+        if parse_port_bytes(port_slice).is_none() {
+            fail BaseUrlError.Disallowed {
+                detail: "BRAIN_BASE_URL must specify a valid port in http://127.0.0.1:PORT",
+            }
+        }
+        return BaseUrlTarget {
+            base_url: append_v1_if_needed(trimmed),
+            is_https: false,
+        }
+    }
+
+    if trimmed.starts_with("https://") {
+        let auth_start: u64 = 8u64
+        let slash = std.bytes.find_byte(bs, auth_start, n, 47u8)
+        let auth = bs[auth_start..slash]
+        if !is_valid_https_authority(auth) {
+            fail BaseUrlError.Disallowed {
+                detail: "BRAIN_BASE_URL https:// must have a valid host and optional :PORT",
+            }
+        }
+        // 双重校验：确保 Blood 内置 URL 解析器同样认可该 HTTPS URL。
+        let _parsed = try {
+            http.parse_url(trimmed)?
+        } catch {
+            http.BadUrl { .. } => {
+                fail BaseUrlError.Disallowed {
+                    detail: "BRAIN_BASE_URL is not a valid https:// URL",
+                }
+            },
+        }
+        return BaseUrlTarget {
+            base_url: append_v1_if_needed(trimmed),
+            is_https: true,
+        }
+    }
+
+    fail BaseUrlError.Disallowed {
+        detail: "BRAIN_BASE_URL must be https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]",
+    }
+}
+
+/// 根据目标 URL 构造 Client.Reactor 配置：
+/// - HTTPS 目标强制 `allow_http: false`，杜绝任何明文连接或降级；
+/// - 仅显式 `http://127.0.0.1:PORT` 目标开启 `allow_http: true`；
+/// - 保持 `allow_private_ips: true` 以支持本地回环假网关与本地 TLS 测试网关；
+/// - 关闭空闲连接池（单次请求即关），且不挂载 Redirects 层以确保绝不跟随重定向。
+pub fn reactor_config_for_target(target: BaseUrlTarget) -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: !target.is_https,
+        allow_private_ips: true,
+        max_idle_per_host: 0u64,
+        max_idle_total: 0u64,
+    }
+}
