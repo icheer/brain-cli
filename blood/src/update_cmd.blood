@@ -1,6 +1,6 @@
 namespace brain
 
-// `brain update` 委托式自升级（对照 Go 版 cmd/update.go、DESIGN.md 0/3.7 与 tests/update.py）：
+// `brain update` 委托式自升级（见 DESIGN.md 0/3.7 与 tests/update.py）：
 // - 三层技能目录发现：--skill-dir（须含 install.sh）→ 自身实路径向上 ≤3 级（SKILL.md + install.sh）→
 //   ~/.claude|~/.codex|~/.agents/skills/brain；
 // - 经由 RawTransport 发起 GET https://api.github.com/repos/icheer/brain-cli/releases/latest
@@ -97,7 +97,7 @@ priv fn upd_has_nul(s: str) -> bool {
     std.bytes.find_byte(bs, 0u64, bs.len, 0u8) < bs.len
 }
 
-// 跟随符号链接判断路径是否为常规文件（对应 Go os.Stat + !IsDir）。
+// 跟随符号链接判断路径是否为常规文件。
 priv fn upd_file_exists(path: str) -> bool needs { std.sys.Fs } {
     if path.len() == 0u64 || upd_has_nul(path) {
         return false
@@ -180,7 +180,7 @@ priv fn upd_has_installer(dir: str) -> bool needs { std.sys.Fs } {
     upd_file_exists(std.path.join_in(flavor, dir, "install.sh"))
 }
 
-// 三层发现链（对齐 Go cmd/update.go findSkillDir）：
+// 三层发现链：
 // 1. --skill-dir 显式指定（须含 install.sh）；
 // 2. 实路径父目录向上 ≤3 级查找同时含 SKILL.md 与 install.sh 的目录；
 // 3. 家目录候选表 ~/.claude/skills/brain、~/.codex/skills/brain、~/.agents/skills/brain。
@@ -252,7 +252,7 @@ pub fn upd_find_skill_dir(flag_dir: str, exe_real: str, rt: UpdateRuntime) -> Op
     .None
 }
 
-// 语义化版本比对（对齐 Go cmd/update.go cmpVersion）：
+// 语义化版本比对：
 // 剥离空白与前导 v，按 '.' 分段取前导数字，至少补齐 3 段后逐段比对，返回 -1 / 0 / 1。
 pub fn upd_cmp_version(a: str, b: str) -> i32 {
     let xa = upd_parse_ver_parts(a)
@@ -450,7 +450,7 @@ priv fn upd_same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-// 计算委托给 bash 的参数与技能目录目标二进制路径（必须在自改名 .old 之前判定，对齐 Go installerArgs）。
+// 计算委托给 bash 的参数与技能目录目标二进制路径（必须在自改名 .old 之前判定）。
 pub fn upd_installer_args(exe_real: str, skill_dir: str, rt: UpdateRuntime) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let script = std.path.join_in(flavor, skill_dir, "install.sh")
@@ -751,7 +751,7 @@ pub fn run_update_with_runtime(
         if upd_file_exists(exe_real) {
             upd_cleanup_old(exe_real)
         } else {
-            // install.sh 退出 0 但未覆盖 exe_real（如 go install / 自定义路径副本 + 候选技能目录）：
+            // install.sh 退出 0 但未覆盖 exe_real（如自定义路径副本 + 候选技能目录）：
             // 将 .old 搬回原位，杜绝误删用户当前正在使用的可执行文件。
             let _ = try {
                 std.sys.Fs.rename(old_path, exe_real)?
@@ -761,8 +761,8 @@ pub fn run_update_with_runtime(
             }
             if !is_skill_bin {
                 cfg_eprint_t(
-                    "警告: 当前运行的 $exe_real 不在 install.sh 更新目标内，已保留原文件（技能目录 $skill_dir 已升级；若由 go install 或自定义路径安装请另行更新）",
-                    "warning: running binary $exe_real is outside install.sh targets and was kept as-is (skill dir $skill_dir upgraded; update separately if installed via go install or custom path)",
+                    "警告: 当前运行的 $exe_real 不在 install.sh 更新目标内，已保留原文件（技能目录 $skill_dir 已升级；若安装于自定义路径请另行更新）",
+                    "warning: running binary $exe_real is outside install.sh targets and was kept as-is (skill dir $skill_dir upgraded; update separately if installed in a custom location)",
                 )
             }
         }

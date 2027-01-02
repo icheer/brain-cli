@@ -24,7 +24,7 @@
 
 ## 可复现构建
 
-本机已在 `${XDG_CACHE_HOME:-$HOME/.cache}/brain-blood/cross` 准备 SDK。交叉驱动依赖 Clang 19、LLD、Zig 0.14.1、Blood 0.0.30，Go 对照版为 1.27.3。[工具链入口](../bloodw) 和 Blood 依赖缓存均在构建机本地。首次运行需要从上游获取锁定依赖。
+本机已在 `${XDG_CACHE_HOME:-$HOME/.cache}/brain-blood/cross` 准备 SDK。交叉驱动依赖 Clang 19、LLD、Zig 0.14.1、Blood 0.0.30。表中的历史对照数据使用 Go 1.27.3 测得。[工具链入口](../bloodw) 和 Blood 依赖缓存均在构建机本地。首次运行需要从上游获取锁定依赖。
 
 ```sh
 BRAIN_TEST_SLIM=1 BRAIN_TEST_TLS=1 ./blood/verify.sh
@@ -33,7 +33,7 @@ BRAIN_TEST_SLIM=1 BRAIN_TEST_TLS=1 ./blood/verify.sh
 ./blood/tools/cross.sh windows-amd64 windows-arm64
 ```
 
-[构建脚本](../tools/cross.sh) 以 `CGO_ENABLED=0`、`-trimpath -ldflags '-s -w'` 构建 Go。精简版用 `--release --opt z`，全部目标使用 full LTO。Windows 通过 [Clang 驱动](../tools/cross-clang) 用 Zig/MinGW 链接 Blood 的 MSVC 目标对象。每个精简版文件默认检查 1,000,000 字节上限，超标时继续构建剩余目标，最后返回 1。可用 `BRAIN_MAX_BYTES` 调整体积上限。产物位于 `blood/bin/matrix/`，不会替换已安装的 brain。
+[构建脚本](../tools/cross.sh) 只构建 Blood 精简版，使用 `--release --opt z`，全部目标使用 full LTO。Windows 通过 [Clang 驱动](../tools/cross-clang) 用 Zig/MinGW 链接 Blood 的 MSVC 目标对象。每个精简版文件默认检查 1,000,000 字节上限，超标时继续构建剩余目标，最后返回 1。可用 `BRAIN_MAX_BYTES` 调整体积上限。产物位于 `blood/bin/matrix/`，不会替换已安装的 brain。
 
 在新机器上，可用 `BRAIN_CROSS_SDK=/新目录 ./blood/tools/prepare-sdk.sh /本地输入目录` 组装 SDK，后续构建需使用相同的 `BRAIN_CROSS_SDK`。脚本只解包本地输入，拒绝覆盖已有目录。输入清单如下。
 

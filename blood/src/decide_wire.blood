@@ -134,7 +134,7 @@ priv fn decide_snippet_bytes(data: [u8], max_bytes: u64) -> str {
     truncate_utf8(text.trim().clone(), max_bytes)
 }
 
-// ── State 装配（与 Go internal/app/input.go 完全对齐）──
+// ── State 装配 ──
 
 priv fn decide_xml_attr_escape(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
@@ -692,7 +692,7 @@ priv fn decide_parse_extras(
         bi += 1u64
     }
 
-    // 检查 --extra-body 保留字（大小写不敏感，对齐 Go rejectReservedHint）
+    // 检查 --extra-body 保留字（大小写不敏感）
     let body_hits: Vec<str> = []
     let bcheck: u64 = 0u64
     while bcheck < body_items.len() {

@@ -1,6 +1,6 @@
 namespace brain
 
-// 聊天输入装配模块（严格对齐 Go 版 internal/app/input.go、internal/app/images.go 与 cmd/assemble.go）：
+// 聊天输入装配模块：
 // - 拼接顺序：位置参数 -> -f 文本附件（按出现顺序）-> 管道 stdin；
 // - 多来源 XML 标签区隔（<user_message>/<attachment id=N path="..."><stdin>），单来源裸发；
 // - 不可信内容做保留字最小转义（escape_structural）；
@@ -170,7 +170,7 @@ pub fn xml_attr_escape(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
 }
 
-// 统计 CJK 汉字占全部 Unicode 标量数的比例（对齐 Go 版 chineseRatio）。
+// 统计 CJK 汉字占全部 Unicode 标量数的比例。
 pub fn chinese_ratio(s: str) -> f64 {
     let total: u64 = 0u64
     let cjk: u64 = 0u64
@@ -230,7 +230,7 @@ pub fn data_tag_declaration(is_zh: bool) -> str {
     }
 }
 
-// 安全判定是否读取管道 stdin（对齐 Go 版 cmd/root.go isStdinPiped）：
+// 安全判定是否读取管道 stdin：
 // 仅真实 FIFO 管道（S_IFIFO = 0o010000）或重定向常规文件读取；
 // 终端（tty）与后台任务环境永不关闭的 socket（S_IFSOCK）必须跳过，绝不挂死。
 pub fn is_stdin_piped() -> bool needs { std.sys.Fs, std.sys.Stdio } {

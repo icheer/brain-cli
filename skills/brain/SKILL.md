@@ -73,7 +73,7 @@ Note: `-m` aliases come from the `aliases` section of your local `config.yaml` (
 cat app.log | brain ask -m reason "find the three most suspicious entries and explain why"
 
 # Multi-file comparative review
-brain ask -m coding -s "you are a strict reviewer; report only the most severe issues" -f a.go -f b.go "compare the risks in these two implementations"
+brain ask -m coding -s "you are a strict reviewer; report only the most severe issues" -f a.blood -f b.blood "compare the risks in these two implementations"
 
 # Image analysis (local path or URL, repeatable)
 brain ask -m vision -i chart.png "what does the data trend in this chart indicate"

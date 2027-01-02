@@ -2,7 +2,7 @@
 
 > 本文记录提交 `7e7d330` 时的初始结果。后续已接入[十个命令](../README.md)和六平台交叉构建，最新实测见[体积与依赖](size.md)。
 
-2027-01-01，在 Debian 12 x86-64 上对照 Brain v0.13.9 后的提交 `347d59a` 和 [anomalyco/blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)。以下是实验分支的决策依据。Go 主线的发布规范仍以 [DESIGN](../../DESIGN.md) 和 [CUJ](../../CUJ.md) 为准。
+2027-01-01，在 Debian 12 x86-64 上对照 Brain v0.13.9 后的提交 `347d59a` 和 [anomalyco/blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)。以下是实验分支的决策依据。当时的代码和发布规范见 [Go 存档分支](https://github.com/icheer/brain-cli/tree/archive/golang)。
 
 ## 结论
 
@@ -14,7 +14,7 @@ Go 版有 7,711 行非测试 Go 代码、7,115 行测试代码（含注释和空
 
 - Go 1.27.3 的 `go test -count=1 ./...` 通过。按当前 CI 设置从 Linux 使用 `CGO_ENABLED=0` 交叉编译，Linux、macOS、Windows 的 amd64 和 arm64 均生成了对应格式的可执行文件。仅在 Linux amd64 运行。
 - Blood 0.0.30 配合 Clang 19 成功构建 Linux amd64 程序。在同一台 Linux 上用最小程序尝试其余五个目标，Windows 缺 SDK 导入库，macOS 缺对应链接环境，Linux arm64 缺目标启动文件。只能证明现有环境还不足以复用 Go 的交叉构建方式。后续可使用各平台原生 runner 或补齐相应 SDK。[官方列出的编译器宿主](https://github.com/anomalyco/blood/blob/v0.0.30/README.md#get-started)和可生成的目标是两个概念。
-- 从 [Go 帧容错用例](../../internal/gateway/sse_framing_test.go) 的 TestStreamFramingTolerance 提取了 [17 组报文](../tests/framing.jsonl)，每行依次为名称、原始响应体、是否应出现 usage。独立探针用 `http.Client.Reactor` 向本地假网关发 POST，每次最多读 13 字节。直接用 [SseParser.step](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/sse.blood) 再按 JSON 事件处理，14 组满足 Brain 的正文和终止条件。其余三组分别是事件之间没有空行、非 JSON 行紧挨合法事件、末事件无空行直接 EOF。标准 SSE 与兼容网关的约定存在差异，需保留 Brain 特有的逐行容错。独立缓冲原型加入容错后符合 17 组预期。实际 CLI 的增量交付另由黑盒测试验收。
+- 从 [Go 帧容错用例](https://github.com/icheer/brain-cli/blob/347d59afda3709d26c444fec9443f0a910b29a65/internal/gateway/sse_framing_test.go) 的 TestStreamFramingTolerance 提取了 [17 组报文](../tests/framing.jsonl)，每行依次为名称、原始响应体、是否应出现 usage。独立探针用 `http.Client.Reactor` 向本地假网关发 POST，每次最多读 13 字节。直接用 [SseParser.step](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/sse.blood) 再按 JSON 事件处理，14 组满足 Brain 的正文和终止条件。其余三组分别是事件之间没有空行、非 JSON 行紧挨合法事件、末事件无空行直接 EOF。标准 SSE 与兼容网关的约定存在差异，需保留 Brain 特有的逐行容错。独立缓冲原型加入容错后符合 17 组预期。实际 CLI 的增量交付另由黑盒测试验收。
 - 独立 HTTPS 探针在 manifest 中引入 `tls.awslc` 并明确 `allow_ffi: true`，提供 `tls.awslc.Sys` 与 `tls.awslc.Live`。用临时 CA 签发 localhost 证书，系统根证书环境下请求失败，服务端收到零条 HTTP 请求。在 `std.sys.Host` 内层提供 `std.sys.TlsRoots.Test`，用 `set_pem` 仅注入测试 CA 后，17 组容错样本全部通过。未修改系统信任库。使用系统信任根的探针在本机默认构建下为 4,189,160 字节，ELF 仍依赖 libc。它不包含完整 CLI，不能据此推算全量体积或性能。
 - 测试未读取项目的真实凭据，未请求真实模型。TLS 探针是一次性验证。黑盒脚本覆盖的范围见 [实验说明](../README.md)。
 

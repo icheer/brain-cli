@@ -208,7 +208,7 @@ priv fn parse_hms_colon(bs: [u8], pos: u64) -> Option<(i64, i64, i64)> {
     .Some((hour, minute, second))
 }
 
-// 解析 RFC 9110 / Go http.ParseTime 支持的三种 HTTP-date 格式（IMF-fixdate / RFC 850 / ANSIC）。
+// 解析 RFC 9110 支持的三种 HTTP-date 格式（IMF-fixdate / RFC 850 / ANSIC）。
 priv fn parse_http_date_unix_secs(bs: [u8]) -> Option<i64> {
     let n = bs.len
     if n == 29u64 {

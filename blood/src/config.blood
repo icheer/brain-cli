@@ -1,7 +1,7 @@
 namespace brain
 
 // 默认整体超时 300 秒、上限 86400 秒、默认输入上限 1 MiB、心跳 15 秒、
-// 默认重试上限 2 次、模型清单缓存 TTL 86400 秒（与 Go 版 internal/config/config.go 对齐）。
+// 默认重试上限 2 次、模型清单缓存 TTL 86400 秒。
 pub const DEFAULT_TIMEOUT_SECS: i64 = 300i64
 pub const MAX_TIMEOUT_SECS: i64 = 86400i64
 pub const DEFAULT_RETRY_MAX: i64 = 2i64
@@ -34,7 +34,7 @@ pub struct DecideConfig {
     pub api_key: str = "",
 }
 
-// 与 Go 版 config.Config 对齐的运行时配置结构（默认值 < config.yaml < 环境变量 < CLI flags）。
+// 运行时配置结构（默认值 < config.yaml < 环境变量 < CLI flags）。
 // 同步保留扁平快捷字段（draw_model/decide_model 等）与嵌套段（draw/decide），加载与写出自动对齐。
 @derive(std.Eq)
 pub struct Config {
@@ -162,7 +162,7 @@ pub fn sync_config_fields(mut cfg: Config) {
     }
 }
 
-// 密钥打码（与 Go 版 cmd/config.go mask 对齐）：空串返回空；<=8 字节返回 ****；否则保留前 3 后 4。
+// 密钥打码：空串返回空；<=8 字节返回 ****；否则保留前 3 后 4。
 pub fn mask_secret(s: str) -> str {
     if s.len() == 0u64 {
         return ""
@@ -186,7 +186,7 @@ pub fn mask_secret(s: str) -> str {
     out
 }
 
-// 按目标操作系统定位 config.yaml 路径（与 Go 版 os.UserConfigDir + brain/config.yaml 一致）：
+// 按目标操作系统定位 config.yaml 路径（用户配置目录下的 brain/config.yaml）：
 // 1. 优先 BRAIN_CONFIG；
 // 2. Windows: APPDATA/brain/config.yaml；
 // 3. macOS:   HOME/Library/Application Support/brain/config.yaml；
@@ -510,7 +510,7 @@ pub fn load_config_file() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } fail
         }
         if read_res is .Some(bs) {
             cfg = parse_config_yaml(bs.view_of())?
-            // 权限检查：非 Windows 平台下含密钥的 config.yaml 建议保持 0600（与 Go 版一致，仅告警不失败）
+            // 权限检查：非 Windows 平台下含密钥的 config.yaml 建议保持 0600（仅告警不失败）
             if std.os.target() != std.os.Os.Windows {
                 let st_opt: Option<std.sys.Stat> = try {
                     let st = std.sys.Fs.stat(path)?
@@ -544,7 +544,7 @@ pub fn load_config() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } fails { C
     let cfg = loaded.cfg
     let warnings = loaded.warnings
 
-    // 环境变量覆盖（不引入自定义 CA 环境变量；require_finish_reason 无环境变量覆盖，与 Go 版一致）
+    // 环境变量覆盖（不引入自定义 CA 环境变量；require_finish_reason 无环境变量覆盖）
     if std.sys.Env.var("BRAIN_BASE_URL") is .Some(v) {
         if v.len() > 0u64 {
             cfg.base_url = v
@@ -580,7 +580,7 @@ pub fn load_config() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } fails { C
             cfg.timeout_seconds = n
         }
     }
-    // draw 段环境变量覆盖（与 Go 版 internal/config/config.go 对齐）
+    // draw 段环境变量覆盖
     if std.sys.Env.var("BRAIN_DRAW_MODEL") is .Some(v) {
         if v.len() > 0u64 {
             cfg.draw.model = v.clone()
@@ -727,7 +727,7 @@ priv fn push_yaml_scalar(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(34u8)
 }
 
-// 将 Config 序列化为与 Go 版 yaml.v3 兼容的标准 YAML（保留所有字段、draw/decide 段与排序后的 aliases 段）。
+// 将 Config 序列化为标准 YAML（保留所有字段、draw/decide 段与排序后的 aliases 段）。
 pub fn serialize_config_yaml(cfg: Config) -> str {
     let c = cfg.clone()
     sync_config_fields(mut c)
@@ -862,7 +862,7 @@ pub fn serialize_config_yaml(cfg: Config) -> str {
     out.to_str() ?? ""
 }
 
-// 递归创建目录，新建末级及缺失祖先目录使用 0700 权限（与 Go 版 os.MkdirAll(dir, 0o700) 对齐）。
+// 递归创建目录，新建末级及缺失祖先目录使用 0700 权限。
 priv fn make_dir_all_mode(dir: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     if dir.len() == 0u64 || dir == "/" || dir == "." {
         return

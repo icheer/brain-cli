@@ -49,7 +49,7 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
     }
     apply_fast_lane_precedence_lang(mut extras.body, opts.reasoning_effort, opts.max_output_tokens, zh)
 
-    // 加载 config.yaml + 环境变量覆盖（配置损坏或不可读按 exit 7 报告，对齐 Go 版）。
+    // 加载 config.yaml + 环境变量覆盖（配置损坏或不可读按 exit 7 报告）。
     let loaded: LoadedConfig = try {
         load_config()?
     } catch {
@@ -296,7 +296,7 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
             } else {
                 transport_error_to_info(err, move attempted)
             }
-            // --json 失败外壳保留 reasoning_effort / max_output_tokens 字段（与 Go 版一致）
+            // --json 失败外壳保留 reasoning_effort / max_output_tokens 字段
             let code = info.code
             std.sys.Stdio.eprintln("brain: ${info.message}")
             if opts.json_out {

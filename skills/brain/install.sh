@@ -16,7 +16,7 @@
 # 目录 bin/），幂等、零网络；配置文件（内含 api_key）与技能目录文档不动——
 # 凭据文件的删除应由用户亲手完成。
 
-# 界面语言检测（与 Go 侧 internal/i18n 同构，须保持纯 POSIX 以便 sh/dash 守卫复用）：
+# 界面语言检测（与 blood/src/locale.blood 同步，须保持纯 POSIX 以便 sh/dash 守卫复用）：
 # BRAIN_LANG > LC_ALL > LC_MESSAGES > LANG（zh* → 中文，其余非空 → 英文）> UTC+8 时区兜底。
 detect_lang() {
   for v in "${BRAIN_LANG:-}" "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do

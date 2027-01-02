@@ -1,7 +1,7 @@
 namespace brain
 
 // --extra-body / --extra-headers 解析、@file 加载、有序合并与保留字保护
-// （严格对齐 Go 版 cmd/extras.go 与 DESIGN.md 第 0 节「采样参数」）。
+// （见 DESIGN.md 第 0 节「采样参数」）。
 
 const MAX_EXTRA_FILE_BYTES: u64 = 1048576u64
 

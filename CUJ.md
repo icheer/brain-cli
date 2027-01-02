@@ -2,11 +2,13 @@
 
 CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径，中间任何一环断裂，整条旅程即失败。本表逐条列出 brain 的关键旅程，**只服务于发版流程**：
 
-- **谁看**：发版的人（维护者本人，或代办发版的 agent）。不随 Release 包分发（goreleaser 白名单打包），也不进技能目录——终端用户看 README，宿主 Agent 看 SKILL.md，本表只给造这两样东西的人看。
+- **谁看**：发版的人（维护者本人，或代办发版的 agent）。不随 Release 包分发（[打包脚本](blood/tools/package-release.sh)只复制分发所需文件），也不进技能目录——终端用户看 README，宿主 Agent 看 SKILL.md，本表只给造这两样东西的人看。
 - **何时跑**：每次发版前把可跑条目走一遍（建议最小集见下）；新增**行为类**变更时，先补/改对应行再发版；纯文档/文案可不补。
 - **与 DESIGN.md 第 7 节的分工**：第 7 节按里程碑回答「功能做完了没有」；本表按旅程回答「用户路径现在还走得通吗」。里程碑完成 ≠ 旅程走得通——多条旅程的裂缝正是历次真实事故的来源（见文末事故登记）。
 
 ## 约定
+
+历史验收记录中的 `.go` 测试文件保存在 [archive/golang](https://github.com/icheer/brain-cli/tree/archive/golang)。当前构建和回归入口见 [Blood 开发文档](blood/README.md)。
 
 - 变体：**dry** = 零成本可重复（`--dry-run` / 构造错误 / 模拟环境 / 单测）；**live** = 真实网关、真实计费，发版时挑关键条目跑。
 - 状态：✅ 通过 / ⚠️ 部分通过 / ⬜ 未验证。最近验证填版本号（记不准填「开发期」）。
@@ -66,14 +68,14 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J35 | 盲评诊断脱敏（issue #13）：compare 单腿 / council 单席 404 且响应体点名模型 → `--blind --json` 输出不含真实模型名，`error.message` 以 Model_X 指代出事席位，`code` / `type` / `upstream_status` / `retryable` 不变，stderr 保留真实诊断；非盲评 JSON 原样；短名是长名前缀时长名先替换 | dry | 单测（TestBlindJSONErrorScrub，去掉脱敏即失败）+ 真机二进制核对 | ✅ | v0.13.8 |
 | J36 | 建议项排序（issue #12）：缓存里前缀命中排在 5 条以上近似项之后时，stderr 提示的第一条仍是前缀命中、总数仍为 5、近似项内部保持遍历序 | dry | 单测（TestSuggestPrefixSurvivesCap） | ✅ | v0.13.8 |
 | J37 | council `--json` 的 `order` 字段（issue #14 追加）：与 `--dry-run` 一致，回报落定后的策略——2 席位缺省 fixed、3 席位缺省 rotate、显式 snake/rotate 原样；此前成功响应缺此字段（文档与 issue 回复均声称有） | dry | 单测（TestCouncilJSONOrderField，补字段前失败）+ v0.13.9 发布二进制对本地假网关核对（2 席位 fixed / 3 席位 rotate / 显式 snake，与 `--dry-run` 一致） | ✅ | v0.13.9 |
-| J22 | update：无技能目录 exit 1 指引（--global 裸装/go install 自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
+| J22 | update：无技能目录 exit 1 指引（--global 裸装或自定义路径自管）→ 发现链三层（实路径向上/候选表 ~/.claude\|.codex\|.agents/--skill-dir 显式）→ `--check` 零下载报 current/latest（本地高于远端不反向降级、GITHUB_TOKEN 提额与 403→302 重定向兜底）→ live 就地升级 old→new（.old 零残留、失败与 SIGINT 中断均回滚、无关路径二进制不误删、install.sh 识别 .old 形态且 SHA256 Fail-Closed）→ install.sh 退出码原样转发 | dry + live | httptest + 沙盒 install.sh 矩阵 + 真实全流程 | ✅ | v0.13.2 |
 
 ## 宿主集成（最重要的欠账区）
 
 | # | 旅程 | 变体 | 验证方式 | 状态 | 最近验证 |
 | --- | --- | --- | --- | --- | --- |
 | J16 | 宿主 Agent 仅凭 SKILL.md 自主决定**是否**调用 brain（该调调、不该调不调、一次任务节流 ≤3 次） | live | 真实任务 trace 复盘触发率 | ⬜ | — |
-| J17 | 宿主检索 SKILL.md 能找到 council 章节并正确计算席位×轮次预算；frontmatter 合法且代码块子命令与 CLI 注册表零漂移 | dry | 单测静态守卫（`skill_test.go`）+ grep 探针；v0.13.9 新增四条宿主规则后复核（章节标题、关键标记、四条规则在发布包与安装后的 SKILL.md 中均在） | ✅ | v0.13.9 |
+| J17 | 宿主检索 SKILL.md 能找到 council 章节并正确计算席位×轮次预算；frontmatter 合法且代码块子命令与 CLI 注册表零漂移 | dry | [技能文档检查](blood/tests/commands.py)（`test_skill`）+ grep 探针；v0.13.9 新增四条宿主规则后复核（章节标题、关键标记、四条规则在发布包与安装后的 SKILL.md 中均在） | ✅ | v0.13.9 |
 | J18 | 超时协作：宿主 Bash 超时 > brain --timeout，长 council 不被宿主先杀 | live | 真宿主跑长 council | ⚠️ 开发期实弹过，未做专项 | — |
 
 ## 事故登记（本表存在的理由）

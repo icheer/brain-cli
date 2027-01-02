@@ -233,7 +233,7 @@ test "config_cmd_path_get_set_list_and_secret_masking" {
 }
 
 test "config_real_0600_atomic_and_edit_command" {
-    // 验证 split_command_args 对齐 Go TestSplitCommandArgs
+    // 验证 split_command_args 对引号和空格的处理
     let a1 = cfg_split_command_args("code --wait")?
     assert a1.len() == 2u64 && a1[0u64] == "code" && a1[1u64] == "--wait"
     let a2 = cfg_split_command_args("vim -u NONE -c \"set binary\"")?
@@ -395,7 +395,7 @@ test "init_cmd_wizard_env_fallback_overwrite_preserve_and_models" {
 }
 
 test "update_cmd_discovery_version_check_rollback_upgrade_and_preserve" {
-    // 语义版本比对（对齐 Go TestCmpVersion）
+    // 语义版本比对
     assert upd_cmp_version("0.12.1", "v0.12.1") == 0i32
     assert upd_cmp_version("0.12.1", "v0.13.0") == -1i32
     assert upd_cmp_version("0.13.0", "v0.12.9") == 1i32
@@ -517,7 +517,7 @@ test "update_cmd_discovery_version_check_rollback_upgrade_and_preserve" {
         assert std.sys.Fs.read_text(exe)? == "new-version"
         assert !std.sys.Fs.exists("$exe.old")?
 
-        // 5. 无关路径二进制（模拟 go install）+ 候选目录 ~/.codex/skills/brain：
+        // 5. 无关路径二进制（模拟自定义安装）+ 候选目录 ~/.codex/skills/brain：
         // install.sh 退出 0 但未覆盖原二进制 -> 回滚保留原二进制并输出警告
         let codex_skill = std.path.join(fake_home, ".codex/skills/brain")
         std.sys.Fs.make_dir_all(std.path.join(codex_skill, "bin"))?
@@ -526,19 +526,19 @@ test "update_cmd_discovery_version_check_rollback_upgrade_and_preserve" {
             std.path.join(codex_skill, "install.sh"),
             "#!/bin/bash\nset -eu\nprintf upgraded > \"$$(dirname \"$$0\")/bin/brain\"\n",
         )?
-        let go_bin = std.path.join(tmp_dir, "go/bin/brain")
-        std.sys.Fs.make_dir_all(std.path.join(tmp_dir, "go/bin"))?
-        test_write_exec_file(go_bin, "original-go-bin")?
+        let custom_bin = std.path.join(tmp_dir, "custom/bin/brain")
+        std.sys.Fs.make_dir_all(std.path.join(tmp_dir, "custom/bin"))?
+        test_write_exec_file(custom_bin, "original-custom-bin")?
         let rt_go = UpdateRuntime {
             current_version: "0.13.9",
             api_url: UPD_API_URL,
-            exe_path_override: .Some(go_bin.clone()),
+            exe_path_override: .Some(custom_bin.clone()),
             home_dir_override: .Some(fake_home.clone()),
         }
         std.sys.Stdio.Capture.clear_stderr()
         assert run_update_with_runtime([], rt_go) == EXIT_OK
-        assert std.sys.Fs.read_text(go_bin)? == "original-go-bin"
-        assert !std.sys.Fs.exists("$go_bin.old")?
+        assert std.sys.Fs.read_text(custom_bin)? == "original-custom-bin"
+        assert !std.sys.Fs.exists("$custom_bin.old")?
         assert std.sys.Stdio.Capture.stderr_text()?.contains("warning:")
 
         // 6. 版本查询失败（500 重试 3 次）-> exit 5 且绝不泄露 GITHUB_TOKEN

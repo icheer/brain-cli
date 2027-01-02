@@ -1,6 +1,6 @@
 namespace brain
 
-// brain compare：多模型真实并行独立采样（严格对齐 Go 版 cmd/compare.go）：
+// brain compare：多模型真实并行独立采样：
 // - 别名在 compare 下为模型组快捷方式（展开整组、跨来源去重保序，须 >=2）；
 // - 使用 std.tasks 并发采样所有腿，每腿为单元素链（同模型重试、不做跨模型故障转移）；
 // - >=1 腿成功即 exit 0，stdout 按解析序输出 `===== model: X =====` 分隔块（失败腿省略）；

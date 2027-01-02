@@ -6,6 +6,15 @@
   <img src="banner.jpg" alt="brain — side-brain CLI for AI agents, with ask, compare, council, decide, and draw">
 </p>
 
+<p align="center">
+  <a href="https://github.com/icheer/brain-cli/releases/latest"><img src="https://img.shields.io/github/v/release/icheer/brain-cli?logo=github&amp;color=2563eb&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/icheer/brain-cli/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/icheer/brain-cli/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white" alt="CI on main"></a>
+  <a href="blood/README.md"><img src="https://img.shields.io/badge/built_with-Blood-e11d48" alt="Built with Blood"></a>
+  <a href="https://github.com/icheer/brain-cli/releases/latest"><img src="https://img.shields.io/badge/platform-Linux_%7C_macOS_%7C_Windows-8b5cf6" alt="Linux, macOS, Windows"></a>
+  <a href="https://github.com/icheer/brain-cli/actions/workflows/native-smoke.yml"><img src="https://img.shields.io/badge/arch-amd64_%7C_arm64-0891b2" alt="Native tests for amd64 and arm64"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f59e0b" alt="MIT license"></a>
+</p>
+
 > The repo is named `brain-cli`; the binary command is **`brain`**.
 
 `brain` is a stateless command-line tool for consulting external models without delegating a task. Give it a question and the material to review: ask a single model with fallback (`ask`), sample several models in parallel without letting them see each other's first answers (`compare`), or put their answers through recorded multi-round cross-examination (`council`).

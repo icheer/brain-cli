@@ -1,6 +1,6 @@
 namespace brain
 
-// `brain models` 命令实现（严格对齐 Go 版 cmd/models.go 与 internal/app/modelscache.go）：
+// `brain models` 命令实现：
 // - 合并展示 config.yaml aliases 段与网关 /v1/models 可用列表；
 // - 远端列表按归一化 base_url 隔离缓存于用户缓存目录（brain/models.json），TTL 默认 24h；
 // - 支持 --refresh 强制拉取、--json 单行机器可读输出、网关不可达时自动降级使用同网关缓存；
@@ -310,9 +310,9 @@ pub fn models_list_from_gateway(
     }
 }
 
-// ── 本地缓存（按归一化 base_url 隔离，对齐 Go internal/app/modelscache.go）──
+// ── 本地缓存（按归一化 base_url 隔离）──
 
-// 按目标操作系统解析缓存路径（对应 Go os.UserCacheDir() + /brain/models.json）：
+// 按目标操作系统解析缓存路径（用户缓存目录下的 brain/models.json）：
 // - Windows: LocalAppData/brain/models.json
 // - macOS:   HOME/Library/Caches/brain/models.json
 // - Linux等: XDG_CACHE_HOME/brain/models.json，否则 HOME/.cache/brain/models.json
@@ -430,7 +430,7 @@ priv fn models_parse_cache_bytes(data: [u8]) -> ModelsCache {
     while i < ekeys.len() && i < evals.len() {
         let k = ekeys[i]
         let .Some(entry) = models_parse_cache_entry(evals[i]) else {
-            // 损坏即整份弃用（与 Go json.Unmarshal 行为一致）
+            // 损坏即整份弃用
             return ModelsCache {}
         }
         out.insert(k.clone(), move entry)
@@ -533,7 +533,7 @@ priv fn models_is_entry_fresh(entry: ModelsCacheEntry, now: std.time.Timestamp, 
     }
     let clamped_ttl = std.num.min(ttl_secs, MODELS_MAX_TTL_SECS_CLAMP)
     let ttl_ns = clamped_ttl * MODELS_NANOS_PER_SEC
-    // 与 Go time.Since(entry.FetchedAt) < ttl 对齐（安全防溢出）。
+    // 判断缓存年龄是否小于 TTL，避免时间戳运算溢出。
     if now.ns <= ts.ns {
         return true
     }
@@ -551,7 +551,7 @@ priv fn models_clone_vec(v: Vec<str>) -> Vec<str> {
     out
 }
 
-// 拉取可用模型列表（与 Go app.FetchModels 语义一致）：
+// 拉取可用模型列表：
 // - TTL 内直接命中当前归一化网关的缓存；
 // - 过期或 force=true 时请求远端并按网关回写缓存；
 // - 远端失败且存在同网关缓存（即使已过期）时降级返回缓存并保留错误。

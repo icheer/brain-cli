@@ -1,6 +1,6 @@
 namespace brain
 
-// `brain config` 子命令集合：path / get / set / list / edit（对照 Go 版 cmd/config.go）。
+// `brain config` 子命令集合：path / get / set / list / edit。
 // 仅依赖 std 与 config.blood，不含任何网络/TLS 依赖。
 
 @derive(std.Eq)
@@ -8,7 +8,7 @@ pub struct ConfigCmdError {
     pub message: str,
 }
 
-// 允许 get/set/list 的全部配置键（与 Go 版 configKeys 对齐，含 heartbeat_seconds）。
+// 允许 get/set/list 的全部配置键（含 heartbeat_seconds）。
 priv fn cfg_all_keys() -> Vec<str> {
     [
         "base_url",
@@ -31,7 +31,7 @@ priv fn cfg_all_keys() -> Vec<str> {
     ]
 }
 
-// 双语检测（对齐 Go 版 internal/i18n/i18n.go）：
+// 双语检测：
 // BRAIN_LANG > LC_ALL > LC_MESSAGES > LANG（zh* → 中文，其他非空 → 英文）> 时区偏移 UTC+8 兜底。
 pub fn cfg_is_zh() -> bool needs { std.sys.Env, std.sys.Clock } {
     let env_keys: Vec<str> = ["BRAIN_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
@@ -117,7 +117,7 @@ priv fn cfg_parse_i64_exact(raw: str) -> Option<i64> {
     }
 }
 
-// 与 Go strconv.ParseBool 对齐：支持 1/t/T/TRUE/true/True/0/f/F/FALSE/false/False。
+// 布尔值支持 1/t/T/TRUE/true/True/0/f/F/FALSE/false/False。
 priv fn cfg_parse_bool_go(raw: str) -> Option<bool> {
     if raw == "1" || raw == "t" || raw == "T" || raw == "TRUE" || raw == "true" || raw == "True" {
         return .Some(true)
@@ -343,7 +343,7 @@ pub fn cfg_set_value(mut cfg: Config, key: str, value: str) needs { std.sys.Env,
     }
 }
 
-// 切分编辑器命令串（与 Go 版 cmd/config.go splitCommandArgs 行为一致）：
+// 切分编辑器命令串：
 // 双引号内仅对 \" 与 \\ 转义，其余反斜杠按字面保留以兼容 Windows 路径；未闭合引号报错。
 pub fn cfg_split_command_args(s: str) -> Vec<str> fails { ConfigCmdError } {
     let args: Vec<str> = []
@@ -576,7 +576,7 @@ priv fn cfg_run_set(rest: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let value = pos[1u64]
 
     // 仅从磁盘文件加载（避免一次性环境变量如 BRAIN_API_KEY 被写进 config.yaml）；
-    // 文件损坏时从默认值重建，避免用户被锁死（对齐 Go 版 cmd/config.go）。
+    // 文件损坏时从默认值重建，避免用户被锁死。
     let cfg: Config = try {
         let loaded = load_config_file()?
         loaded.cfg

@@ -2,7 +2,7 @@ namespace brain
 
 // brain decide 子命令完整实现（M12，TypeSafe wire POST {base}/v1/systemone）：
 // - 统一对外入口：pub fn run_decide_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport }
-// - 严格对齐 DESIGN.md 第 0 节 / 3.6 与 Go 版 cmd/decide.go + internal/decide/decide.go：
+// - 严格对齐 DESIGN.md 第 0 节 / 3.6：
 //   * state = 位置参数 + -f 多文件 + 管道 stdin（ask 同款 XML 区隔与保留标签转义、有界读取）
 //   * questions = -Q <json|@file>（原键序保真）+ --noul <id>=<指令>（首 = 切分），ID 冲突 exit 1
 //   * extras = --extra-body / --extra-headers（保留字拒绝 + CRLF 注入校验）

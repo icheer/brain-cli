@@ -1,6 +1,6 @@
 namespace brain
 
-// SSE 行缓冲、跨行 JSON 片段与非 SSE 响应兜底缓冲上限（对齐 Go 版 internal/gateway/sse.go）。
+// SSE 行缓冲、跨行 JSON 片段与非 SSE 响应兜底缓冲上限。
 const MAX_SSE_LINE_BYTES: u64 = 1048576u64
 const MAX_SSE_FRAGMENT_BYTES: u64 = 1048576u64
 const MAX_NON_SSE_BYTES: u64 = 4096u64

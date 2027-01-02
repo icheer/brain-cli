@@ -1,4 +1,4 @@
-"""逐次记录模型、凭据和退出码，对照 Go 的 YAML、重试、故障转移语义。"""
+"""逐次记录模型、凭据和退出码，校验 YAML、重试、故障转移语义。"""
 from email.utils import formatdate
 import time
 import json
@@ -47,17 +47,15 @@ class Fallback(unittest.TestCase):
     def check(self, replies, models, code=0, flags=("--json",), default_path=False,
               extra=None, retries=1, key=KEY, bad=False):
         s = self.server
-        results = []
-        for exe in (REFERENCE, CANDIDATE):
-            s.replies, s.calls = replies, []
-            with tempfile.TemporaryDirectory() as tmp:
-                env = dict(HOME=tmp, BRAIN_LANG="en")
-                cfg = Path(tmp) / ".config/brain/config.yaml" if default_path else Path(tmp) / "other.yaml"
-                if not default_path:
-                    env["BRAIN_CONFIG"] = str(cfg)
-                cfg.parent.mkdir(parents=True, exist_ok=True)
-                cfg.touch(mode=0o600)
-                cfg.write_text("aliases: [\n" if bad else f"""base_url: http://127.0.0.1:{s.server_port}/gateway
+        s.replies, s.calls = replies, []
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(HOME=tmp, BRAIN_LANG="en")
+            cfg = Path(tmp) / ".config/brain/config.yaml" if default_path else Path(tmp) / "other.yaml"
+            if not default_path:
+                env["BRAIN_CONFIG"] = str(cfg)
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.touch(mode=0o600)
+            cfg.write_text("aliases: [\n" if bad else f"""base_url: http://127.0.0.1:{s.server_port}/gateway
 api_key: '{KEY}'
 default_model: fast
 timeout_seconds: 5
@@ -70,25 +68,38 @@ aliases:
     models:
       - {NEXT}
 """)
-                p = subprocess.run([exe, "ask", *flags, "check"], cwd=tmp,
-                                   env={**env, **(extra or {})}, input="", text=True,
-                                   capture_output=True, timeout=8)
-            self.assertEqual(p.returncode, code, (exe, p.stdout, p.stderr))
-            self.assertNotIn(KEY, p.stdout + p.stderr)
-            self.assertNotIn(key, p.stdout + p.stderr)
-            self.assertEqual(s.calls, [(m, "/gateway/v1/chat/completions", "Bearer " + key)
-                                       for m in models])
-            if "--stream" in flags:
-                self.assertEqual(p.stdout, "hello")
-                continue
-            obj = json.loads(p.stdout)
-            obj.pop("latency_ms", None)
-            if code:
-                self.assertTrue(obj["error"].pop("message"))
-                self.assertEqual(obj["error"]["code"], code)
-            results.append(obj)
-        if results:
-            self.assertEqual(*results)
+            p = subprocess.run([CANDIDATE, "ask", *flags, "check"], cwd=tmp,
+                               env={**env, **(extra or {})}, input="", text=True,
+                               capture_output=True, timeout=8)
+        self.assertEqual(p.returncode, code, (CANDIDATE, p.stdout, p.stderr))
+        self.assertNotIn(KEY, p.stdout + p.stderr)
+        self.assertNotIn(key, p.stdout + p.stderr)
+        self.assertEqual(s.calls, [(m, "/gateway/v1/chat/completions", "Bearer " + key)
+                                   for m in models])
+        if "--stream" in flags:
+            self.assertEqual(p.stdout, "hello")
+            return
+        obj = json.loads(p.stdout)
+        obj.pop("latency_ms", None)
+        if code:
+            self.assertTrue(obj["error"].pop("message"))
+            self.assertEqual(obj["error"]["code"], code)
+        if "--dry-run" in flags:
+            self.assertEqual(obj, {"requested_model": "fast", "chain": [FIRST, NEXT], "text_bytes": 5,
+                                   "messages": [{"role": "user", "content": [{"type": "text", "text": "check"}]}]})
+            return
+        requested = flags[flags.index("-m") + 1] if "-m" in flags else (extra or {}).get("BRAIN_DEFAULT_MODEL", "fast")
+        error = None
+        if code:
+            kind = {2: "auth", 4: "timeout", 5: "model_not_found", 7: "config_missing"}[code]
+            error = {"code": code, "type": kind, "retryable": code == 4}
+            if models:
+                error["attempted_models"] = models
+            if code in (2, 5):
+                error["upstream_status"] = replies[-1][0]
+        self.assertEqual(obj, {"requested_model": "" if bad else requested, "model": "" if code else models[-1],
+                               "content": "" if code else "hello", "finish_reason": "" if code else "stop",
+                               "usage": None, "error": error})
 
     def test_config(self):
         self.check([], [], flags=("--dry-run",))
@@ -123,5 +134,5 @@ aliases:
 
 
 if __name__ == "__main__":
-    REFERENCE, CANDIDATE = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:3]]
-    unittest.main(argv=[sys.argv[0], *sys.argv[3:]], verbosity=2)
+    CANDIDATE = str(Path(sys.argv[1]).resolve(strict=True))
+    unittest.main(argv=[sys.argv[0], *sys.argv[2:]], verbosity=2)

@@ -6,6 +6,15 @@
   <img src="banner.zh-CN.jpg" alt="brain — 给宿主 Agent 用的大模型外脑 CLI，支持咨询、并行互证、多轮辩论、分类打分和图像生成">
 </p>
 
+<p align="center">
+  <a href="https://github.com/icheer/brain-cli/releases/latest"><img src="https://img.shields.io/github/v/release/icheer/brain-cli?logo=github&amp;color=2563eb&amp;label=release" alt="最新版本"></a>
+  <a href="https://github.com/icheer/brain-cli/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/icheer/brain-cli/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white" alt="主分支持续集成"></a>
+  <a href="blood/README.md"><img src="https://img.shields.io/badge/built_with-Blood-e11d48" alt="使用 Blood 开发"></a>
+  <a href="https://github.com/icheer/brain-cli/releases/latest"><img src="https://img.shields.io/badge/platform-Linux_%7C_macOS_%7C_Windows-8b5cf6" alt="支持 Linux、macOS 和 Windows"></a>
+  <a href="https://github.com/icheer/brain-cli/actions/workflows/native-smoke.yml"><img src="https://img.shields.io/badge/arch-amd64_%7C_arm64-0891b2" alt="amd64 和 arm64 原生测试"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f59e0b" alt="MIT 许可证"></a>
+</p>
+
 > 仓库名 `brain-cli`，二进制命令名为 **`brain`**。
 
 `brain` 是一个不交出任务执行权、专门向外部模型发起咨询的无状态命令行工具。把问题和待审材料交给它：可以单路咨询并按链自动容灾（`ask`），可以让多个模型在首答互不可见的前提下并发作答（`compare`），也可以把不同判断送进有完整记录的多轮交叉质询（`council`）。

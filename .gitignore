@@ -2,16 +2,11 @@
 config.yaml
 config.yml
 
-# Go 与构建产物
+# 本地构建产物
 *.exe
-*.exe~
 *.dll
 *.so
 *.dylib
-*.test
-*.out
-dist/
-/bin/
 /brain
 
 # 生图默认落盘产物（防仓库内测试时误提交）

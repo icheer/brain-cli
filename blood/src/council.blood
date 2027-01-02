@@ -1,6 +1,6 @@
 namespace brain
 
-// brain council：多模型混合拓扑串行辩论（严格对齐 Go 版 cmd/council.go）：
+// brain council：多模型混合拓扑串行辩论：
 // - 第 1 轮并行盲评（std.tasks.par_map 真实并发，席位互不可见）；
 // - 第 2..R 轮串行交锋，默认轮序按席位数定（2 席位=fixed，>=3 席位=rotate），支持 --order rotate|fixed|snake；
 // - 发言记录以 <transcript>/<speech seat="..." round="..."> 递增拼接（保留字转义 + 缺席自闭合），动态指令恒在末尾；

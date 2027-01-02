@@ -1,4 +1,4 @@
-"""用同一个回环假网关校验两个 CLI。无需用户配置、凭据或第三方包。"""
+"""用回环假网关校验聊天协议。无需用户配置、凭据或第三方包。"""
 import json
 import os
 import selectors
@@ -65,8 +65,8 @@ class Contract(unittest.TestCase):
         cls.addClassCleanup(s.shutdown)
         cls.url = f"http://127.0.0.1:{s.server_port}"
 
-    def invoke(self, exe, *flags, parts=(HELLO + FINISH + DONE,), status=200,
-               code=0, count=1, base="", gate=False, delay=False, key=KEY):
+    def invoke(self, *flags, parts=(HELLO + FINISH + DONE,), status=200,
+               code=0, count=1, base="", gate=False, delay=False, key=KEY, kind=None, upstream=None):
         s = self.server
         s.requests, s.parts, s.status = [], parts, status
         s.release, s.delay_headers = threading.Event(), delay
@@ -77,7 +77,7 @@ class Contract(unittest.TestCase):
             env = dict(HOME=tmp, BRAIN_CONFIG=str(cfg), BRAIN_LANG="en",
                        BRAIN_API_KEY=key, BRAIN_BASE_URL=self.url + base,
                        BRAIN_DEFAULT_MODEL=MODEL)
-            with subprocess.Popen([exe, "ask", *flags, PROMPT], env=env, cwd=tmp,
+            with subprocess.Popen([CANDIDATE, "ask", *flags, PROMPT], env=env, cwd=tmp,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as proc:
                 prefix = b""
@@ -122,76 +122,89 @@ class Contract(unittest.TestCase):
                 self.assertEqual(obj["error"]["code"], code)
                 self.assertTrue(obj["error"].pop("message").strip())
                 self.assertTrue(err.strip())
+                if code == 1 and ("--stream" in flags or "--dry-run" in flags):
+                    self.assertEqual(obj, {"error": {"code": 1, "type": "usage", "retryable": False}})
+                    return obj
+                if kind is None:
+                    kind = {1: "usage", 4: "timeout", 7: "config_missing"}[code]
+                error = {"type": kind, "code": code, "retryable": kind in
+                         {"timeout", "rate_limited", "upstream", "incomplete"}}
+                if count:
+                    error["attempted_models"] = [MODEL]
+                if status != 200 or upstream is not None:
+                    error["upstream_status"] = upstream if upstream is not None else status
+                self.assertEqual(obj, {"error": error, "model": "", "requested_model": MODEL if count else "",
+                                       "usage": None, "content": "", "finish_reason": ""})
             else:
                 self.assertIsNone(obj["error"])
+                self.assertEqual((obj["model"], obj["requested_model"]), (MODEL, MODEL))
         return obj
-
-    def both(self, *args, **opts):
-        ref = self.invoke(REFERENCE, *args, **opts)
-        actual = self.invoke(CANDIDATE, *args, **opts)
-        self.assertEqual(actual, ref)
-        return actual
 
     def test_framing(self):
         for label, body, usage in CASES:
             with self.subTest(label=label):
-                obj = self.both("--json", parts=(body,))
+                obj = self.invoke("--json", parts=(body,))
                 self.assertEqual((obj["content"], obj["finish_reason"]), ("hello", "stop"))
-                self.assertEqual(obj["usage"] is not None, usage)
+                self.assertEqual(obj["usage"], {"prompt_tokens": 3, "completion_tokens": 2,
+                                                "total_tokens": 5} if usage else None)
 
     def test_incremental(self):
-        out = self.both("--stream", parts=(HELLO, None, FINISH + DONE), gate=True)
+        out = self.invoke("--stream", parts=(HELLO, None, FINISH + DONE), gate=True)
         self.assertEqual(out, "hello\n")
 
     def test_partial(self):
-        self.assertEqual(self.both(parts=(HELLO + DONE,), code=5), "")
-        self.assertEqual(self.both("--stream", parts=(HELLO + DONE,), code=5), "hello")
-        self.both("--json", parts=(HELLO + DONE,), code=5)
+        self.assertEqual(self.invoke(parts=(HELLO + DONE,), code=5), "")
+        self.assertEqual(self.invoke("--stream", parts=(HELLO + DONE,), code=5), "hello")
+        self.invoke("--json", parts=(HELLO + DONE,), code=5, kind="incomplete")
         usage = 'data: {"choices":[],"usage":{"total_tokens":8}}\n\n'
-        self.both("--json", parts=(HELLO + usage + DONE,), code=5)
+        self.invoke("--json", parts=(HELLO + usage + DONE,), code=5, kind="incomplete")
 
     def test_nested(self):
         body = ('data: {\ndata: "metadata":\ndata: {"usage":{"total_tokens":99}}\n'
                 'data: , "choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
-        self.both("--json", parts=(HELLO + body + DONE,))
+        self.assertIsNone(self.invoke("--json", parts=(HELLO + body + DONE,))["usage"])
 
     def test_wire(self):
-        self.both("--dry-run", "-m", "other", count=0)
-        self.assertEqual(self.both("-m", "other", base="/v1/"), "hello\n")
+        self.assertEqual(self.invoke("--dry-run", "-m", "other", count=0), {
+            "requested_model": "other", "chain": ["other"], "text_bytes": len(PROMPT.encode()),
+            "messages": [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]})
+        self.assertEqual(self.invoke("-m", "other", base="/v1/"), "hello\n")
         body = 'data: {"choices":[{"delta":{"reasoning_content":"想","content":"好"}}]}\n\n'
-        self.both("--json", parts=(body + FINISH,), base="/v1")
+        obj = self.invoke("--json", parts=(body + FINISH,), base="/v1")
+        self.assertEqual((obj["content"], obj["thinking"]), ("好", "想"))
 
     def test_errors(self):
-        for status, code in [(401, 2), (403, 2), (429, 3), (404, 5), (500, 5)]:
+        for status, code, kind in [(401, 2, "auth"), (403, 2, "auth"), (429, 3, "rate_limited"),
+                                   (404, 5, "model_not_found"), (500, 5, "upstream")]:
             with self.subTest(status=status):
-                self.both("--json", status=status, code=code, parts=('{"error":"bad"}',))
-        self.both("--json", parts=('data: {"error":{"message":"bad","code":500}}\n\n',), code=5)
+                self.invoke("--json", status=status, code=code, kind=kind, parts=('{"error":"bad"}',))
+        self.invoke("--json", kind="upstream", upstream=500,
+                    parts=('data: {"error":{"message":"bad","code":500}}\n\n',), code=5)
 
     def test_timeout(self):
-        self.both("--json", "--timeout", "1", delay=True, code=4)
-        self.both("--json", "--timeout", "1", parts=(HELLO, None, FINISH), code=4)
+        self.invoke("--json", "--timeout", "1", delay=True, code=4)
+        self.invoke("--json", "--timeout", "1", parts=(HELLO, None, FINISH), code=4)
 
     @unittest.skipUnless(Path("/dev/full").is_char_device(), "需要 /dev/full")
     def test_output_delivery(self):
         with tempfile.TemporaryDirectory() as tmp, open("/dev/full", "wb") as full:
             env = dict(HOME=tmp, BRAIN_BASE_URL=self.url, BRAIN_API_KEY=KEY,
                        BRAIN_DEFAULT_MODEL=MODEL, BRAIN_CONFIG=tmp + "/config.yaml")
-            for exe in (REFERENCE, CANDIDATE):
-                p = subprocess.run([exe, "ask", "--dry-run", PROMPT], cwd=tmp,
-                                   stdin=subprocess.DEVNULL, stdout=full, stderr=subprocess.PIPE,
-                                   env=env, timeout=5)
-                self.assertEqual(p.returncode, 1)
-                self.assertIn(b"stdout", p.stderr)
-                self.assertNotIn(KEY.encode(), p.stderr)
+            p = subprocess.run([CANDIDATE, "ask", "--dry-run", PROMPT], cwd=tmp,
+                               stdin=subprocess.DEVNULL, stdout=full, stderr=subprocess.PIPE,
+                               env=env, timeout=5)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn(b"stdout", p.stderr)
+            self.assertNotIn(KEY.encode(), p.stderr)
 
     def test_validation(self):
         for flags in [("--timeout", "-1"), ("--timeout", "86401"), ("--stream",), ("--dry-run",)]:
             with self.subTest(flags=flags):
-                self.both("--json", *flags, code=1, count=0)
-        self.both("--json", key="", code=7, count=0)
-        self.both("--unsupported", code=1, count=0)
+                self.invoke("--json", *flags, code=1, count=0)
+        self.invoke("--json", key="", code=7, count=0)
+        self.invoke("--unsupported", code=1, count=0)
 
 
 if __name__ == "__main__":
-    REFERENCE, CANDIDATE = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:3]]
-    unittest.main(argv=[sys.argv[0], *sys.argv[3:]], verbosity=2)
+    CANDIDATE = str(Path(sys.argv[1]).resolve(strict=True))
+    unittest.main(argv=[sys.argv[0], *sys.argv[2:]], verbosity=2)

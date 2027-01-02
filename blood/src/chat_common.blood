@@ -8,7 +8,7 @@ pub const DEFAULT_HEARTBEAT_SECS: i64 = 15i64
 // 主线程轮询 SIGINT/SIGTERM 信号的间隔（毫秒）：既保证百毫秒内取消在途请求，又避免空转。
 pub const SIGNAL_POLL_MS: i64 = 20i64
 
-// 展开 compare/council 的 -m 模型列表（对齐 Go 版 app.CompareModels）：
+// 展开 compare/council 的 -m 模型列表：
 // 支持逗号分隔、别名展开为整组、跨来源去重且保持首次出现顺序。
 pub fn compare_models_lang(names: [str], aliases: Map<str, Alias>, zh: bool) -> Vec<str> fails { AliasError } {
     let out: Vec<str> = []
@@ -200,7 +200,7 @@ pub fn write_stdout_checked(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-// 早期参数互斥/extras 校验失败：对齐 Go 版前置 defer 的精简 --json 错误外壳。
+// 早期参数互斥/extras 校验失败：使用精简 --json 错误外壳。
 pub fn fail_early(json_out: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("brain: $message")
     if json_out {

@@ -1,6 +1,6 @@
 namespace brain
 
-// `brain init` 交互式配置向导（对照 Go 版 cmd/init.go 与 DESIGN.md 2.4）：
+// `brain init` 交互式配置向导（见 DESIGN.md 2.4）：
 // - 支持 --base-url / --default-model / --force；刻意不设 --api-key flag（防泄漏进 history/ps）；
 // - 覆盖重建时默认保留原有 aliases / draw / decide / require_finish_reason；
 // - 可选复用 models_list_from_gateway（RawTransport，零 http/tls 依赖，兼容 AWS-LC 与 slim）

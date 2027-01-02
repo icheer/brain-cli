@@ -1,6 +1,6 @@
 namespace brain
 
-// 退出码规范（与 Go 版 internal/exitcode/exitcode.go 对齐）：
+// 退出码规范：
 // 退出码是宿主 Agent 消费的第一优先级信号，全程序统一从此模块取值。
 pub const EXIT_OK: u8 = 0u8
 pub const EXIT_USAGE: u8 = 1u8
@@ -23,7 +23,7 @@ pub struct ErrorInfo {
     pub attempted_models: Vec<str> = [],
 }
 
-// 按退出码映射机器可读错误分类与可重试标志（兜底路径，对应 Go 版 errorTypeForCode）。
+// 按退出码映射机器可读错误分类与可重试标志（兜底路径）。
 pub fn error_type_for_code(code: u8) -> (str, bool) {
     if code == EXIT_AUTH {
         ("auth", false)
@@ -57,7 +57,7 @@ pub fn make_code_error(code: u8, message: str) -> ErrorInfo {
     }
 }
 
-// 判定非 2xx 响应是否属于模型不存在/无可用渠道（与 Go 版 app.IsModelError 保持一致）。
+// 判定非 2xx 响应是否属于模型不存在/无可用渠道。
 // 401/403/429 不纳入模型错误判定，避免限流文案中的 "for model xxx" 造成误判。
 pub fn is_model_error(status: u64, body: str) -> bool {
     if status == 401u64 || status == 403u64 || status == 429u64 {

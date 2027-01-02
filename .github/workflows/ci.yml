@@ -10,61 +10,25 @@ permissions:
   contents: read
 
 jobs:
-  # Go 回归与安装器/垫片/CI 脚本静态检查
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - name: Installer, shim & CI scripts lint + POSIX guard smoke
         run: |
           for script in skills/brain/install.sh scripts/ci/*.sh blood/tools/*.sh; do bash -n "$script"; done
-          sh -n skills/brain/bin/brain
+          for script in skills/brain/bin/brain blood/bloodw blood/verify.sh blood/slim/*.sh; do sh -n "$script"; done
           shellcheck skills/brain/install.sh skills/brain/bin/brain scripts/ci/install-blood.sh scripts/ci/run-blood-verify.sh
-          python3 -m py_compile scripts/ci/native_smoke.py
+          python3 -m py_compile scripts/ci/native_smoke.py blood/tests/*.py
           if command -v dash >/dev/null 2>&1; then
             ! dash skills/brain/install.sh 2>/dev/null
             dash -n skills/brain/bin/brain
           fi
-      - run: go vet ./...
-      - name: Go unit tests (race)
-        run: |
-          env \
-            -u http_proxy -u https_proxy -u all_proxy \
-            -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-            NO_PROXY="127.0.0.1,localhost,::1" \
-            no_proxy="127.0.0.1,localhost,::1" \
-            go test -race ./...
 
-  # Go 跨平台构建冒烟回归：6 个目标全部要能出产物（DESIGN.md 第 5 节）
-  cross-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Build matrix
-        run: |
-          set -e
-          for os in linux darwin windows; do
-            for arch in amd64 arm64; do
-              CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
-                go build -trimpath -ldflags "-s -w" -o "/tmp/brain_${os}_${arch}" .
-              ls -l "/tmp/brain_${os}_${arch}"
-            done
-          done
-
-  # Linux amd64 Blood 主实现 + slim 全量对拍验收（固定 Anomaly Blood 0.0.30 + clang + lld + libcurl）
   blood:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - name: Install Clang, LLD, and libcurl development headers
         run: |
           sudo apt-get update

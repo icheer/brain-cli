@@ -1359,7 +1359,7 @@ pub fn draw_encode_dry_run(p: DrawDryRunPayload) -> str {
     out.to_str() ?? ""
 }
 
-// 序列化 draw --json 恒定单对象（与 Go 版 cmd/draw.go drawJSON 字段完全对齐）。
+// 序列化 draw --json 恒定单对象。
 pub fn draw_encode_json(p: DrawJsonPayload) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64 + p.saved_path.len() + p.revised_prompt.len())
     out.push_str("{\"model\":")

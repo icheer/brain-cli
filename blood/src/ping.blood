@@ -1,6 +1,6 @@
 namespace brain
 
-// `brain ping` 命令实现（严格对齐 Go 版 cmd/ping.go）：
+// `brain ping` 命令实现：
 // - 依次检查网关连通性、api_key 鉴权（GET /v1/models，不走缓存）与 default_model 可用性；
 // - 指定 -m <别名或ID> 时逐模型探测 fallback 链（独立超时预算，下限 5s，发极小补全请求）；
 // - --json 恒定输出单行 JSON 对象（成败同构，error 字段对齐 ask --json），退出码对齐 DESIGN.md 3.3。
@@ -193,7 +193,7 @@ priv fn ping_push_json_error(mut out: std.bytes.Bytes, e: ErrorInfo) {
     out.push_byte(125u8)
 }
 
-// 序列化 ping --json 单行负载（字段顺序与 omitempty 语义严格对齐 Go pingJSON）。
+// 序列化 ping --json 单行负载（按约定顺序省略空字段）。
 pub fn ping_encode_json(p: PingJsonPayload) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64)
     out.push_str("{\"connectivity\":")
@@ -280,7 +280,7 @@ priv fn ping_report_stdout_failed(zh: bool) -> u8 needs { std.sys.Stdio } {
 
 // ── 探测辅助 ──
 
-// 探测耗时展示：<1s 用 ms，否则四舍五入到一位小数秒（对齐 Go humanMillis）。
+// 探测耗时展示：<1s 用 ms，否则四舍五入到一位小数秒。
 pub fn ping_human_millis(ms: u64) -> str {
     if ms < 1000u64 {
         return "${ms}ms"
@@ -291,7 +291,7 @@ pub fn ping_human_millis(ms: u64) -> str {
     "${secs}.${frac}s"
 }
 
-// 构造极小补全探测请求体（与 Go cmd/ping.go ChatRequest 线格式对齐）。
+// 构造极小补全探测请求体。
 pub fn ping_encode_probe_request(model: str) -> str {
     let out = std.bytes.Bytes.with_capacity(model.len() + 128u64)
     out.push_str("{\"model\":")

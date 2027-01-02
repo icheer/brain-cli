@@ -1,6 +1,7 @@
 """跨命令黑盒验收。所有网关、配置、图片、编辑器与安装目录都在本机临时环境中。"""
 import base64
 import json
+import re
 import signal
 import subprocess
 import sys
@@ -34,7 +35,8 @@ class Gateway(BaseHTTPRequestHandler):
             msg = BytesParser(policy=default).parsebytes(
                 b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw)
             body = {p.get_param("name", header="content-disposition"):
-                    p.get_payload(decode=True) for p in msg.iter_parts()}
+                    (base64.b64encode(p.get_payload(decode=True)).decode()
+                     if p.get_filename() else p.get_content()) for p in msg.iter_parts()}
         else:
             body = json.loads(raw) if raw else {}
         model = body.get("model", "")
@@ -103,6 +105,8 @@ class Commands(unittest.TestCase):
         cls.addClassCleanup(s.server_close)
         cls.addClassCleanup(s.shutdown)
         cls.url = f"http://127.0.0.1:{s.server_port}"
+        fixtures = Path(__file__).with_name("commands.json").read_text(encoding="utf-8")
+        cls.cases = json.loads(fixtures.replace("{gateway}", cls.url))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -134,10 +138,10 @@ draw:
         self.s.paused, self.s.release, self.s.pause_at = threading.Event(), threading.Event(), None
         self.s.calls, self.s.fail, self.s.barrier, self.s.serial = [], False, None, False
 
-    def invoke(self, *args, exe=None, stdin="", code=0, extra=None):
+    def invoke(self, *args, stdin="", code=0, extra=None):
         env = dict(HOME=str(self.home), BRAIN_CONFIG=str(self.cfg),
                    BRAIN_LANG="en", PATH="/usr/bin:/bin")
-        p = subprocess.run([exe or CANDIDATE, *args], cwd=self.home, env={**env, **(extra or {})},
+        p = subprocess.run([CANDIDATE, *args], cwd=self.home, env={**env, **(extra or {})},
                            text=True, input=stdin, capture_output=True, timeout=12)
         for secret in (KEY, DRAW_KEY, DECIDE_KEY):
             self.assertNotIn(secret, p.stdout + p.stderr, args)
@@ -147,55 +151,60 @@ draw:
             return json.loads(p.stdout)
         return p.stdout
 
-    def paired(self, *args, **kw):
-        ref = self.invoke(*args, exe=REFERENCE, **kw)
-        got = self.invoke(*args, **kw)
-        self.assertEqual(stable(ref), stable(got), args)
-        return got
+    def check_case(self, name):
+        case = self.cases[name]
+        reply = self.invoke(*case["args"], stdin=case.get("stdin", ""))
+        self.assertEqual(stable(reply), case["stdout"], name)
+        calls = [{"path": path.path, "body": body} for path, _, body in self.s.calls]
+        self.assertEqual(calls, case.get("requests", []), name)
+        return reply
 
     def test_help(self):
-        for lang in ("zh", "en"):
-            for cmd in ("", "ask", "compare", "council", "draw", "decide", "config", "config set",
-                        "models", "init", "ping", "update"):
+        for cmd in ("", "ask", "compare", "council", "draw", "decide", "models", "init", "ping",
+                    "update", "config", "config set", "config get", "config list", "config path", "config edit"):
+            for lang in ("zh", "en"):
                 with self.subTest(cmd=cmd, lang=lang):
-                    self.paired(*cmd.split(), "--help", extra={"BRAIN_LANG": lang})
+                    help_text = self.invoke(*cmd.split(), "--help", extra={"BRAIN_LANG": lang})
+                    self.assertIn("brain " + cmd, help_text)
+                    self.assertIn("Usage:", help_text)
+                    self.assertEqual(bool(re.search(r"[一-鿿]", help_text.splitlines()[0])), lang == "zh")
         self.assertIn("brain", self.invoke("--version"))
         self.assertFalse(self.s.calls)
 
-    def test_dry_run(self):
-        cases = [
-            ("ask", "-s", "s1", "-s", "s2", "-f", "data.txt", "-i", "tiny.png", "prompt"),
-            ("ask", "-i", "https://example.invalid/pic.png", "-e", "high", "--max-output-tokens",
-             "91", "--extra-headers", '{"X-Test":"value"}', "--extra-body", '{"temperature":0.3}', "p"),
-            ("compare", "-m", "panel,test/alpha", "--blind", "text"),
-            ("council", "-m", "panel", "-r", "3", "--order", "snake", "--blind", "prompt"),
-            ("council", "-m", "panel,gamma", "-r", "3", "-s", "lens", "prompt"),
-            ("decide", "--noul", "z=a=b", "--noul", "a=hello", "-f", "data.txt", "text"),
-            ("draw", "--aspect", "16:9", "--res", "2K", "-i", "tiny.png", "sunset"),
-            ("draw", "-m", "gemini-image", "--aspect", "3:2", "-i", "tiny.png", "sky"),
-        ]
-        for args in cases:
-            with self.subTest(cmd=args):
-                self.paired(*args, "--dry-run")
-        self.paired("ask", "prompt", "--dry-run", stdin="pipe text\n")
+    def test_skill(self):
+        skill = Path(__file__).resolve().parents[2] / "skills/brain/SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\nname: brain\ndescription: "))
+        description = json.loads(text.splitlines()[2].removeprefix("description: "))
+        self.assertEqual(text.splitlines()[3], "---")
+        self.assertRegex(description, "[一-鿿]")
+        for token in ("Use for", "ask", "compare", "council", "decide", "draw"):
+            self.assertIn(token, description)
+        self.assertNotIn('$(dirname "$SKILL_DIR")/install.sh', text)
+        for token in ("## `council` Quick Reference", "--blind", "brain update", "--uninstall",
+                      "</dev/null", "require_finish_reason"):
+            self.assertIn(token, text)
+        commands = set()
+        for block in re.findall(r"^```bash\n(.*?)^```", text, re.M | re.S):
+            commands.update(re.findall(r"(?:^|[|;&(])\s*brain\s+([a-z][a-z0-9_-]*)", block, re.M))
+        self.assertIn("ask", commands)
+        for cmd in sorted(commands):
+            self.assertIn("brain " + cmd, self.invoke(cmd, "--help"))
         self.assertFalse(self.s.calls)
 
-    def test_cobra(self):
-        for args in [("--json=false",), ("-qmvendor/test",), ("-s", "--help"), ("-s", "-h")]:
-            self.paired("ask", *args, "--dry-run", "hello")
-        self.paired("ask", "--dry-run", "--", "--help")
-        self.paired("draw", "-qmillustrator", "--json=false", "--dry-run", "sunset")
-        self.paired("decide", "-qmdecider", "--noul", "x=y", "--dry-run", "test")
-        self.assertFalse(self.s.calls)
+    def test_dry_run(self):
+        for name in ("attachments", "extras", "compare", "snake", "rotate", "questions", "openai", "gemini", "pipe"):
+            with self.subTest(name=name):
+                self.check_case(name)
+
+    def test_flags(self):
+        for name in ("bool", "short", "long_value", "short_value", "separator", "draw_flags", "decide_flags"):
+            with self.subTest(name=name):
+                self.check_case(name)
 
     def test_extra_wire(self):
-        self.paired("ask", "-q", "-e", "high", "--max-output-tokens", "91", "-f", "data.txt",
-                    "--extra-headers", '{"X-Test":"ok"}', "--extra-body", '{"max_tokens":2,"temperature":0.2}',
-                    "--json", "p", stdin="input")
-        self.assertEqual(len(self.s.calls), 2)
-        ref, got = self.s.calls
-        self.assertEqual(ref[2], got[2])
-        self.assertEqual(got[1]["X-Test"], "ok")
+        self.check_case("extra_wire")
+        self.assertEqual(self.s.calls[0][1]["X-Test"], "ok")
 
     def test_compare(self):
         self.s.barrier = threading.Barrier(2)
@@ -250,44 +259,34 @@ draw:
         self.assertEqual(len(self.s.calls), 3)
 
     def test_decide(self):
-        out = self.paired("decide", "--json", "--noul", "z=first", "--noul", "a=second",
-                          "--extra-headers", '{"X-Test":"1"}', "question")
+        out = self.check_case("decide")
         self.assertEqual(out["answers"]["z"]["answer"], True)
-        self.assertEqual(len(self.s.calls), 2)
-        ref, got = self.s.calls
-        self.assertEqual(ref[0], got[0])
-        self.assertEqual(ref[2], got[2])
+        got = self.s.calls[0]
         self.assertEqual(list(got[2]["questions"]), ["z", "a"])
         self.assertEqual(got[1]["Authorization"], "Bearer " + DECIDE_KEY)
         self.assertEqual(got[1]["X-Test"], "1")
 
     def test_decide_limit(self):
         self.s.rate_limit = True
-        for exe in [REFERENCE, CANDIDATE]:
-            with self.subTest(exe=exe):
-                self.s.calls.clear()
-                reply = self.invoke("decide", "--json", "--timeout", "4",
-                                    "--noul", "z=answer", "state", exe=exe, code=4)
-                self.assertEqual(reply["error"]["code"], 4)
-                self.assertEqual(len(self.s.calls), 1)
+        reply = self.invoke("decide", "--json", "--timeout", "4",
+                            "--noul", "z=answer", "state", code=4)
+        self.assertEqual(reply["error"]["code"], 4)
+        self.assertEqual(len(self.s.calls), 1)
 
     def test_draw(self):
         paths = set()
-        for args in ([], ["-i", "tiny.png"], ["-m", "gemini-image", "-i", "tiny.png"]):
-            with self.subTest(flags=args):
+        for name in ("generate", "edit", "gemini_image"):
+            with self.subTest(name=name):
                 self.s.calls.clear()
-                out = self.paired("draw", *args, "--json", "sunset")
+                out = self.check_case(name)
                 file = Path(out["saved_path"])
                 self.assertTrue(file.is_absolute())
                 self.assertEqual(file.parent, self.home)
                 self.assertNotIn(file, paths)
                 paths.add(file)
                 self.assertEqual(file.read_bytes(), PNG)
-                self.assertEqual(len(self.s.calls), 2)
-                ref, got = self.s.calls
-                self.assertEqual(ref[0].path, got[0].path)
-                self.assertEqual(ref[2], got[2])
-                if "gemini-image" in args:
+                got = self.s.calls[0]
+                if name == "gemini_image":
                     self.assertEqual(got[1]["x-goog-api-key"], DRAW_KEY)
                     self.assertEqual(parse_qs(got[0].query), {"key": [DRAW_KEY]})
                 else:
@@ -312,9 +311,7 @@ draw:
         self.assertEqual(self.s.calls[-1][0].path, "/other/v1/models")
 
     def test_ping(self):
-        self.paired("ping", "--json", "-m", "panel")
-        self.assertEqual(len(self.s.calls), 6)
-        self.assertEqual([c[2] for c in self.s.calls[:3]], [c[2] for c in self.s.calls[3:]])
+        self.check_case("ping")
 
     def test_config(self):
         self.assertEqual(self.invoke("config", "path").strip(), str(self.cfg))
@@ -333,8 +330,8 @@ draw:
         self.invoke("config", "edit", extra={"VISUAL": f'"{editor}"'})
         self.assertEqual((self.home / "edited").read_text(), str(self.cfg))
 
-    def test_cache_interop(self):
-        self.assertFalse(self.invoke("models", "--json", exe=REFERENCE)["from_cache"])
+    def test_cache_refresh_failure(self):
+        self.assertFalse(self.invoke("models", "--json")["from_cache"])
         self.assertTrue(self.invoke("models", "--json")["from_cache"])
         self.s.fail = True
         self.assertTrue(self.invoke("models", "--json", "--refresh")["from_cache"])
@@ -364,5 +361,5 @@ draw:
 
 
 if __name__ == "__main__":
-    REFERENCE, CANDIDATE = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:3]]
-    unittest.main(argv=[sys.argv[0], *sys.argv[3:]], verbosity=2)
+    CANDIDATE = str(Path(sys.argv[1]).resolve(strict=True))
+    unittest.main(argv=[sys.argv[0], *sys.argv[2:]], verbosity=2)

@@ -25,9 +25,7 @@ for variant do
         windows-arm64) target=aarch64-pc-windows-msvc; ext=.exe ;;
         *) echo "unknown target: $variant" >&2; exit 1 ;;
     esac
-    go="$out/go-$variant$ext"
     slim="$out/slim-$variant$ext"
-    (cd ..; CGO_ENABLED=0 GOOS=${variant%-*} GOARCH=${variant#*-} go build -trimpath -ldflags '-s -w' -o "$go" .)
     if [[ $target == host ]]; then
         ./slim/build.sh
         cp bin/brain-slim "$slim"
@@ -50,7 +48,7 @@ for variant do
         echo "$variant: $size bytes exceeds size budget" >&2
         budget_failed=1
     fi
-    stat -c '%n %s' "$go" "$slim"
+    stat -c '%n %s' "$slim"
     file "$slim"
 done
 exit "$budget_failed"

@@ -1,6 +1,6 @@
 namespace brain
 
-// 聊天三原语（ask / compare / council）完整 CLI 参数解析（与 Go 版 cmd/{ask,compare,council}.go 对齐）。
+// 聊天三原语（ask / compare / council）完整 CLI 参数解析。
 // 仍保持不设 --config（配置路径由 BRAIN_CONFIG 或跨平台默认用户配置目录确定）。
 
 @derive(std.Eq)
@@ -168,7 +168,7 @@ priv fn find_short_flag(specs: [FlagSpec], b: u8) -> Option<FlagSpec> {
     .None
 }
 
-// Go spf13/pflag 兼容参数扫描器：
+// pflag 兼容参数扫描器：
 // - 完整支持 -- 终止标志解析（后续全部作为位置参数）；
 // - 布尔参数支持 --flag、--flag=true/false/1/0/t/f、-q=false、-h=false 等；
 // - 短参数组合支持 -qmfoo、-qm=foo、-qm foo、-qh、-qh=false 等；
