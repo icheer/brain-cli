@@ -54,24 +54,30 @@ priv fn has_crlf_or_nul(s: str) -> bool {
     false
 }
 
-priv fn read_extra_source(spec: str) -> str needs { std.sys.Fs } fails { ExtraError } {
+priv fn read_extra_source_lang(spec: str, zh: bool) -> str needs { std.sys.Fs } fails { ExtraError } {
     if spec.starts_with("@") {
         let path = spec[1u64..].clone()
         if path.len() == 0u64 {
-            fail ExtraError { message: "failed to read $spec: empty path" }
+            fail ExtraError {
+                message: if zh { "读取 $spec 失败: 路径为空" } else { "failed to read $spec: empty path" },
+            }
         }
         let bs: std.bytes.Bytes = try {
             std.sys.Fs.read_regular_bounded(path, MAX_EXTRA_FILE_BYTES)?
         } catch {
             std.sys.IoError { .. } => {
-                fail ExtraError { message: "failed to read $spec" }
+                fail ExtraError {
+                    message: if zh { "读取 $spec 失败" } else { "failed to read $spec" },
+                }
             },
         }
         let text: str = try {
             bs.to_str()?
         } catch {
             std.Malformed { .. } => {
-                fail ExtraError { message: "$spec is not valid UTF-8 JSON" }
+                fail ExtraError {
+                    message: if zh { "$spec 不是合法的 UTF-8 JSON" } else { "$spec is not valid UTF-8 JSON" },
+                }
             },
         }
         return text
@@ -128,20 +134,23 @@ priv fn remove_body_key(mut entries: Vec<ExtraBodyEntry>, key: str) -> bool {
 }
 
 // 解析并校验 --extra-body / --extra-headers：支持内联 JSON 对象或 @file，可重复有序合并。
-pub fn parse_extra_flags(
+pub fn parse_extra_flags_lang(
     body_vals: [str],
     header_vals: [str],
+    zh: bool,
 ) -> ParsedExtras needs { std.sys.Fs } fails { ExtraError } {
     let body_entries: Vec<ExtraBodyEntry> = []
     let header_entries: Vec<ExtraHeaderEntry> = []
 
     for spec in body_vals {
-        let raw = read_extra_source(spec)?
+        let raw = read_extra_source_lang(spec, zh)?
         let val: std.json.Value = try {
             std.json.Value.parse(raw)?
         } catch {
             std.json.Bad { .. } => {
-                fail ExtraError { message: "$spec is not a valid JSON object" }
+                fail ExtraError {
+                    message: if zh { "$spec 不是合法的 JSON 对象" } else { "$spec is not a valid JSON object" },
+                }
             },
         }
         match val {
@@ -156,7 +165,9 @@ pub fn parse_extra_flags(
                 }
             },
             _ => {
-                fail ExtraError { message: "$spec is not a valid JSON object" }
+                fail ExtraError {
+                    message: if zh { "$spec 不是合法的 JSON 对象" } else { "$spec is not a valid JSON object" },
+                }
             },
         }
     }
@@ -172,17 +183,23 @@ pub fn parse_extra_flags(
         body_hits.sort()
         let hit_list = std.text.join(body_hits, ", ")
         fail ExtraError {
-            message: "--extra-body contains reserved keys ($hit_list) — these fields belong to brain's own mechanisms: messages/model/stream/stream_options; use -e/--max-output-tokens for reasoning_effort/max_tokens, and the api_key config for Authorization",
+            message: if zh {
+                "--extra-body 含保留字（$hit_list）——这些字段归 brain 专属机制管理: messages/model/stream/stream_options；reasoning_effort/max_tokens 用 -e/--max-output-tokens，Authorization 用 api_key 配置"
+            } else {
+                "--extra-body contains reserved keys ($hit_list) — these fields belong to brain's own mechanisms: messages/model/stream/stream_options; use -e/--max-output-tokens for reasoning_effort/max_tokens, and the api_key config for Authorization"
+            },
         }
     }
 
     for spec in header_vals {
-        let raw = read_extra_source(spec)?
+        let raw = read_extra_source_lang(spec, zh)?
         let val: std.json.Value = try {
             std.json.Value.parse(raw)?
         } catch {
             std.json.Bad { .. } => {
-                fail ExtraError { message: "$spec is not a valid JSON object" }
+                fail ExtraError {
+                    message: if zh { "$spec 不是合法的 JSON 对象" } else { "$spec is not a valid JSON object" },
+                }
             },
         }
         match val {
@@ -193,21 +210,39 @@ pub fn parse_extra_flags(
                     let k = keys[i]
                     if is_reserved_header_key(k) {
                         fail ExtraError {
-                            message: "--extra-headers contains reserved key ($k) — these fields belong to brain's own mechanisms: accept/authorization/content-type; use the api_key config for Authorization",
+                            message: if zh {
+                                "--extra-headers 含保留字（$k）——这些字段归 brain 专属机制管理: accept/authorization/content-type；Authorization 用 api_key 配置"
+                            } else {
+                                "--extra-headers contains reserved key ($k) — these fields belong to brain's own mechanisms: accept/authorization/content-type; use the api_key config for Authorization"
+                            },
                         }
                     }
                     let .Some(vs) = values[i].as_str() else {
-                        fail ExtraError { message: "value of \"$k\" in --extra-headers must be a string" }
+                        fail ExtraError {
+                            message: if zh {
+                                "--extra-headers 中 \"$k\" 的值必须是字符串"
+                            } else {
+                                "value of \"$k\" in --extra-headers must be a string"
+                            },
+                        }
                     }
                     if k.len() == 0u64 || has_crlf_or_nul(k) || has_crlf_or_nul(vs) {
-                        fail ExtraError { message: "invalid header name or value in --extra-headers: \"$k\"" }
+                        fail ExtraError {
+                            message: if zh {
+                                "--extra-headers 中的请求头名或值非法: \"$k\""
+                            } else {
+                                "invalid header name or value in --extra-headers: \"$k\""
+                            },
+                        }
                     }
                     upsert_header_entry(mut header_entries, k, vs)
                     i += 1u64
                 }
             },
             _ => {
-                fail ExtraError { message: "$spec is not a valid JSON object" }
+                fail ExtraError {
+                    message: if zh { "$spec 不是合法的 JSON 对象" } else { "$spec is not a valid JSON object" },
+                }
             },
         }
     }
@@ -218,23 +253,47 @@ pub fn parse_extra_flags(
     }
 }
 
+pub fn parse_extra_flags(
+    body_vals: [str],
+    header_vals: [str],
+) -> ParsedExtras needs { std.sys.Fs } fails { ExtraError } {
+    parse_extra_flags_lang(body_vals, header_vals, false)?
+}
+
 // 快车道优先（v0.8.1）：-e / --max-output-tokens 与 --extra-body 同名键冲突时以 flag 为准，
 // 从 extra_body 移除冲突键并在 stderr 打印可见提示。
+pub fn apply_fast_lane_precedence_lang(
+    mut extra_body: Vec<ExtraBodyEntry>,
+    reasoning_effort: str,
+    max_output_tokens: i64,
+    zh: bool,
+) needs { std.sys.Stdio } {
+    if reasoning_effort.len() > 0u64 {
+        if remove_body_key(mut extra_body, "reasoning_effort") {
+            std.sys.Stdio.eprintln(if zh {
+                "brain: --extra-body 的 reasoning_effort 与 -e 冲突，以 -e 为准"
+            } else {
+                "brain: reasoning_effort in --extra-body conflicts with -e; -e wins"
+            })
+        }
+    }
+    if max_output_tokens > 0i64 {
+        if remove_body_key(mut extra_body, "max_tokens") {
+            std.sys.Stdio.eprintln(if zh {
+                "brain: --extra-body 的 max_tokens 与 --max-output-tokens 冲突，以 flag 为准"
+            } else {
+                "brain: max_tokens in --extra-body conflicts with --max-output-tokens; the flag wins"
+            })
+        }
+    }
+}
+
 pub fn apply_fast_lane_precedence(
     mut extra_body: Vec<ExtraBodyEntry>,
     reasoning_effort: str,
     max_output_tokens: i64,
 ) needs { std.sys.Stdio } {
-    if reasoning_effort.len() > 0u64 {
-        if remove_body_key(mut extra_body, "reasoning_effort") {
-            std.sys.Stdio.eprintln("brain: reasoning_effort in --extra-body conflicts with -e; -e wins")
-        }
-    }
-    if max_output_tokens > 0i64 {
-        if remove_body_key(mut extra_body, "max_tokens") {
-            std.sys.Stdio.eprintln("brain: max_tokens in --extra-body conflicts with --max-output-tokens; the flag wins")
-        }
-    }
+    apply_fast_lane_precedence_lang(mut extra_body, reasoning_effort, max_output_tokens, false)
 }
 
 // 按传输层契约格式化额外请求头：每行 `Name: value\r\n`（包括最后一行）。

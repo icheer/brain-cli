@@ -10,7 +10,7 @@ pub const SIGNAL_POLL_MS: i64 = 20i64
 
 // 展开 compare/council 的 -m 模型列表（对齐 Go 版 app.CompareModels）：
 // 支持逗号分隔、别名展开为整组、跨来源去重且保持首次出现顺序。
-pub fn compare_models(names: [str], aliases: Map<str, Alias>) -> Vec<str> fails { AliasError } {
+pub fn compare_models_lang(names: [str], aliases: Map<str, Alias>, zh: bool) -> Vec<str> fails { AliasError } {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
     for raw in names {
@@ -22,7 +22,13 @@ pub fn compare_models(names: [str], aliases: Map<str, Alias>) -> Vec<str> fails 
             }
             if aliases.get_view(trimmed) is .Some(alias) {
                 if alias.models.len() == 0u64 {
-                    fail AliasError { message: "alias \"$trimmed\" in config.yaml has an empty models list" }
+                    fail AliasError {
+                        message: if zh {
+                            "config.yaml 别名 \"$trimmed\" 的 models 列表为空"
+                        } else {
+                            "alias \"$trimmed\" in config.yaml has an empty models list"
+                        },
+                    }
                 }
                 let j: u64 = 0u64
                 while j < alias.models.len() {
@@ -40,6 +46,10 @@ pub fn compare_models(names: [str], aliases: Map<str, Alias>) -> Vec<str> fails 
         }
     }
     out
+}
+
+pub fn compare_models(names: [str], aliases: Map<str, Alias>) -> Vec<str> fails { AliasError } {
+    compare_models_lang(names, aliases, false)?
 }
 
 // 盲测席位名：前 26 个为 Model_A..Model_Z，其后为 Model_27...
@@ -152,14 +162,26 @@ pub fn first_line(s: str) -> str {
     s[0u64..nl].clone()
 }
 
-pub fn check_int_range(flag: str, v: i64, min: i64, max: i64) -> Option<str> {
+pub fn check_int_range_lang(flag: str, v: i64, min: i64, max: i64, zh: bool) -> Option<str> {
     if v < min || v > max {
         if min == max {
-            return .Some("$flag only accepts $min (got $v)")
+            return .Some(if zh {
+                "$flag 只能为 $min（当前 $v）"
+            } else {
+                "$flag only accepts $min (got $v)"
+            })
         }
-        return .Some("$flag must be an integer between $min and $max (got $v)")
+        return .Some(if zh {
+            "$flag 应为 $min–$max 的整数（当前 $v）"
+        } else {
+            "$flag must be an integer between $min and $max (got $v)"
+        })
     }
     .None
+}
+
+pub fn check_int_range(flag: str, v: i64, min: i64, max: i64) -> Option<str> {
+    check_int_range_lang(flag, v, min, max, false)
 }
 
 pub fn format_secs_tenths(ms: u64) -> str {

@@ -489,7 +489,7 @@ priv fn decide_error_info(err: TransportError) -> ErrorInfo {
 pub fn run_decide_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport } {
     let opts: DecideOpts = match decide_parse_args(args) {
         DecideCliAction.ShowHelp => {
-            if decide_write_stdout_checked(decide_help_text()) {
+            if decide_write_stdout_checked(cli_help("decide", cli_chinese()) ?? decide_help_text()) {
                 return EXIT_OK
             }
             std.sys.Stdio.eprintln("brain: failed writing help output to stdout")

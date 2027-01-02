@@ -4,7 +4,7 @@
 
 ## 命令覆盖
 
-十个业务命令已接入同一个 [Blood 入口](src/dispatch.blood)。两种构建共用命令、配置、缓存和输出代码，运行时不需要 Go 或 Python。正式 Release 安装包使用六平台 Blood slim 产物（约 1 MB，压缩后 ~550–670 KB）。
+十个业务命令已接入同一个 [Blood 入口](src/dispatch.blood)。两种构建共用命令、配置、缓存和输出代码，运行时不需要 Go 或 Python。六平台均发布约 1 MB 的 slim，Linux 另有[静态兼容版](docs/compat.md)。
 
 | 命令 | 已接入的功能 |
 | --- | --- |
@@ -19,8 +19,8 @@
 ## 使用边界
 
 - **仅用临时配置和测试凭据**。默认会读取系统用户配置目录下的 `brain/config.yaml`，`BRAIN_CONFIG` 可改用测试文件。命令行优先于环境变量，环境变量优先于文件。初始化时输入密钥会回显，写回 YAML 会重新排版且不保留注释。
-- 默认构建使用 Blood HTTP 与 AWS-LC。精简构建通过 C 接口复用系统 libcurl 或 WinHTTP。明文连接只允许显式指定端口的 `http://127.0.0.1`，不自动跟随重定向。精简版不读取代理配置。详见[体积与依赖](docs/size.md)。
-- 版本号统一维护于 [src/version.blood](src/version.blood)（当前 `0.14.0`）。执行 `update` 会调用技能目录中的 `bash install.sh`。Windows 锁定的旧文件可能要等下次升级才能清理。
+- 默认构建使用 Blood HTTP 与 AWS-LC。精简构建通过 C 接口复用系统 libcurl 或 WinHTTP。允许回环明文 `http://127.0.0.1:端口` 与 `http://localhost:端口`，不自动跟随重定向。精简版支持 HTTPS 代理，回环地址始终直连。详见[体积与依赖](docs/size.md)。
+- 版本号统一维护于 [src/version.blood](src/version.blood)（当前 `0.14.1`）。执行 `update` 会调用技能目录中的 `bash install.sh`。Windows 锁定的旧文件可能要等下次升级才能清理。
 - 使用实验工具链 Blood 0.0.30，上游尚未保证向后兼容，TLS 和加密绑定未经审计。中英帮助已对照验证，部分错误提示仍为英文。尚未验证真实模型服务、原生 Windows 和 macOS 行为，尤其是证书信任与中断时机。WinHTTP 同步调用可能等到下一次读取或超时才响应取消。
 
 ## 构建和验收
@@ -64,7 +64,7 @@ rmdir "$tmp"
 
 ## 黑盒验收
 
-[跨命令测试](tests/commands.py) 覆盖双语帮助、零请求预览、并发屏障、部分失败、中断退出码、两套绘图协议、决策结果、配置和缓存互通等 19 组场景。变更 Go 版帮助后，可在本目录执行 `python3 tools/help.py`，从刚构建的 `bin/brain-go` 更新[帮助快照](src/help.blood)，然后重新验收。
+[跨命令测试](tests/commands.py) 覆盖双语帮助、零请求预览、并发屏障、部分失败、中断退出码、两套绘图协议、决策结果、配置和缓存互通等场景。变更 Go 版帮助后，可在本目录执行 `python3 tools/help.py`，从刚构建的 `bin/brain-go` 更新[帮助快照](src/help.blood)，然后重新验收。
 
 [升级测试](tests/update.py) 在独立网络命名空间内模拟 GitHub 和安装脚本。它检查限流回退时不会跨主机传递令牌、仅检查时不调用安装器、失败返回 37 并恢复文件，以及成功替换。需要允许创建网络命名空间并在其中监听 443 端口。
 

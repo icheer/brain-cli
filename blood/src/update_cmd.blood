@@ -605,8 +605,8 @@ pub fn run_update_with_runtime(
             return EXIT_USAGE
         }
         cfg_eprint_t(
-            "未发现技能目录（需含 SKILL.md 与 install.sh）。\n指引：--skill-dir 显式指定；或重跑一次技能目录里的 install.sh（bash <skill>/install.sh）；\ngo install 用户请自行 go install github.com/icheer/brain-cli@latest",
-            "skill dir not found (needs SKILL.md and install.sh).\nHints: pass --skill-dir explicitly; or re-run install.sh from your skill dir (bash <skill>/install.sh);\ngo install users: go install github.com/icheer/brain-cli@latest yourself",
+            "未发现技能目录（需含 SKILL.md 与 install.sh）。\n指引：--skill-dir 显式指定；或重跑一次技能目录里的 install.sh（bash <skill>/install.sh）。",
+            "skill dir not found (needs SKILL.md and install.sh).\nHints: pass --skill-dir explicitly; or re-run install.sh from your skill dir (bash <skill>/install.sh).",
         )
         return EXIT_USAGE
     }
@@ -705,23 +705,18 @@ pub fn run_update_with_runtime(
 
     if failed {
         if renamed {
-            if !upd_file_exists(exe_real) {
-                let restored: bool = try {
-                    std.sys.Fs.rename(old_path, exe_real)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if restored {
-                    std.sys.Stdio.eprintln(
-                        cfg_t(
-                            "已回滚：$exe_real 复位（升级未完成）",
-                            "rolled back: $exe_real restored (upgrade incomplete)",
-                        ),
-                    )
-                }
-            } else {
-                upd_cleanup_old(exe_real)
+            // 即使安装器已写入新文件也必须回滚，不能将“路径存在”视为升级成功。
+            try {
+                std.sys.Fs.rename(old_path, exe_real)?
+                cfg_eprint_t(
+                    "已回滚：$exe_real 复位（升级未完成）",
+                    "rolled back: $exe_real restored (upgrade incomplete)",
+                )
+            } catch {
+                std.sys.IoError { .. } => cfg_eprint_t(
+                    "自动回滚失败，请从 $old_path 恢复原程序",
+                    "automatic rollback failed; restore the original executable from $old_path",
+                ),
             }
         }
         if was_int {

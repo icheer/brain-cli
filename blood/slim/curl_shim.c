@@ -4,6 +4,10 @@
 // 强制开启证书与主机名校验、强制禁止重定向与明文降级，解析实际 Retry-After 响应头，
 // 且凭据与含查询串 URL 仅在内存中组装并及时清零，错误文案严格脱敏。
 
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <curl/curl.h>
 #include <ctype.h>
 #include <pthread.h>
@@ -12,6 +16,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum {
     B_ERR_OK = 0,
@@ -82,7 +87,7 @@ static int is_err_token_delim(unsigned char c) {
            c == ';' || c == '<' || c == '>' || c == ']';
 }
 
-// 复制并脱敏错误文本，剥离任何 ?query 片段防止凭据泄漏。
+// 复制并脱敏错误文本，剥离任何 ?query 与 ://userinfo@ 片段防止凭据泄漏。
 static void copy_err_sanitized(uint8_t *err_out, size_t err_cap, size_t *err_len_out, const char *msg) {
     if (!err_len_out) {
         return;
@@ -94,7 +99,29 @@ static void copy_err_sanitized(uint8_t *err_out, size_t err_cap, size_t *err_len
     size_t out_i = 0;
     size_t i = 0;
     while (msg[i] != '\0' && out_i < err_cap) {
-        if (msg[i] == '?') {
+        if (msg[i] == ':' && msg[i + 1] == '/' && msg[i + 2] == '/') {
+            const char *sep = "://";
+            for (size_t r = 0; r < 3 && out_i < err_cap; r++) {
+                err_out[out_i++] = (uint8_t)sep[r];
+            }
+            i += 3;
+            size_t scan = i;
+            size_t at_pos = 0;
+            while (msg[scan] != '\0' && msg[scan] != '/' && msg[scan] != '?' &&
+                   !is_err_token_delim((unsigned char)msg[scan])) {
+                if (msg[scan] == '@') {
+                    at_pos = scan;
+                }
+                scan++;
+            }
+            if (at_pos > i) {
+                const char *rep = "[REDACTED]@";
+                for (size_t r = 0; rep[r] != '\0' && out_i < err_cap; r++) {
+                    err_out[out_i++] = (uint8_t)rep[r];
+                }
+                i = at_pos + 1;
+            }
+        } else if (msg[i] == '?') {
             const char *rep = "?[REDACTED]";
             for (size_t r = 0; rep[r] != '\0' && out_i < err_cap; r++) {
                 err_out[out_i++] = (uint8_t)rep[r];
@@ -132,14 +159,388 @@ static int url_matches_scheme_policy(const uint8_t *url_ptr, size_t url_len, uin
     if (allow_http) {
         const char *pfx = "http://127.0.0.1:";
         size_t plen = strlen(pfx);
-        return url_len > plen && memcmp(url_ptr, pfx, plen) == 0;
+        if (url_len <= plen || memcmp(url_ptr, pfx, plen) != 0) {
+            return 0;
+        }
+        size_t pos = plen;
+        size_t digits = 0;
+        unsigned long port = 0;
+        while (pos < url_len && url_ptr[pos] >= '0' && url_ptr[pos] <= '9') {
+            if (digits >= 5) {
+                return 0;
+            }
+            port = port * 10UL + (unsigned long)(url_ptr[pos] - '0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0 || port == 0 || port > 65535UL) {
+            return 0;
+        }
+        return pos == url_len || url_ptr[pos] == '/' || url_ptr[pos] == '?';
     }
     const char *pfx = "https://";
     size_t plen = strlen(pfx);
     return url_len > plen && memcmp(url_ptr, pfx, plen) == 0;
 }
 
-// 解析非负整数秒格式的 Retry-After 响应头（支持 429 预算与退避控制）。
+static int parse_ipv4_octets(const char *s, size_t len, uint8_t out[4]) {
+    size_t pos = 0;
+    for (int part = 0; part < 4; part++) {
+        if (pos >= len) {
+            return 0;
+        }
+        unsigned int val = 0;
+        size_t digits = 0;
+        while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+            if (digits >= 3) {
+                return 0;
+            }
+            val = val * 10u + (unsigned int)(s[pos] - '0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0 || val > 255u) {
+            return 0;
+        }
+        out[part] = (uint8_t)val;
+        if (part < 3) {
+            if (pos >= len || s[pos] != '.') {
+                return 0;
+            }
+            pos++;
+        }
+    }
+    return pos == len;
+}
+
+static int is_ipv6_loopback_str(const char *s, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    uint16_t groups[8];
+    memset(groups, 0, sizeof(groups));
+    int left_count = 0;
+    int right_count = 0;
+    uint16_t right_groups[8];
+    int saw_double = 0;
+    size_t i = 0;
+
+    if (len >= 2 && s[0] == ':' && s[1] == ':') {
+        saw_double = 1;
+        i = 2;
+        if (i == len) {
+            return 0; // "::" is unspecified, not loopback
+        }
+    } else if (s[0] == ':') {
+        return 0;
+    }
+
+    while (i < len) {
+        if (s[i] == ':') {
+            if (saw_double) {
+                return 0;
+            }
+            saw_double = 1;
+            i++;
+            if (i == len) {
+                break;
+            }
+            continue;
+        }
+        unsigned int val = 0;
+        size_t digits = 0;
+        while (i < len) {
+            char c = s[i];
+            unsigned int d;
+            if (c >= '0' && c <= '9') {
+                d = (unsigned int)(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                d = (unsigned int)(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                d = (unsigned int)(c - 'A' + 10);
+            } else {
+                break;
+            }
+            if (digits >= 4) {
+                return 0;
+            }
+            val = (val << 4) | d;
+            digits++;
+            i++;
+        }
+        if (digits == 0) {
+            return 0;
+        }
+        if (!saw_double) {
+            if (left_count >= 8) {
+                return 0;
+            }
+            groups[left_count++] = (uint16_t)val;
+        } else {
+            if (right_count >= 8) {
+                return 0;
+            }
+            right_groups[right_count++] = (uint16_t)val;
+        }
+        if (i < len) {
+            if (s[i] != ':') {
+                return 0;
+            }
+            i++;
+            if (i == len) {
+                return 0;
+            }
+        }
+    }
+
+    if (saw_double) {
+        if (left_count + right_count >= 8) {
+            return 0;
+        }
+        int pad = 8 - left_count - right_count;
+        for (int k = 0; k < right_count; k++) {
+            groups[left_count + pad + k] = right_groups[k];
+        }
+    } else if (left_count != 8) {
+        return 0;
+    }
+
+    for (int k = 0; k < 7; k++) {
+        if (groups[k] != 0) {
+            return 0;
+        }
+    }
+    return groups[7] == 1;
+}
+
+static int eq_ci_n(const char *a, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    if (len != l) {
+        return 0;
+    }
+    for (size_t i = 0; i < l; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)lit[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ends_with_ci_n(const char *a, size_t len, const char *suffix) {
+    size_t sl = strlen(suffix);
+    if (len < sl) {
+        return 0;
+    }
+    return eq_ci_n(a + (len - sl), sl, suffix);
+}
+
+// 判断目标 URL 的主机是否为本机回环（localhost / *.localhost / 127.0.0.0/8 / ::1），用于强制直连。
+static int is_loopback_url(const uint8_t *url_ptr, size_t url_len) {
+    const char *u = (const char *)url_ptr;
+    size_t start = 0;
+    if (url_len > 8 && memcmp(u, "https://", 8) == 0) {
+        start = 8;
+    } else if (url_len > 7 && memcmp(u, "http://", 7) == 0) {
+        start = 7;
+    } else {
+        return 0;
+    }
+    size_t end = start;
+    while (end < url_len && u[end] != '/' && u[end] != '?' && u[end] != '#') {
+        end++;
+    }
+    for (size_t k = start; k < end; k++) {
+        if (u[k] == '@') {
+            start = k + 1;
+        }
+    }
+    if (start >= end) {
+        return 0;
+    }
+    const char *host = u + start;
+    size_t host_len = end - start;
+    if (host[0] == '[') {
+        const char *close = (const char *)memchr(host, ']', host_len);
+        if (!close || close == host + 1) {
+            return 0;
+        }
+        return is_ipv6_loopback_str(host + 1, (size_t)(close - (host + 1)));
+    }
+    const char *colon = (const char *)memchr(host, ':', host_len);
+    if (colon) {
+        host_len = (size_t)(colon - host);
+    }
+    if (host_len == 0) {
+        return 0;
+    }
+    if (eq_ci_n(host, host_len, "localhost") ||
+        eq_ci_n(host, host_len, "localhost.") ||
+        ends_with_ci_n(host, host_len, ".localhost") ||
+        ends_with_ci_n(host, host_len, ".localhost.")) {
+        return 1;
+    }
+    uint8_t ip4[4];
+    if (parse_ipv4_octets(host, host_len, ip4)) {
+        return ip4[0] == 127;
+    }
+    return 0;
+}
+
+static int parse_2digits_c(const char *s, int *out) {
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9') {
+        return 0;
+    }
+    *out = (s[0] - '0') * 10 + (s[1] - '0');
+    return 1;
+}
+
+static int parse_4digits_c(const char *s, int *out) {
+    int hi = 0, lo = 0;
+    if (!parse_2digits_c(s, &hi) || !parse_2digits_c(s + 2, &lo)) {
+        return 0;
+    }
+    *out = hi * 100 + lo;
+    return 1;
+}
+
+static int is_short_weekday_c(const char *s) {
+    static const char *const kDays[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    for (int i = 0; i < 7; i++) {
+        if (memcmp(s, kDays[i], 3) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t match_long_weekday_len_c(const char *s, size_t len) {
+    static const char *const kDays[7] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+    };
+    for (int i = 0; i < 7; i++) {
+        size_t dl = strlen(kDays[i]);
+        if (len >= dl && memcmp(s, kDays[i], dl) == 0) {
+            return dl;
+        }
+    }
+    return 0;
+}
+
+static int parse_short_month_c(const char *s) {
+    static const char *const kMonths[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    for (int i = 0; i < 12; i++) {
+        if (memcmp(s, kMonths[i], 3) == 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+static int parse_hms_c(const char *s, int *hour, int *minute, int *second) {
+    if (s[2] != ':' || s[5] != ':') {
+        return 0;
+    }
+    if (!parse_2digits_c(s, hour) || !parse_2digits_c(s + 3, minute) || !parse_2digits_c(s + 6, second)) {
+        return 0;
+    }
+    return *hour >= 0 && *hour <= 23 && *minute >= 0 && *minute <= 59 && *second >= 0 && *second <= 59;
+}
+
+static int civil_to_unix_secs_c(int year, int month, int day, int hour, int minute, int second, int64_t *out_secs) {
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    static const int kDim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int dim = kDim[month - 1];
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) {
+        dim = 29;
+    }
+    if (day < 1 || day > dim) {
+        return 0;
+    }
+    int64_t y = (int64_t)year - (month <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t m_adj = (int64_t)month + (month > 2 ? -3 : 9);
+    int64_t doy = (153 * m_adj + 2) / 5 + (int64_t)day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    *out_secs = days * 86400LL + (int64_t)hour * 3600LL + (int64_t)minute * 60LL + (int64_t)second;
+    return 1;
+}
+
+// 解析 Go http.ParseTime 支持的三种 HTTP-date 格式（IMF-fixdate / RFC 850 / ANSIC）。
+static int parse_http_date_unix_secs_c(const char *s, size_t len, int64_t *out_secs) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (len == 29) {
+        if (!is_short_weekday_c(s) ||
+            s[3] != ',' || s[4] != ' ' || s[7] != ' ' || s[11] != ' ' || s[16] != ' ' ||
+            memcmp(s + 25, " GMT", 4) != 0) {
+            return 0;
+        }
+        month = parse_short_month_c(s + 8);
+        if (!month || !parse_2digits_c(s + 5, &day) || !parse_4digits_c(s + 12, &year) ||
+            !parse_hms_c(s + 17, &hour, &minute, &second)) {
+            return 0;
+        }
+        return civil_to_unix_secs_c(year, month, day, hour, minute, second, out_secs);
+    }
+    if (len == 24) {
+        if (!is_short_weekday_c(s) ||
+            s[3] != ' ' || s[7] != ' ' || s[10] != ' ' || s[19] != ' ') {
+            return 0;
+        }
+        month = parse_short_month_c(s + 4);
+        if (!month) {
+            return 0;
+        }
+        if (s[8] == ' ') {
+            if (s[9] < '0' || s[9] > '9') {
+                return 0;
+            }
+            day = s[9] - '0';
+        } else if (!parse_2digits_c(s + 8, &day)) {
+            return 0;
+        }
+        if (!parse_hms_c(s + 11, &hour, &minute, &second) || !parse_4digits_c(s + 20, &year)) {
+            return 0;
+        }
+        return civil_to_unix_secs_c(year, month, day, hour, minute, second, out_secs);
+    }
+    if (len >= 30 && len <= 33) {
+        size_t wlen = match_long_weekday_len_c(s, len);
+        if (wlen == 0 || len - wlen != 24) {
+            return 0;
+        }
+        const char *p = s + wlen;
+        if (p[0] != ',' || p[1] != ' ' || p[4] != '-' || p[8] != '-' || p[11] != ' ' ||
+            memcmp(p + 20, " GMT", 4) != 0) {
+            return 0;
+        }
+        int yy = 0;
+        month = parse_short_month_c(p + 5);
+        if (!month || !parse_2digits_c(p + 2, &day) || !parse_2digits_c(p + 9, &yy) ||
+            !parse_hms_c(p + 12, &hour, &minute, &second)) {
+            return 0;
+        }
+        year = (yy >= 69) ? (1900 + yy) : (2000 + yy);
+        return civil_to_unix_secs_c(year, month, day, hour, minute, second, out_secs);
+    }
+    return 0;
+}
+
+static int64_t now_unix_ms_c(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    return (int64_t)time(NULL) * 1000LL;
+}
+
+// 解析非负整数秒或 HTTP-date 格式的 Retry-After 响应头（对齐 Go RetryAfter 语义）。
 static uint64_t parse_retry_after_header_ms(const char *val, size_t len) {
     size_t i = 0;
     while (i < len && (val[i] == ' ' || val[i] == '\t')) {
@@ -152,25 +553,49 @@ static uint64_t parse_retry_after_header_ms(const char *val, size_t len) {
     if (i == len) {
         return 0;
     }
+    const char *trimmed = val + i;
+    size_t tlen = len - i;
+
+    int all_digits = 1;
     uint64_t secs = 0;
-    for (; i < len; i++) {
-        unsigned char c = (unsigned char)val[i];
+    for (size_t k = 0; k < tlen; k++) {
+        unsigned char c = (unsigned char)trimmed[k];
         if (c < '0' || c > '9') {
-            return 0;
+            all_digits = 0;
+            break;
         }
         if (secs <= B_MAX_RETRY_AFTER_SECS) {
             secs = secs * 10ULL + (uint64_t)(c - '0');
         }
     }
-    if (secs > B_MAX_RETRY_AFTER_SECS) {
-        secs = B_MAX_RETRY_AFTER_SECS;
+    if (all_digits) {
+        if (secs > B_MAX_RETRY_AFTER_SECS) {
+            secs = B_MAX_RETRY_AFTER_SECS;
+        }
+        return secs * 1000ULL;
     }
-    return secs * 1000ULL;
+
+    int64_t target_secs = 0;
+    if (!parse_http_date_unix_secs_c(trimmed, tlen, &target_secs)) {
+        return 0;
+    }
+    int64_t target_ms = target_secs * 1000LL;
+    int64_t now_ms = now_unix_ms_c();
+    if (target_ms <= now_ms) {
+        return 0;
+    }
+    uint64_t diff_ms = (uint64_t)(target_ms - now_ms);
+    uint64_t max_ms = B_MAX_RETRY_AFTER_SECS * 1000ULL;
+    return (diff_ms > max_ms) ? max_ms : diff_ms;
 }
 
 static size_t header_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     BrainCurlStream *s = (BrainCurlStream *)userdata;
     size_t total = size * nmemb;
+    if (header_starts_with_ci(ptr, total, "http/")) {
+        s->retry_after_ms = 0;
+        s->location_len = 0;
+    }
     if (header_starts_with_ci(ptr, total, "retry-after:")) {
         s->retry_after_ms = parse_retry_after_header_ms(ptr + 12, total - 12);
     }
@@ -452,7 +877,8 @@ static int32_t open_common_setup_and_wait(BrainCurlStream *s,
     // 1. 强制校验证书与主机名（SSL_VERIFYPEER=1, SSL_VERIFYHOST=2）；
     // 2. 强制禁止重定向跟随（FOLLOWLOCATION=0）；
     // 3. 协议白名单锁死：HTTPS 仅允许 https，显式回环明文仅允许 http，杜绝明文降级；
-    // 4. 禁用环境代理覆盖（PROXY=""），避免本机回环被意外劫持。
+    // 4. 本机回环（allow_http 或 localhost/127.0.0.0/8/::1）强制直连（PROXY=""）；
+    //    非回环 HTTPS 恢复 libcurl 环境代理支持（HTTPS_PROXY/https_proxy/ALL_PROXY/NO_PROXY）。
     curl_easy_setopt(s->easy, CURLOPT_URL, url_c);
     if (is_post) {
         curl_easy_setopt(s->easy, CURLOPT_POST, 1L);
@@ -467,7 +893,19 @@ static int32_t open_common_setup_and_wait(BrainCurlStream *s,
     if (ua_override) {
         curl_easy_setopt(s->easy, CURLOPT_USERAGENT, ua_override);
     }
-    curl_easy_setopt(s->easy, CURLOPT_PROXY, "");
+    if (allow_http || is_loopback_url(url_ptr, url_len)) {
+        curl_easy_setopt(s->easy, CURLOPT_PROXY, "");
+    } else {
+#ifdef CURLOPT_SUPPRESS_CONNECT_HEADERS
+        curl_easy_setopt(s->easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+#endif
+#ifdef CURLOPT_PROXY_SSL_VERIFYPEER
+        curl_easy_setopt(s->easy, CURLOPT_PROXY_SSL_VERIFYPEER, 1L);
+#endif
+#ifdef CURLOPT_PROXY_SSL_VERIFYHOST
+        curl_easy_setopt(s->easy, CURLOPT_PROXY_SSL_VERIFYHOST, 2L);
+#endif
+    }
     curl_easy_setopt(s->easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(s->easy, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(s->easy, CURLOPT_BUFFERSIZE, 16384L);

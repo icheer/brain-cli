@@ -36,3 +36,4 @@ research/
 
 # 本地技能目录（context-dev 等，个人环境不共享）
 .claude/
+/scripts/ci/__pycache__/

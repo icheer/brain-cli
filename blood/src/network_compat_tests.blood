@@ -1,0 +1,140 @@
+namespace brain
+
+// 网络层兼容独立单测：
+// 1. localhost:PORT 明文规范化到 127.0.0.1:PORT（含大小写、路径、查询串），严禁扩大到其他明文地址；
+// 2. 429 Retry-After 整数秒与三种 HTTP-date（IMF-fixdate / RFC 850 / ANSIC）解析；
+// 3. 未来 HTTP-date 超过预算时引擎立即按超时收场（不睡眠）。
+
+test "net_compat_localhost_plaintext_normalization" {
+    let t1 = validate_and_normalize_base_url("http://localhost:8080")?
+    assert t1.base_url == "http://127.0.0.1:8080/v1"
+    assert !t1.is_https
+    assert reactor_config_for_target(t1).allow_http
+
+    let t2 = validate_and_normalize_base_url("http://LOCALHOST:18080/gateway/")?
+    assert t2.base_url == "http://127.0.0.1:18080/gateway/v1"
+    assert !t2.is_https
+
+    let t3 = validate_and_normalize_base_url("http://LocalHost:8080/v2")?
+    assert t3.base_url == "http://127.0.0.1:8080/v2"
+    assert !t3.is_https
+
+    let t4 = validate_and_normalize_base_url("http://localhost:8080/v1beta/openai/")?
+    assert t4.base_url == "http://127.0.0.1:8080/v1beta/openai"
+    assert !t4.is_https
+
+    // HTTPS localhost 必须保持原主机名，不得改写为 127.0.0.1（防止破坏 TLS SNI / SAN 校验）
+    let h1 = validate_and_normalize_base_url("https://localhost:8443/proxy")?
+    assert h1.base_url == "https://localhost:8443/proxy/v1"
+    assert h1.is_https
+
+    // RawRequest URL 同样规范化 http://localhost:PORT 且允许查询串
+    let r1 = validate_raw_url("http://localhost:9001/v1beta/models/m:generateContent?key=test")?
+    assert r1.url == "http://127.0.0.1:9001/v1beta/models/m:generateContent?key=test"
+    assert !r1.is_https
+
+    let r2 = validate_raw_url("https://localhost:9443/v1/models")?
+    assert r2.url == "https://localhost:9443/v1/models"
+    assert r2.is_https
+
+    assert normalize_loopback_http_url("http://localhost:7777/v1") == "http://127.0.0.1:7777/v1"
+    assert normalize_loopback_http_url("https://localhost:7777/v1") == "https://localhost:7777/v1"
+
+    // 严禁扩大到无端口 localhost 或任何非回环明文地址
+    let disallowed_base: Vec<str> = [
+        "http://localhost",
+        "http://localhost/v1",
+        "http://localhost:/v1",
+        "http://localhost:0/v1",
+        "http://localhost:65536/v1",
+        "http://localhost:8080/v1?x=1",
+        "http://localhost:8080/v1#frag",
+        "http://user@localhost:8080/v1",
+        "http://localhost.evil.com:8080/v1",
+        "http://sub.localhost:8080/v1",
+        "http://127.0.0.2:8080/v1",
+        "http://0.0.0.0:8080/v1",
+        "http://192.168.1.10:8080/v1",
+        "http://10.0.0.1:8080/v1",
+        "http://example.com:8080/v1",
+    ]
+    for u in disallowed_base {
+        let rejected: bool = try {
+            let _ = validate_and_normalize_base_url(u)?
+            false
+        } catch {
+            BaseUrlError.Disallowed { .. } => true,
+            BaseUrlError.Missing => false,
+        }
+        assert rejected
+    }
+
+    let disallowed_raw: Vec<str> = [
+        "http://localhost/v1/models",
+        "http://localhost:0/v1/models",
+        "http://localhost:65536/v1/models",
+        "http://localhost:8080@evil.com/v1",
+        "http://127.0.0.1:8080@evil.com/v1",
+        "http://localhost.evil.com:8080/v1",
+        "http://0.0.0.0:8080/v1",
+        "http://example.com/v1",
+    ]
+    for u in disallowed_raw {
+        let rejected: bool = try {
+            let _ = validate_raw_url(u)?
+            false
+        } catch {
+            TransportError.InvalidHeader { .. } => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}
+
+test "net_compat_retry_after_seconds_and_http_date" {
+    // 参考时刻：2027-01-02T03:00:00.000Z = 1798858800_000 ms
+    let now_ms: i64 = 1_798_858_800_000i64
+
+    // 整数秒
+    assert parse_retry_after_ms_at("0", now_ms) == 0u64
+    assert parse_retry_after_ms_at("  5  ", now_ms) == 5_000u64
+    assert parse_retry_after_ms_at("120", now_ms) == 120_000u64
+    assert parse_retry_after_ms_at("999999", now_ms) == 86_400_000u64
+    assert parse_retry_after_ms_at("-5", now_ms) == 0u64
+
+    // IMF-fixdate：未来 120 秒
+    assert parse_retry_after_ms_at("Sat, 02 Jan 2027 03:02:00 GMT", now_ms) == 120_000u64
+    // 含亚秒差值：03:00:00.250Z -> 03:00:02.000Z = 1750ms
+    assert parse_retry_after_ms_at("Sat, 02 Jan 2027 03:00:02 GMT", now_ms + 250i64) == 1_750u64
+    // 过去或当前时间返回 0
+    assert parse_retry_after_ms_at("Sat, 02 Jan 2027 03:00:00 GMT", now_ms) == 0u64
+    assert parse_retry_after_ms_at("Sat, 02 Jan 2027 02:59:59 GMT", now_ms) == 0u64
+    // 远未来钳制到 86400s（恒超过任意合法 CLI 超时预算）
+    assert parse_retry_after_ms_at("Fri, 01 Jan 2099 00:00:00 GMT", now_ms) == 86_400_000u64
+
+    // RFC 850：2 位年份（27 -> 2027；99 -> 1999 过去）
+    assert parse_retry_after_ms_at("Saturday, 02-Jan-27 03:01:30 GMT", now_ms) == 90_000u64
+    assert parse_retry_after_ms_at("Friday, 01-Jan-99 00:00:00 GMT", now_ms) == 0u64
+
+    // ANSI C asctime()（单位数日期空格填充 + 两位数日期）
+    assert parse_retry_after_ms_at("Sat Jan  2 03:00:45 2027", now_ms) == 45_000u64
+    assert parse_retry_after_ms_at("Sat Jan 02 03:00:45 2027", now_ms) == 45_000u64
+
+    // 闰年校验：2028-02-29 合法，2027-02-29 非法
+    assert parse_retry_after_ms_at("Tue, 29 Feb 2028 00:00:00 GMT", now_ms) == 86_400_000u64
+    assert parse_retry_after_ms_at("Mon, 29 Feb 2027 00:00:00 GMT", now_ms) == 0u64
+
+    // 非法格式返回 0
+    assert parse_retry_after_ms_at("", now_ms) == 0u64
+    assert parse_retry_after_ms_at("not-a-date", now_ms) == 0u64
+    assert parse_retry_after_ms_at("Sat, 02 Jan 2027 03:02:00 UTC", now_ms) == 0u64
+    assert parse_retry_after_ms_at("Sat, 32 Jan 2027 03:02:00 GMT", now_ms) == 0u64
+    assert parse_retry_after_ms_at("Sat, 02 Jan 2027 24:00:00 GMT", now_ms) == 0u64
+
+    // 未来 HTTP-date 超过 5s 预算时，compute_backoff_ms 返回 None（立即超时不睡眠）
+    let ra_ms = parse_retry_after_ms_at("Sat, 02 Jan 2027 03:02:00 GMT", now_ms)
+    let err429 = TransportError.Status { status: 429u64, body: "rate limited", retry_after_ms: ra_ms }
+    assert compute_backoff_ms(err429, 0u64, 5_000u64).is_none()
+    // 预算充足时按解析结果退避
+    assert compute_backoff_ms(err429, 0u64, 150_000u64) == .Some(120_000u64)
+}

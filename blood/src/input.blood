@@ -82,14 +82,24 @@ pub fn human_bytes(n: u64) -> str {
     "${whole}.${frac}$unit"
 }
 
-pub fn too_large_message(tl: TooLargeError) -> str {
+pub fn too_large_message_lang(tl: TooLargeError, zh: bool) -> str {
     let sz = human_bytes(tl.size)
     let lim = human_bytes(tl.limit)
     if tl.capped {
-        "input ≥$sz exceeds limit $lim (adjustable via --max-input-bytes)"
+        if zh {
+            "输入 ≥$sz 超过上限 $lim（--max-input-bytes 可调）"
+        } else {
+            "input ≥$sz exceeds limit $lim (adjustable via --max-input-bytes)"
+        }
+    } else if zh {
+        "输入 $sz 超过上限 $lim（--max-input-bytes 可调）"
     } else {
         "input $sz exceeds limit $lim (adjustable via --max-input-bytes)"
     }
+}
+
+pub fn too_large_message(tl: TooLargeError) -> str {
+    too_large_message_lang(tl, false)
 }
 
 // 判断给定位置是否匹配保留结构标签边界：
@@ -240,7 +250,7 @@ pub fn is_stdin_piped() -> bool needs { std.sys.Fs, std.sys.Stdio } {
     false
 }
 
-priv fn read_piped_stdin_bounded(limit: u64) -> str needs { std.sys.Stdio } fails { InputError, TooLargeError } {
+priv fn read_piped_stdin_bounded_lang(limit: u64, zh: bool) -> str needs { std.sys.Stdio } fails { InputError, TooLargeError } {
     let cap = if limit < std.u64.MAX { limit + 1u64 } else { limit }
     let buf = std.bytes.Bytes.new()
     loop {
@@ -251,7 +261,9 @@ priv fn read_piped_stdin_bounded(limit: u64) -> str needs { std.sys.Stdio } fail
             std.sys.Stdio.read_in(mut buf)?
         } catch {
             std.sys.IoError { .. } => {
-                fail InputError { message: "failed to read piped stdin" }
+                fail InputError {
+                    message: if zh { "读取管道 stdin 失败" } else { "failed to read piped stdin" },
+                }
             },
         }
         if n == 0u64 {
@@ -268,22 +280,32 @@ priv fn read_piped_stdin_bounded(limit: u64) -> str needs { std.sys.Stdio } fail
         buf.to_str()?
     } catch {
         std.Malformed { .. } => {
-            fail InputError { message: "piped stdin is not UTF-8 text (convert PDF/binary first)" }
+            fail InputError {
+                message: if zh {
+                    "管道 stdin 不是 UTF-8 文本（PDF/二进制请先转文本）"
+                } else {
+                    "piped stdin is not UTF-8 text (convert PDF/binary first)"
+                },
+            }
         },
     }
     text
 }
 
-priv fn read_text_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails { InputError, TooLargeError } {
+priv fn read_text_file_lang(path: str, limit: u64, zh: bool) -> str needs { std.sys.Fs } fails { InputError, TooLargeError } {
     let st: std.sys.Stat = try {
         std.sys.Fs.stat(path)?
     } catch {
         std.sys.IoError { .. } => {
-            fail InputError { message: "failed to read file $path" }
+            fail InputError {
+                message: if zh { "读取文件失败 $path" } else { "failed to read file $path" },
+            }
         },
     }
     if st.kind == std.sys.FileKind.Dir {
-        fail InputError { message: "-f points to a directory: $path" }
+        fail InputError {
+            message: if zh { "-f 指向的是目录: $path" } else { "-f points to a directory: $path" },
+        }
     }
     if st.kind == std.sys.FileKind.File && st.len > limit {
         fail TooLargeError { size: st.len, limit, capped: false }
@@ -293,7 +315,9 @@ priv fn read_text_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails 
         std.sys.Fs.read_regular_bounded(path, read_cap)?
     } catch {
         std.sys.IoError { .. } => {
-            fail InputError { message: "failed to read file $path" }
+            fail InputError {
+                message: if zh { "读取文件失败 $path" } else { "failed to read file $path" },
+            }
         },
     }
     if bs.len() > limit {
@@ -303,7 +327,13 @@ priv fn read_text_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails 
         bs.to_str()?
     } catch {
         std.Malformed { .. } => {
-            fail InputError { message: "file is not UTF-8 text (convert PDF/binary first): $path" }
+            fail InputError {
+                message: if zh {
+                    "文件不是 UTF-8 文本（PDF/二进制请先转文本）: $path"
+                } else {
+                    "file is not UTF-8 text (convert PDF/binary first): $path"
+                },
+            }
         },
     }
     text
@@ -339,7 +369,7 @@ priv fn sniff_image_mime(bytes: [u8]) -> str {
 }
 
 // 准备 -i 图片参数：http(s) URL 直接透传，本地常规文件（<=20 MiB）嗅探 MIME 后转 data URL。
-pub fn prepare_image(spec: str) -> str needs { std.sys.Fs } fails { InputError } {
+pub fn prepare_image_lang(spec: str, zh: bool) -> str needs { std.sys.Fs } fails { InputError } {
     if spec.starts_with("http://") || spec.starts_with("https://") {
         return spec.clone()
     }
@@ -347,35 +377,63 @@ pub fn prepare_image(spec: str) -> str needs { std.sys.Fs } fails { InputError }
         std.sys.Fs.stat(spec)?
     } catch {
         std.sys.IoError { .. } => {
-            fail InputError { message: "failed to read image $spec" }
+            fail InputError {
+                message: if zh { "读取图片失败 $spec" } else { "failed to read image $spec" },
+            }
         },
     }
     if st.kind != std.sys.FileKind.File {
-        fail InputError { message: "not a regular image file: $spec" }
+        fail InputError {
+            message: if zh { "不是常规图片文件: $spec" } else { "not a regular image file: $spec" },
+        }
     }
     if st.len > MAX_IMAGE_BYTES {
-        fail InputError { message: "image exceeds per-image limit of 20 MiB: $spec" }
+        fail InputError {
+            message: if zh {
+                "图片超过单张上限 20 MiB: $spec"
+            } else {
+                "image exceeds per-image limit of 20 MiB: $spec"
+            },
+        }
     }
     let bs: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded(spec, MAX_IMAGE_BYTES + 1u64)?
     } catch {
         std.sys.IoError { .. } => {
-            fail InputError { message: "failed to read image $spec" }
+            fail InputError {
+                message: if zh { "读取图片失败 $spec" } else { "failed to read image $spec" },
+            }
         },
     }
     if bs.len() > MAX_IMAGE_BYTES {
-        fail InputError { message: "image exceeds per-image limit of 20 MiB: $spec" }
+        fail InputError {
+            message: if zh {
+                "图片超过单张上限 20 MiB: $spec"
+            } else {
+                "image exceeds per-image limit of 20 MiB: $spec"
+            },
+        }
     }
     let mime = sniff_image_mime(bs.view_of())
     if !mime.starts_with("image/") {
-        fail InputError { message: "not an image file (detected $mime): $spec" }
+        fail InputError {
+            message: if zh {
+                "不是图片文件（检测到 $mime）: $spec"
+            } else {
+                "not an image file (detected $mime): $spec"
+            },
+        }
     }
     let b64 = std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard)
     "data:$mime;base64,$b64"
 }
 
-// 完整输入装配（可显式控制 read_stdin 便于单测，live 路径由 assemble_messages 调用）。
-pub fn assemble_messages_with_stdin(
+pub fn prepare_image(spec: str) -> str needs { std.sys.Fs } fails { InputError } {
+    prepare_image_lang(spec, false)?
+}
+
+// 完整输入装配（可显式控制 read_stdin 与语言，便于单测，live 路径由 assemble_messages_lang 调用）。
+pub fn assemble_messages_with_stdin_lang(
     args: [str],
     files: [str],
     images: [str],
@@ -383,6 +441,7 @@ pub fn assemble_messages_with_stdin(
     limit: u64,
     read_stdin: bool,
     inject_data_decl: bool,
+    zh: bool,
 ) -> AssembledInput needs { std.sys.Fs, std.sys.Stdio } fails { InputError, TooLargeError } {
     let question = if args.len > 0u64 {
         let q_vec: Vec<str> = []
@@ -396,12 +455,12 @@ pub fn assemble_messages_with_stdin(
 
     let attachments: Vec<Attachment> = []
     for f in files {
-        let content = read_text_file(f, limit)?
+        let content = read_text_file_lang(f, limit, zh)?
         attachments.push(Attachment { path: f.clone(), content })
     }
 
     let piped_text = if read_stdin {
-        read_piped_stdin_bounded(limit)?
+        read_piped_stdin_bounded_lang(limit, zh)?
     } else {
         ""
     }
@@ -448,7 +507,13 @@ pub fn assemble_messages_with_stdin(
         fail TooLargeError { size: text.len(), limit, capped: false }
     }
     if text.len() == 0u64 && images.len == 0u64 {
-        fail InputError { message: "no input: provide at least one of positional args, -f files, piped stdin, or -i images" }
+        fail InputError {
+            message: if zh {
+                "没有输入内容：需要位置参数、-f 文件、管道 stdin 或 -i 图片至少其一"
+            } else {
+                "no input: provide at least one of positional args, -f files, piped stdin, or -i images"
+            },
+        }
     }
 
     // 图片块排在文本块之后；纯图咨询无文本块。
@@ -457,7 +522,7 @@ pub fn assemble_messages_with_stdin(
         content_parts.push(ContentPart.Text { text: text.clone() })
     }
     for spec in images {
-        let url = prepare_image(spec)?
+        let url = prepare_image_lang(spec, zh)?
         content_parts.push(ContentPart.ImageUrl { url })
     }
 
@@ -491,6 +556,31 @@ pub fn assemble_messages_with_stdin(
     }
 }
 
+pub fn assemble_messages_with_stdin(
+    args: [str],
+    files: [str],
+    images: [str],
+    system: [str],
+    limit: u64,
+    read_stdin: bool,
+    inject_data_decl: bool,
+) -> AssembledInput needs { std.sys.Fs, std.sys.Stdio } fails { InputError, TooLargeError } {
+    assemble_messages_with_stdin_lang(args, files, images, system, limit, read_stdin, inject_data_decl, false)?
+}
+
+pub fn assemble_messages_lang(
+    args: [str],
+    files: [str],
+    images: [str],
+    system: [str],
+    limit: u64,
+    inject_data_decl: bool,
+    zh: bool,
+) -> AssembledInput needs { std.sys.Fs, std.sys.Stdio } fails { InputError, TooLargeError } {
+    let piped = is_stdin_piped()
+    assemble_messages_with_stdin_lang(args, files, images, system, limit, piped, inject_data_decl, zh)?
+}
+
 pub fn assemble_messages(
     args: [str],
     files: [str],
@@ -499,12 +589,11 @@ pub fn assemble_messages(
     limit: u64,
     inject_data_decl: bool,
 ) -> AssembledInput needs { std.sys.Fs, std.sys.Stdio } fails { InputError, TooLargeError } {
-    let piped = is_stdin_piped()
-    assemble_messages_with_stdin(args, files, images, system, limit, piped, inject_data_decl)?
+    assemble_messages_lang(args, files, images, system, limit, inject_data_decl, false)?
 }
 
 // --dry-run 脱敏：将超过 160 字节的本地图片 data: URL 截断为前 96 字节 + 省略字节数。
-pub fn redact_messages(msgs: [Message]) -> Vec<Message> {
+pub fn redact_messages_lang(msgs: [Message], zh: bool) -> Vec<Message> {
     let out: Vec<Message> = []
     for m in msgs {
         match m {
@@ -522,7 +611,12 @@ pub fn redact_messages(msgs: [Message]) -> Vec<Message> {
                             if url.starts_with("data:") && url.len() > 160u64 {
                                 let omitted = url.len() - 96u64
                                 let prefix = url[0u64..96u64]
-                                np.push(ContentPart.ImageUrl { url: "${prefix}... ($omitted bytes omitted)" })
+                                let redacted = if zh {
+                                    "${prefix}…（省略 $omitted 字节）"
+                                } else {
+                                    "${prefix}... ($omitted bytes omitted)"
+                                }
+                                np.push(ContentPart.ImageUrl { url: redacted })
                             } else {
                                 np.push(ContentPart.ImageUrl { url: url.clone() })
                             }
@@ -534,4 +628,8 @@ pub fn redact_messages(msgs: [Message]) -> Vec<Message> {
         }
     }
     out
+}
+
+pub fn redact_messages(msgs: [Message]) -> Vec<Message> {
+    redact_messages_lang(msgs, false)
 }

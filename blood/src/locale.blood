@@ -13,3 +13,17 @@ pub fn cli_chinese() -> bool needs { std.sys.Env, std.sys.Clock } {
         std.sys.IoError { .. } => false,
     }
 }
+
+// 仅检查环境变量（不做 UTC+8 时区兜底），用于与未指定 BRAIN_LANG 的既有宿主时钟测试保持兼容。
+pub fn cli_chinese_env_only() -> bool needs { std.sys.Env } {
+    for name in ["BRAIN_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var_non_empty(name) is .Some(v) {
+            return std.text.ascii_lower_str(v).starts_with("zh")
+        }
+    }
+    false
+}
+
+pub fn cli_t(zh: bool, zh_text: str, en_text: str) -> str {
+    if zh { zh_text.clone() } else { en_text.clone() }
+}

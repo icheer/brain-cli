@@ -1180,9 +1180,33 @@ priv fn append_v1_if_needed(trimmed: str) -> str {
     }
 }
 
+priv fn starts_with_http_localhost_port(bs: [u8]) -> bool {
+    if bs.len <= 17u64 {
+        return false
+    }
+    let pat: [u8] = "http://localhost:"
+    let i: u64 = 0u64
+    while i < 7u64 {
+        if bs[i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    while i < 16u64 {
+        let b = bs[i]
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if bl != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    bs[16u64] == 58u8
+}
+
 /// 校验并归一化 base_url（纯 Blood 真实校验，两种构建共用）：
-/// - 明文 HTTP 仅允许显式本机回环 `http://127.0.0.1:PORT[/prefix]`；
-/// - HTTPS 允许 `https://<有效主机>[:PORT][/prefix]`；
+/// - 明文 HTTP 仅允许显式本机回环 `http://127.0.0.1:PORT[/prefix]` 或 `http://localhost:PORT[/prefix]`
+///   （`localhost:PORT` 规范化为 `127.0.0.1:PORT`，禁止扩大到其他明文地址）；
+/// - HTTPS 允许 `https://<有效主机>[:PORT][/prefix]`（保留原主机名，不改写 `https://localhost`）；
 /// - 禁止 URL 凭据（@）、查询串（?）、fragment（#）、空白、反斜杠与非法路径字符；
 /// - 末尾未带 `/v<数字>` 或 `/v<数字>beta/openai` 时自动补全 `/v1`。
 pub fn validate_and_normalize_base_url(raw: str) -> BaseUrlTarget fails { BaseUrlError } {
@@ -1204,18 +1228,19 @@ pub fn validate_and_normalize_base_url(raw: str) -> BaseUrlTarget fails { BaseUr
     }
 
     if trimmed.starts_with("http://") {
-        let prefix = "http://127.0.0.1:"
-        if !trimmed.starts_with(prefix) {
+        let is_ip_loopback = trimmed.starts_with("http://127.0.0.1:")
+        let is_localhost_loopback = !is_ip_loopback && starts_with_http_localhost_port(bs)
+        if !is_ip_loopback && !is_localhost_loopback {
             fail BaseUrlError.Disallowed {
-                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT; use https:// for other hosts",
+                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT or http://localhost:PORT; use https:// for other hosts",
             }
         }
-        let p0: u64 = prefix.len()
+        let p0: u64 = 17u64
         let slash = std.bytes.find_byte(bs, p0, n, 47u8)
         let port_slice = bs[p0..slash]
         if parse_port_bytes(port_slice).is_none() {
             fail BaseUrlError.Disallowed {
-                detail: "base_url must specify a valid port in http://127.0.0.1:PORT",
+                detail: "base_url must specify a valid port in http://127.0.0.1:PORT or http://localhost:PORT",
             }
         }
         if slash < n && !is_valid_url_path(bs[slash..n]) {
@@ -1223,8 +1248,16 @@ pub fn validate_and_normalize_base_url(raw: str) -> BaseUrlTarget fails { BaseUr
                 detail: "base_url contains invalid path characters",
             }
         }
+        let canonical = if is_localhost_loopback {
+            let out = std.text.with_capacity(n)
+            out.push("http://127.0.0.1:")
+            out.push(trimmed[p0..n])
+            out
+        } else {
+            trimmed
+        }
         return BaseUrlTarget {
-            base_url: append_v1_if_needed(trimmed),
+            base_url: append_v1_if_needed(canonical),
             is_https: false,
         }
     }
@@ -1250,6 +1283,6 @@ pub fn validate_and_normalize_base_url(raw: str) -> BaseUrlTarget fails { BaseUr
     }
 
     fail BaseUrlError.Disallowed {
-        detail: "base_url must be https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix]",
+        detail: "base_url must be https://HOST[:PORT][/prefix] or local http://127.0.0.1:PORT[/prefix] / http://localhost:PORT[/prefix]",
     }
 }

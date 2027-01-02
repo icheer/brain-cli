@@ -4,11 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # Go 回归与安装器/垫片/CI 脚本静态检查
   test:
     runs-on: ubuntu-latest
     steps:
@@ -16,19 +18,27 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Installer & shim lint + POSIX guard smoke
+      - name: Installer, shim & CI scripts lint + POSIX guard smoke
         run: |
-          bash -n skills/brain/install.sh
+          for script in skills/brain/install.sh scripts/ci/*.sh blood/tools/*.sh; do bash -n "$script"; done
           sh -n skills/brain/bin/brain
-          shellcheck skills/brain/install.sh skills/brain/bin/brain
+          shellcheck skills/brain/install.sh skills/brain/bin/brain scripts/ci/install-blood.sh scripts/ci/run-blood-verify.sh
+          python3 -m py_compile scripts/ci/native_smoke.py
           if command -v dash >/dev/null 2>&1; then
             ! dash skills/brain/install.sh 2>/dev/null
             dash -n skills/brain/bin/brain
           fi
       - run: go vet ./...
-      - run: go test -race ./...
+      - name: Go unit tests (race)
+        run: |
+          env \
+            -u http_proxy -u https_proxy -u all_proxy \
+            -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost,::1" \
+            no_proxy="127.0.0.1,localhost,::1" \
+            go test -race ./...
 
-  # 跨平台构建冒烟：6 个目标全部要能出产物（DESIGN.md 第 5 节）
+  # Go 跨平台构建冒烟回归：6 个目标全部要能出产物（DESIGN.md 第 5 节）
   cross-build:
     runs-on: ubuntu-latest
     steps:
@@ -47,28 +57,99 @@ jobs:
             done
           done
 
-  # 真实网关 e2e 冒烟（DESIGN.md 第 5 节；secret 未配置时自动跳过）。
-  # continue-on-error：网关按 IP 风控，GitHub Actions 机房 IP 可能被临时限制
-  # （2026-10-24 实测 403 code=11140，本机正常）——外部依赖故障不应阻塞代码合并信号，
-  # 失败仍会在 run 页面显示为警告；网关支持按用户发 key / IP 白名单后可移除此开关。
-  e2e:
+  # Linux amd64 Blood 主实现 + slim 全量对拍验收（固定 Anomaly Blood 0.0.30 + clang + lld + libcurl）
+  blood:
     runs-on: ubuntu-latest
-    if: github.repository == 'icheer/brain-cli'
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Real gateway smoke
+      - name: Install Clang, LLD, and libcurl development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libcurl4-openssl-dev
+      - name: Cache Anomaly Blood 0.0.30 toolchain and package cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/brain-blood/0.0.30
+            ~/.cache/blood
+          key: blood-0.0.30-linux-amd64-${{ hashFiles('blood/package.lock', 'blood/slim/package.lock') }}
+          restore-keys: |
+            blood-0.0.30-linux-amd64-
+      - name: Install pinned Anomaly Blood 0.0.30
+        run: bash scripts/ci/install-blood.sh
+      - name: Run Blood & slim verification (BRAIN_TEST_SLIM=1)
+        env:
+          BLOOD_CC: clang
+        run: bash scripts/ci/run-blood-verify.sh
+      - name: Run isolated native smoke on built Blood binaries
+        run: |
+          env \
+            -u http_proxy -u https_proxy -u all_proxy \
+            -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost,::1" \
+            no_proxy="127.0.0.1,localhost,::1" \
+            python3 scripts/ci/native_smoke.py --binary blood/bin/brain-slim --expect-os linux --expect-arch amd64
+          env \
+            -u http_proxy -u https_proxy -u all_proxy \
+            -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost,::1" \
+            no_proxy="127.0.0.1,localhost,::1" \
+            python3 scripts/ci/native_smoke.py --binary blood/bin/brain --expect-os linux --expect-arch amd64
+      - name: Upload verified Blood slim binary for optional real gateway smoke
+        if: github.repository == 'icheer/brain-cli' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brain-blood-slim-linux-amd64
+          path: blood/bin/brain-slim
+          retention-days: 1
+          if-no-files-found: error
+
+  # 真实网关 e2e 冒烟（使用 Blood slim 二进制运行；仅主仓非 PR 事件且 secret 已配置时执行）。
+  # continue-on-error：网关按 IP 风控，GitHub Actions 机房 IP 可能被临时限制
+  # （2026-10-24 实测 403 code=11140，本机正常）——外部依赖故障不应阻塞代码合并信号，
+  # 失败仍会在 run 页面显示为警告；网关支持按用户发 key / IP 白名单后可移除此开关。
+  e2e:
+    runs-on: ubuntu-latest
+    needs: [blood]
+    if: github.repository == 'icheer/brain-cli' && github.event_name != 'pull_request'
+    continue-on-error: true
+    steps:
+      - name: Check optional e2e secrets availability
+        id: check
+        env:
+          HAS_BASE_URL: ${{ secrets.BRAIN_E2E_BASE_URL != '' }}
+          HAS_API_KEY: ${{ secrets.BRAIN_E2E_API_KEY != '' }}
+          HAS_MODEL: ${{ secrets.BRAIN_E2E_MODEL != '' }}
+        run: |
+          if [ "$HAS_BASE_URL" = "true" ] && [ "$HAS_API_KEY" = "true" ] && [ "$HAS_MODEL" = "true" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Optional real gateway secrets are not configured; skipping e2e smoke."
+          fi
+      - name: Download verified Blood slim binary
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: brain-blood-slim-linux-amd64
+          path: /tmp/brain-e2e
+      - name: Real gateway smoke (Blood slim)
+        if: steps.check.outputs.configured == 'true'
         env:
           BRAIN_BASE_URL: ${{ secrets.BRAIN_E2E_BASE_URL }}
           BRAIN_API_KEY: ${{ secrets.BRAIN_E2E_API_KEY }}
           BRAIN_E2E_MODEL: ${{ secrets.BRAIN_E2E_MODEL }}
-        if: ${{ env.BRAIN_BASE_URL != '' && env.BRAIN_API_KEY != '' && env.BRAIN_E2E_MODEL != '' }}
         run: |
-          go build -o /tmp/brain .
-          # 空配置文件（0600，避免触发权限警告）：凭据走环境变量
-          install -m 600 /dev/null /tmp/empty-config.yaml
-          BRAIN_CONFIG=/tmp/empty-config.yaml /tmp/brain ping
-          BRAIN_CONFIG=/tmp/empty-config.yaml /tmp/brain ask -m "$BRAIN_E2E_MODEL" --timeout 90 "只回复两个字:成功"
+          set -euo pipefail
+          # 凭据仅走环境变量，不开启 set -x；使用私有临时目录与 0600 空配置。
+          chmod 0755 /tmp/brain-e2e/brain-slim
+          TMP_DIR="$(mktemp -d)"
+          chmod 700 "$TMP_DIR"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          install -m 600 /dev/null "$TMP_DIR/config.yaml"
+          /tmp/brain-e2e/brain-slim --version
+          HOME="$TMP_DIR" BRAIN_CONFIG="$TMP_DIR/config.yaml" /tmp/brain-e2e/brain-slim ping
+          HOME="$TMP_DIR" BRAIN_CONFIG="$TMP_DIR/config.yaml" /tmp/brain-e2e/brain-slim ask -m "$BRAIN_E2E_MODEL" --timeout 90 "只回复两个字:成功"

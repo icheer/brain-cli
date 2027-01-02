@@ -23,6 +23,8 @@ CUJ（Critical User Journey）= 一条真实用户从头走到底的完整路径
 | J5 | `sh install.sh`（dash 环境）：一行明确指引退出，不抛 Illegal option（中英双语） | dry | dash 显式调用 + CI 门禁 | ✅ | v0.13.9 |
 | J6 | 旧版环境 wget 最新 install.sh 手动复制一次，此后进入自动升级轨道 | live | 用户 0.10.2 VPS 实操 | ✅ | v0.10.5 |
 | J19 | 卸载：四形态逐一反向拆除 + 空环境幂等 + 悬空软链 + 互斥参数拒绝 + 中英双语 | dry | 沙盒矩阵（BRAIN_INSTALL_DIR/BRAIN_GLOBAL_BIN 重定向） | ✅ | v0.13.2 |
+| J38 | Linux 缺 libcurl 或已有失效缓存时修复，校验失败中止，业务错误不重放 | dry | 对候选包执行 `blood/tests/bootstrap.py` | ✅ | v0.14.1 |
+| J39 | 安装器写入新文件后失败也要回滚原程序 | dry | 隔离执行 `blood/tests/update.py` | ✅ | v0.14.1 |
 
 ## 配置与首次使用
 

@@ -9,7 +9,9 @@ description: "大模型网关外脑 CLI（Cross-vendor LLM side-brain: ask / com
 
 ## Step 0: Ready Out of the Box (Thin Shim + Optional Global Link)
 
-This skill directory ships with lightweight launchers in `bin/` (`bin/brain` for macOS/Linux/Git Bash and `bin/brain.cmd` for Windows CMD/PowerShell). On the very first call, the launcher automatically downloads the SHA256-verified native binary (~550–670 KB compressed, ~1 MB uncompressed) for the current OS/arch from GitHub Releases into `bin/.brain` (or `~/.cache/brain/bin/` if the skill dir is read-only), prints the one-time notice to `stderr`, and `exec`s it directly with zero `stdout` noise. Subsequent calls run natively with no network overhead.
+This skill directory ships with lightweight launchers in `bin/` (`bin/brain` for macOS/Linux/Git Bash and `bin/brain.cmd` for Windows CMD/PowerShell). On the very first call, the launcher automatically downloads the SHA256-verified native binary (~600–750 KB compressed for slim, ~1 MB uncompressed) for the current OS/arch from GitHub Releases into `bin/.brain` (or `~/.cache/brain/bin/` if the skill dir is read-only), prints the one-time notice to `stderr`, and `exec`s it directly with zero `stdout` noise. Subsequent calls run natively with no network overhead.
+
+On Linux, first run needs tar, gzip and one of curl, wget or Python 3. The launcher verifies the download and probes it with `--version`. If slim cannot load, it automatically tries the static `_compat` build. HTTPS still requires a trusted CA bundle. A failed business command never triggers a second attempt by the launcher.
 
 You can invoke `<skill-dir>/bin/brain` immediately without running any setup step first. If you also want `brain` on your global `PATH` for interactive terminal use, run from **this skill directory** (e.g. `~/.claude/skills/brain` or `.agents/skills/brain`):
 

@@ -35,6 +35,7 @@ pub struct EngineRequest {
     pub quiet: bool = false,
     pub suppress_stderr: bool = false,
     pub allow_incomplete: bool,
+    pub zh: bool = false,
 }
 
 @derive(std.Eq)
@@ -140,7 +141,11 @@ pub fn ask_with_engine(
             if last_err is .Some(prev) {
                 let prev_model = chain[idx - 1u64]
                 let summary = short_transport_err(prev)
-                std.sys.Stdio.eprintln("brain: failover $prev_model -> $model ($summary)")
+                if req.zh {
+                    std.sys.Stdio.eprintln("brain: 故障转移 $prev_model → $model（$summary）")
+                } else {
+                    std.sys.Stdio.eprintln("brain: failover $prev_model -> $model ($summary)")
+                }
             }
         }
 
@@ -186,7 +191,11 @@ pub fn ask_with_engine(
             match ChatTransport.stream_chat(call, mut streamed_out) {
                 TransportResult.Ok { result } => {
                     if result.incomplete {
-                        std.sys.Stdio.eprintln("brain: warning: stream ended without finish_reason; the answer may be truncated (allowed by require_finish_reason: false)")
+                        if req.zh {
+                            std.sys.Stdio.eprintln("brain: 警告: 流没有 finish_reason 就结束了，回答可能被截断（require_finish_reason: false 已放行）")
+                        } else {
+                            std.sys.Stdio.eprintln("brain: warning: stream ended without finish_reason; the answer may be truncated (allowed by require_finish_reason: false)")
+                        }
                     }
                     return EngineOutcome.Ok {
                         result,
@@ -230,9 +239,14 @@ pub fn ask_with_engine(
                             }
                             let .Some(wait_ms) = compute_backoff_ms(err, attempt, rem_now) else {
                                 let cause = transport_error_message(err)
+                                let detail_msg = if req.zh {
+                                    "剩余时间预算不足以等待下一次重试: $cause"
+                                } else {
+                                    "remaining time budget is too short for the next retry: $cause"
+                                }
                                 return EngineOutcome.Err {
                                     err: TransportError.Timeout {
-                                        detail: "remaining time budget is too short for the next retry: $cause",
+                                        detail: detail_msg,
                                     },
                                     attempted: move attempted,
                                 }
@@ -241,7 +255,11 @@ pub fn ask_with_engine(
                                 let summary = short_transport_err(err)
                                 let wait_secs = wait_ms / 1000u64
                                 let wait_tenths = (wait_ms % 1000u64) / 100u64
-                                std.sys.Stdio.eprintln("brain: $model failed ($summary), ${wait_secs}.${wait_tenths}s until retry")
+                                if req.zh {
+                                    std.sys.Stdio.eprintln("brain: $model 失败（$summary），${wait_secs}.${wait_tenths}s 后重试")
+                                } else {
+                                    std.sys.Stdio.eprintln("brain: $model failed ($summary), ${wait_secs}.${wait_tenths}s until retry")
+                                }
                             }
                             let sleep_ok: bool = try {
                                 std.tasks.sleep(std.time.millis(wait_ms.to_i64()))?

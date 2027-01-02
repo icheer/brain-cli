@@ -62,7 +62,7 @@ def exercise(root):
         marker = skill / "called"
         original = exe.read_bytes()
         env = dict(HOME=str(root), PATH="/usr/bin:/bin", BRAIN_LANG="en", BRAIN_CONFIG=str(root / "cfg"))
-        for mode, code in (("check", 0), ("limited", 0), ("rollback", 37), ("upgrade", 0)):
+        for mode, code in (("check", 0), ("limited", 0), ("rollback", 37), ("partial", 38), ("upgrade", 0)):
             server.limited = mode == "limited"
             args = [exe, "update", "--skill-dir", skill]
             if mode in ("check", "limited"):
@@ -77,7 +77,7 @@ def exercise(root):
             assert exe.read_bytes() == (b"new-version" if mode == "upgrade" else original)
             assert not Path(str(exe) + ".old").exists()
         api = "/repos/icheer/brain-cli/releases/latest"
-        assert server.paths == [api, api, "/icheer/brain-cli/releases/latest", api, api], server.paths
+        assert server.paths == [api, api, "/icheer/brain-cli/releases/latest", api, api, api], server.paths
         assert server.forwarded is None, "credential forwarded to redirect probe"
         server.shutdown()
     print("OK  isolated update check, exit propagation, rollback and replacement")
@@ -97,6 +97,7 @@ cd "$(dirname "$0")"
 printf %s "$TEST_MODE" > called
 if [[ "$TEST_MODE" == rollback ]]; then exit 37; fi
 printf new-version > bin/brain
+if [[ "$TEST_MODE" == partial ]]; then exit 38; fi
 """)
         (skill / "install.sh").chmod(0o700)
         shutil.copy2(binary, skill / "bin/brain")

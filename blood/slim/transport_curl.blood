@@ -86,7 +86,11 @@ priv fn stream_chat_via_curl(
     call: ChatCall,
     mut streamed_out: bool,
 ) -> TransportResult needs { CurlSys, std.sys.Stdio } {
-    let url = call.base_url.clone()
+    let url = if call.allow_http {
+        normalize_loopback_http_url(call.base_url)
+    } else {
+        call.base_url.clone()
+    }
     url.push("/chat/completions")
     let req_body = if call.request_body.len() > 0u64 {
         call.request_body.clone()

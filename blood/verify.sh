@@ -23,5 +23,6 @@ for candidate do
     if [ "${BRAIN_TEST_TLS:-0}" = 1 ]; then
         python3 tests/tls.py "$candidate" --no-downgrade
         python3 tests/update.py "$candidate"
+        if [ "$candidate" = bin/brain-slim ]; then python3 tests/proxy.py "$candidate"; fi
     fi
 done

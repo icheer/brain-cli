@@ -8,8 +8,10 @@
 #             BRAIN_GLOBAL_BIN 可改）
 #   --link    安装到本技能目录 bin/ 下，并在全局目录建软链接指向它（单一二进制源：
 #             此后重跑本脚本升级技能即全局生效）
-# 升级时包内 SKILL.md（v0.10.3 起）与安装器自身（v0.10.5 起）随 Release 发布，
-# 会同步/自更新技能目录副本，保证文档、安装器与二进制同版本出厂。
+# Linux 默认下载 slim，仅当候选程序 --version 无法加载时自动切换 _compat（同一
+# SHA256SUMS 严格校验，校验失败不降级）；既有 compat 安装升级时直接沿用 compat。
+# 升级时包内 SKILL.md（v0.10.3 起）、安装器自身（v0.10.5 起）与薄垫片（v0.14.0 起）
+# 随 Release 发布，会同步/自更新技能目录副本，保证与二进制同版本出厂。
 # 卸载（v0.10.6 起）：--uninstall 按安装形态反向拆除（全局软链/全局二进制/技能
 # 目录 bin/），幂等、零网络；配置文件（内含 api_key）与技能目录文档不动——
 # 凭据文件的删除应由用户亲手完成。
@@ -55,7 +57,9 @@ fi
 set -euo pipefail
 
 REPO="icheer/brain-cli"
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+DL_BASE="${BRAIN_RELEASE_BASE:-https://github.com/${REPO}/releases/download}"
+DL_BASE="${DL_BASE%/}"
 
 usage() {
   if [ "$UI_LANG" = "zh" ]; then
@@ -69,12 +73,13 @@ usage() {
              Windows Git Bash 软链接不可靠，退化为复制）
   --uninstall 卸载：移除探测到的全部安装（全局软链/全局二进制/技能目录 bin/），
               幂等（未安装也 exit 0）、零网络；配置文件（内含 api_key）与
-              SKILL.md/本脚本不动（彻底移除技能=删除整个技能目录）
-升级说明: 重跑 install.sh 会同步包内 SKILL.md（v0.10.3 起）并自更新安装器自身
-          （v0.10.5 起，原子替换，新逻辑下次运行生效）；也可直接运行 brain update
+              SKILL.md/本脚本/薄垫片不动（彻底移除技能=删除整个技能目录）
+升级说明: 重跑 install.sh 会同步包内 SKILL.md（v0.10.3 起）、薄垫片（v0.14.0 起）
+          并自更新安装器自身（v0.10.5 起，原子替换，新逻辑下次运行生效）；也可运行 brain update
 环境变量: BRAIN_INSTALL_DIR 覆盖技能目录安装位置；BRAIN_GLOBAL_BIN 覆盖全局目录
           （默认 Unix /usr/local/bin，Windows Git Bash ~/bin——Git Bash 在其
-            存在时自动加入 PATH，无需管理员）；GITHUB_TOKEN/GH_TOKEN 提额 GitHub API
+            存在时自动加入 PATH，无需管理员）；BRAIN_VERSION 固定版本；
+          BRAIN_RELEASE_BASE 覆盖下载基址；GITHUB_TOKEN/GH_TOKEN 提额 GitHub API
 Windows:  在 Git Bash 或 WSL 下运行；Git Bash 产物为 brain.exe，WSL 走 Linux 路径
 EOF
   else
@@ -87,11 +92,12 @@ Usage: bash install.sh [--global | --link | --uninstall]
   --link      Install into this skill dir's bin/ and symlink into the global bin dir
               (single binary source; falls back to copy on Windows Git Bash)
   --uninstall Remove all detected brain binaries/symlinks (global and skill-dir bin/);
-              idempotent and offline; config.yaml (contains api_key) and SKILL.md stay untouched
-Upgrade:  Re-running install.sh (or `brain update`) syncs SKILL.md and atomically self-updates
-          install.sh from the release archive.
+              idempotent and offline; config.yaml (contains api_key), SKILL.md, and shims stay untouched
+Upgrade:  Re-running install.sh (or `brain update`) syncs SKILL.md and shims and atomically
+          self-updates install.sh from the release archive.
 Env vars: BRAIN_INSTALL_DIR overrides skill bin dir; BRAIN_GLOBAL_BIN overrides global bin dir
           (default /usr/local/bin on Unix, ~/bin on Windows Git Bash);
+          BRAIN_VERSION pins a release tag; BRAIN_RELEASE_BASE overrides download base URL;
           GITHUB_TOKEN / GH_TOKEN authenticates GitHub API requests.
 EOF
   fi
@@ -156,7 +162,7 @@ arch_name() {
 OS="$(os_name)"
 ARCH="$(arch_name)"
 
-# goreleaser 对 windows 产物恒追加 .exe（Release 包内成员即 brain.exe）
+# Release 对 windows 产物恒追加 .exe（压缩包内成员即 brain.exe）
 EXT=""
 if [ "$OS" = "windows" ]; then
   EXT=".exe"
@@ -187,31 +193,32 @@ fi
 
 # 卸载（--uninstall）：与安装侧同一套位置探测反向拆除，幂等、零网络。
 do_uninstall() {
-  GBIN="${GLOBAL_BIN}/brain${EXT}"
-  CACHE_BIN="${XDG_CACHE_HOME:-$HOME/.cache}/brain/bin/.brain${EXT}"
-  REMOVED=0
+  local gbin cache_bin removed gdesc_zh gdesc_en cand cfg
+  gbin="${GLOBAL_BIN}/brain${EXT}"
+  cache_bin="${XDG_CACHE_HOME:-$HOME/.cache}/brain/bin/.brain${EXT}"
+  removed=0
 
-  if [ -e "$GBIN" ] || [ -L "$GBIN" ]; then
-    GDESC_ZH="二进制"
-    GDESC_EN="binary"
-    if [ -L "$GBIN" ]; then
-      GDESC_ZH="软链"
-      GDESC_EN="symlink"
+  if [ -e "$gbin" ] || [ -L "$gbin" ]; then
+    gdesc_zh="二进制"
+    gdesc_en="binary"
+    if [ -L "$gbin" ]; then
+      gdesc_zh="软链"
+      gdesc_en="symlink"
     fi
-    if rm -f "$GBIN" 2>/dev/null; then
-      say "已移除全局${GDESC_ZH}: ${GBIN}" "removed global ${GDESC_EN}: ${GBIN}"
-      REMOVED=1
+    if rm -f "$gbin" 2>/dev/null; then
+      say "已移除全局${gdesc_zh}: ${gbin}" "removed global ${gdesc_en}: ${gbin}"
+      removed=1
     elif command -v sudo >/dev/null 2>&1; then
-      sudo rm -f "$GBIN"
-      say "已移除全局${GDESC_ZH}: ${GBIN}（sudo）" "removed global ${GDESC_EN}: ${GBIN} (sudo)"
-      REMOVED=1
+      sudo rm -f "$gbin"
+      say "已移除全局${gdesc_zh}: ${gbin}（sudo）" "removed global ${gdesc_en}: ${gbin} (sudo)"
+      removed=1
     else
-      say_err "错误: ${GBIN} 不可删且系统无 sudo，请手动删除" \
-        "error: cannot remove ${GBIN} (no permission and sudo unavailable); remove it manually"
+      say_err "错误: ${gbin} 不可删且系统无 sudo，请手动删除" \
+        "error: cannot remove ${gbin} (no permission and sudo unavailable); remove it manually"
     fi
   fi
 
-  for cand in "${LOCAL_DIR}/.brain${EXT}" "${LOCAL_DIR}/brain${EXT}" "$CACHE_BIN"; do
+  for cand in "${LOCAL_DIR}/.brain${EXT}" "${LOCAL_DIR}/brain${EXT}" "$cache_bin"; do
     if [ ! -e "$cand" ]; then
       continue
     fi
@@ -220,7 +227,7 @@ do_uninstall() {
     fi
     if rm -f "$cand" 2>/dev/null; then
       say "已移除: ${cand}" "removed: ${cand}"
-      REMOVED=1
+      removed=1
     else
       say_err "提示: ${cand} 不可删（权限），请手动删除" \
         "note: cannot remove ${cand} (permission denied); remove it manually"
@@ -228,18 +235,18 @@ do_uninstall() {
   done
   rmdir "$LOCAL_DIR" 2>/dev/null || true
 
-  if [ "$REMOVED" -eq 0 ]; then
-    say "未发现已安装的 brain 二进制（${GBIN} / ${LOCAL_BIN}），无可卸载项" \
-      "no installed brain binary found (${GBIN} / ${LOCAL_BIN}); nothing to uninstall"
+  if [ "$removed" -eq 0 ]; then
+    say "未发现已安装的 brain 二进制（${gbin} / ${LOCAL_BIN}），无可卸载项" \
+      "no installed brain binary found (${gbin} / ${LOCAL_BIN}); nothing to uninstall"
   fi
 
   case "$OS" in
-    darwin) CFG="$HOME/Library/Application Support/brain/config.yaml" ;;
-    windows) CFG="${APPDATA:-<AppData>}/brain/config.yaml" ;;
-    *) CFG="${XDG_CONFIG_HOME:-$HOME/.config}/brain/config.yaml" ;;
+    darwin) cfg="$HOME/Library/Application Support/brain/config.yaml" ;;
+    windows) cfg="${APPDATA:-<AppData>}/brain/config.yaml" ;;
+    *) cfg="${XDG_CONFIG_HOME:-$HOME/.config}/brain/config.yaml" ;;
   esac
-  say "配置文件未动（内含 api_key，如需彻底清理请自行删除）: ${CFG}" \
-    "config file kept (contains api_key; delete manually if desired): ${CFG}"
+  say "配置文件未动（内含 api_key，如需彻底清理请自行删除）: ${cfg}" \
+    "config file kept (contains api_key; delete manually if desired): ${cfg}"
   say "技能目录的 SKILL.md 与本脚本未动；彻底移除技能时删除整个技能目录即可" \
     "SKILL.md and install.sh kept; delete the skill directory to remove the skill completely"
 }
@@ -249,30 +256,193 @@ if [ "$UNINSTALL" -eq 1 ]; then
   exit 0
 fi
 
-# fetch_latest_ver 查询最新 Release tag：支持 GITHUB_TOKEN/GH_TOKEN，
+if ! command -v tar >/dev/null 2>&1; then
+  say_err "错误: 未找到 tar，无法解包安装" "error: tar is required to unpack release archives"
+  exit 1
+fi
+
+wget_ok() {
+  command -v wget >/dev/null 2>&1 || return 1
+  if wget --version >/dev/null 2>&1; then
+    return 0
+  fi
+  local rc=0
+  wget --help >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 126 ] && [ "$rc" -ne 127 ]
+}
+
+# 下载器回退链：curl → wget → python3（校验可执行，避免破损动态库阻塞回退，兼容 BusyBox wget）
+DL_TOOL=""
+if command -v curl >/dev/null 2>&1 && curl --version >/dev/null 2>&1; then
+  DL_TOOL="curl"
+elif wget_ok; then
+  DL_TOOL="wget"
+elif command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+  DL_TOOL="python3"
+else
+  say_err "错误: 未找到可用的 curl / wget / python3，无法下载安装包" \
+    "error: none of curl, wget, or python3 is available for downloading"
+  exit 1
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/brain-install.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+clean_token() {
+  local raw="$1"
+  [ -n "$raw" ] || return 1
+  case "$raw" in
+    *\"*|*\'*|*\\*) return 1 ;;
+  esac
+  local stripped
+  stripped="$(printf '%s' "$raw" | tr -d '\r\n\t ')"
+  [ "$stripped" = "$raw" ]
+}
+
+http_get_file() {
+  local url="$1"
+  local out="$2"
+  rm -f "$out"
+  case "$DL_TOOL" in
+    curl)
+      curl -fsSL "$url" -o "$out"
+      ;;
+    wget)
+      if ! wget -q -O "$out" "$url"; then
+        rm -f "$out"
+        return 1
+      fi
+      ;;
+    python3)
+      if ! python3 -c '
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "brain-installer"})
+with urllib.request.urlopen(req, timeout=60) as resp, open(sys.argv[2], "wb") as out:
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        out.write(chunk)
+' "$url" "$out"; then
+        rm -f "$out"
+        return 1
+      fi
+      ;;
+  esac
+}
+
+# 访问 GitHub API（token 绝不进入命令行 argv，也不跨主机转发）
+http_get_api() {
+  local api_url="$1"
+  local tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  local wrc
+  case "$DL_TOOL" in
+    curl)
+      if clean_token "$tok"; then
+        printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -fsS -K - "$api_url" 2>/dev/null || true
+      else
+        curl -fsSL "$api_url" 2>/dev/null || true
+      fi
+      ;;
+    wget)
+      if clean_token "$tok" && wget --version >/dev/null 2>&1; then
+        wrc="${TMP}/wgetrc.$$"
+        (umask 077 && printf 'header = Authorization: Bearer %s\n' "$tok" > "$wrc")
+        WGETRC="$wrc" wget --max-redirect=0 -q -O - "$api_url" 2>/dev/null || true
+        rm -f "$wrc"
+      else
+        wget -q -O - "$api_url" 2>/dev/null || true
+      fi
+      ;;
+    python3)
+      python3 -c '
+import os, sys, urllib.request
+url = sys.argv[1]
+tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+req = urllib.request.Request(url, headers={"User-Agent": "brain-installer", "Accept": "application/vnd.github+json"})
+if tok and not any(c in tok for c in ("\r", "\n", "\t", " ", "\"", "\\", chr(39))):
+    req.add_unredirected_header("Authorization", "Bearer " + tok)
+try:
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        sys.stdout.write(resp.read(1048576).decode("utf-8", "replace"))
+except Exception:
+    pass
+' "$api_url" 2>/dev/null || true
+      ;;
+  esac
+}
+
+# 302 重定向解析 tag（绝不携带 token）
+http_redirect_url() {
+  local red_url="$1"
+  local loc hdrs
+  case "$DL_TOOL" in
+    curl)
+      loc="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$red_url" 2>/dev/null || true)"
+      if [ -n "$loc" ]; then
+        printf '%s\n' "$loc"
+      else
+        curl -fsSLI -o /dev/null -w '%{url_effective}' "$red_url" 2>/dev/null || true
+      fi
+      ;;
+    wget)
+      loc=""
+      if wget --version >/dev/null 2>&1; then
+        hdrs="$(wget --max-redirect=0 --server-response -O /dev/null "$red_url" 2>&1 || true)"
+        loc="$(printf '%s\n' "$hdrs" | awk '/^[[:space:]]*[Ll]ocation:/ {sub(/\r$/, "", $2); print $2; exit}')"
+      fi
+      if [ -z "$loc" ]; then
+        hdrs="$(wget -S --spider "$red_url" 2>&1 || true)"
+        loc="$(printf '%s\n' "$hdrs" | awk '/^[[:space:]]*[Ll]ocation:/ {sub(/\r$/, "", $2); print $2; exit}')"
+      fi
+      printf '%s\n' "$loc"
+      ;;
+    python3)
+      python3 -c '
+import sys, urllib.error, urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        return None
+opener = urllib.request.build_opener(NoRedirect)
+try:
+    opener.open(urllib.request.Request(sys.argv[1], headers={"User-Agent": "brain-installer"}), timeout=30)
+except urllib.error.HTTPError as e:
+    loc = e.headers.get("Location", "")
+    if loc:
+        sys.stdout.write(loc + "\n")
+except Exception:
+    pass
+' "$red_url" 2>/dev/null || true
+      ;;
+  esac
+}
+
+# fetch_latest_ver 查询最新 Release tag：支持 BRAIN_VERSION 固定版本、GITHUB_TOKEN/GH_TOKEN，
 # 若 api.github.com 因共享 IP 触发 60 次/小时未认证限流（403/429），自动回退 302 重定向解析 tag。
 fetch_latest_ver() {
-  local tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-  local api_json=""
-  if [ -n "$tok" ]; then
-    api_json="$(curl -fsSL -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
-  else
-    api_json="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
+  if [ -n "${BRAIN_VERSION:-}" ]; then
+    case "$BRAIN_VERSION" in
+      v*) printf '%s\n' "$BRAIN_VERSION" ;;
+      *) printf 'v%s\n' "$BRAIN_VERSION" ;;
+    esac
+    return 0
   fi
-  local ver=""
+  local api_json ver eff
+  api_json="$(http_get_api "https://api.github.com/repos/${REPO}/releases/latest")"
+  ver=""
   if [ -n "$api_json" ]; then
-    ver="$(printf '%s\n' "$api_json" | grep -o '"tag_name": *"[^"]*"' | head -1 | sed 's/.*"v/v/;s/"$//' || true)"
+    ver="$(printf '%s\n' "$api_json" | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"v/v/;s/"$//' || true)"
   fi
   if [ -n "$ver" ]; then
     printf '%s\n' "$ver"
     return 0
   fi
-  local eff=""
-  eff="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  eff="$(http_redirect_url "https://github.com/${REPO}/releases/latest")"
   case "$eff" in
     */releases/tag/*)
       ver="${eff##*/releases/tag/}"
       ver="${ver%%\?*}"
+      ver="${ver%%#*}"
       ver="${ver%%/}"
       if [ -n "$ver" ]; then
         printf '%s\n' "$ver"
@@ -289,15 +459,10 @@ if [ -z "$VER" ]; then
   exit 1
 fi
 
-BASE="brain_${VER#v}_${OS}_${ARCH}"
-URL="https://github.com/${REPO}/releases/download/${VER}/${BASE}.tar.gz"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
 # 智能升级检测（仅无参数调用时；显式 --global/--link 精确执行不检测）：
 # 注意：brain update 委托前会把正在运行的二进制自改名为 .old，故 .old 同样视作该位置存在既有安装。
+GBIN="${GLOBAL_BIN}/brain${EXT}"
 if [ -z "$MODE_FLAGS" ]; then
-  GBIN="${GLOBAL_BIN}/brain${EXT}"
   HAS_GBIN=0
   HAS_LBIN=0
   if [ -e "$GBIN" ] || [ -e "${GBIN}.old" ]; then HAS_GBIN=1; fi
@@ -320,12 +485,27 @@ if [ -z "$MODE_FLAGS" ]; then
   fi
 fi
 
-say "下载 brain ${VER} (${OS}/${ARCH})" "downloading brain ${VER} (${OS}/${ARCH})"
-curl -fsSL "$URL" -o "$TMP/${BASE}.tar.gz"
-curl -fsSL "https://github.com/${REPO}/releases/download/${VER}/SHA256SUMS" -o "$TMP/SHA256SUMS"
+# 检测既有安装是否为 Linux compat 构建（同时探测 .old 与只读缓存，兼容 brain update 委托前的自改名）
+detect_existing_compat() {
+  [ "$OS" = "linux" ] || return 1
+  local cache_bin="${XDG_CACHE_HOME:-$HOME/.cache}/brain/bin/.brain${EXT}"
+  local cand ver_out
+  for cand in \
+    "$LOCAL_BIN" "${LOCAL_BIN}.old" \
+    "$GBIN" "${GBIN}.old" \
+    "${LOCAL_DIR}/brain${EXT}" "${LOCAL_DIR}/brain${EXT}.old" \
+    "$cache_bin"; do
+    [ -x "$cand" ] || continue
+    if is_shim "$cand"; then continue; fi
+    ver_out="$("$cand" --version 2>/dev/null || true)"
+    case "$ver_out" in
+      *compat*) return 0 ;;
+    esac
+  done
+  return 1
+}
 
-# sha256_file 跨平台计算文件 SHA256：依次兼容 Linux/Git Bash (sha256sum)、
-# macOS 原生 (shasum -a 256) 与通用兜底 (openssl)。
+# sha256_file 跨平台计算文件 SHA256：依次兼容 sha256sum / shasum / openssl / python3。
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print tolower($1)}'
@@ -333,49 +513,125 @@ sha256_file() {
     shasum -a 256 "$1" | awk '{print tolower($1)}'
   elif command -v openssl >/dev/null 2>&1; then
     openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    while True:
+        chunk = f.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+print(h.hexdigest())
+' "$1"
   else
-    say_err "错误: 未找到 sha256sum / shasum / openssl，无法完成 SHA256 校验" \
-      "error: none of sha256sum / shasum / openssl found for SHA256 verification"
+    say_err "错误: 未找到 sha256sum / shasum / openssl / python3，无法完成 SHA256 校验" \
+      "error: none of sha256sum / shasum / openssl / python3 found for SHA256 verification"
     return 1
   fi
 }
 
-# 校验压缩包哈希（Fail-Closed：缺失条目或摘要不符一律中止安装，拒绝执行未校验二进制）
-WANT="$(awk -v f="${BASE}.tar.gz" '$2 == f || $2 == "*"f {print tolower($1); exit}' "$TMP/SHA256SUMS")"
-if [ -z "$WANT" ]; then
-  say_err "错误: SHA256SUMS 中未找到 ${BASE}.tar.gz 的校验记录，中止安装" \
-    "error: ${BASE}.tar.gz not found in SHA256SUMS; aborting install"
+# 下载、严格校验 SHA256（Fail-Closed：缺失或失配直接退出，绝不降级）并提取二进制
+fetch_verify_extract() {
+  local base="$1"
+  local dest_dir="$2"
+  local arc="${base}.tar.gz"
+  local want got
+  want="$(awk -v f="$arc" '$2 == f || $2 == "*"f {print tolower($1); exit}' "$TMP/SHA256SUMS")"
+  if [ -z "$want" ]; then
+    say_err "错误: SHA256SUMS 中未找到 ${arc} 的校验记录，中止安装" \
+      "error: ${arc} not found in SHA256SUMS; aborting install"
+    exit 1
+  fi
+  if ! http_get_file "${DL_BASE}/${VER}/${arc}" "$TMP/${arc}"; then
+    say_err "错误: 下载 ${arc} 失败" "error: failed to download ${arc}"
+    exit 1
+  fi
+  got="$(sha256_file "$TMP/${arc}")"
+  if [ "$got" != "$want" ]; then
+    say_err "错误: ${arc} SHA256 校验失败（期望 ${want}，实际 ${got}）" \
+      "error: SHA256 mismatch for ${arc} (expected ${want}, got ${got})"
+    exit 1
+  fi
+  mkdir -p "$dest_dir"
+  tar -xzf "$TMP/${arc}" -C "$dest_dir" "brain${EXT}"
+  chmod 0755 "$dest_dir/brain${EXT}"
+}
+
+if ! http_get_file "${DL_BASE}/${VER}/SHA256SUMS" "$TMP/SHA256SUMS"; then
+  say_err "错误: 下载 SHA256SUMS 失败（${DL_BASE}/${VER}/SHA256SUMS）" \
+    "error: failed to download SHA256SUMS (${DL_BASE}/${VER}/SHA256SUMS)"
   exit 1
 fi
-GOT="$(sha256_file "$TMP/${BASE}.tar.gz")"
-if [ "$GOT" != "$WANT" ]; then
-  say_err "错误: SHA256 校验失败（期望 ${WANT}，实际 ${GOT}）" \
-    "error: SHA256 mismatch (expected ${WANT}, got ${GOT})"
-  exit 1
+
+SLIM_BASE="brain_${VER#v}_${OS}_${ARCH}"
+COMPAT_BASE="brain_${VER#v}_linux_${ARCH}_compat"
+CAND_BIN=""
+ACTIVE_TGZ=""
+
+if detect_existing_compat; then
+  say "检测到既有 compat 安装，下载 brain ${VER} (${OS}/${ARCH} compat)" \
+    "detected existing compat install; downloading brain ${VER} (${OS}/${ARCH} compat)"
+  fetch_verify_extract "$COMPAT_BASE" "$TMP/compat"
+  CAND_BIN="$TMP/compat/brain${EXT}"
+  ACTIVE_TGZ="$TMP/${COMPAT_BASE}.tar.gz"
+  if ! "$CAND_BIN" --version >/dev/null 2>&1; then
+    say_err "错误: compat 兼容版预检（--version）失败，中止安装并保留旧版本" \
+      "error: compat binary failed preflight (--version); aborting without touching existing install"
+    exit 1
+  fi
+else
+  say "下载 brain ${VER} (${OS}/${ARCH})" "downloading brain ${VER} (${OS}/${ARCH})"
+  fetch_verify_extract "$SLIM_BASE" "$TMP/slim"
+  CAND_BIN="$TMP/slim/brain${EXT}"
+  ACTIVE_TGZ="$TMP/${SLIM_BASE}.tar.gz"
+  if ! "$CAND_BIN" --version >/dev/null 2>&1; then
+    if [ "$OS" = "linux" ]; then
+      say_err "提示: slim 二进制在当前 Linux 环境无法加载，自动切换 compat 兼容版" \
+        "note: slim binary failed to load on this Linux host; falling back to compat build"
+      fetch_verify_extract "$COMPAT_BASE" "$TMP/compat"
+      CAND_BIN="$TMP/compat/brain${EXT}"
+      ACTIVE_TGZ="$TMP/${COMPAT_BASE}.tar.gz"
+      if ! "$CAND_BIN" --version >/dev/null 2>&1; then
+        say_err "错误: compat 兼容版预检（--version）仍失败，中止安装并保留旧版本" \
+          "error: compat binary also failed preflight (--version); aborting without touching existing install"
+        exit 1
+      fi
+    else
+      say_err "错误: 下载的二进制预检（--version）失败，中止安装并保留旧版本" \
+        "error: downloaded binary failed preflight (--version); aborting without touching existing install"
+      exit 1
+    fi
+  fi
 fi
-tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "brain${EXT}"
 
 # v0.10.3 起包内含技能文档，v0.10.5 起含安装器自身，v0.14.0 起含薄垫片；对旧版本包/布局变化容错提取
+extract_meta_member() {
+  local member="$1"
+  local tgz
+  for tgz in "$ACTIVE_TGZ" "$TMP/${SLIM_BASE}.tar.gz"; do
+    [ -f "$tgz" ] || continue
+    if tar -xzf "$tgz" -C "$TMP" "$member" 2>/dev/null && [ -f "$TMP/$member" ]; then
+      printf '%s\n' "$TMP/$member"
+      return 0
+    fi
+  done
+  return 1
+}
+
 SKILL_SRC=""
 INST_SRC=""
 SHIM_SH_SRC=""
 SHIM_CMD_SRC=""
 for cand in "skills/brain/SKILL.md" "SKILL.md"; do
-  if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "$cand" 2>/dev/null; then
-    if [ -f "$TMP/$cand" ]; then SKILL_SRC="$TMP/$cand"; break; fi
-  fi
+  if SKILL_SRC="$(extract_meta_member "$cand")"; then break; fi
 done
 for cand in "skills/brain/install.sh" "install.sh"; do
-  if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "$cand" 2>/dev/null; then
-    if [ -f "$TMP/$cand" ]; then INST_SRC="$TMP/$cand"; break; fi
-  fi
+  if INST_SRC="$(extract_meta_member "$cand")"; then break; fi
 done
-if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "skills/brain/bin/brain" 2>/dev/null && [ -f "$TMP/skills/brain/bin/brain" ]; then
-  SHIM_SH_SRC="$TMP/skills/brain/bin/brain"
-fi
-if tar -xzf "$TMP/${BASE}.tar.gz" -C "$TMP" "skills/brain/bin/brain.cmd" 2>/dev/null && [ -f "$TMP/skills/brain/bin/brain.cmd" ]; then
-  SHIM_CMD_SRC="$TMP/skills/brain/bin/brain.cmd"
-fi
+SHIM_SH_SRC="$(extract_meta_member "skills/brain/bin/brain" || true)"
+SHIM_CMD_SRC="$(extract_meta_member "skills/brain/bin/brain.cmd" || true)"
 
 ensure_global_dir() {
   if [ -d "$GLOBAL_BIN" ]; then return 0; fi
@@ -389,16 +645,35 @@ ensure_global_dir() {
   return 1
 }
 
+# 原子替换目标二进制：同目录暂存 + chmod 0755 + mv，失败不破坏旧版本
+install_atomic() {
+  local src="$1"
+  local dst="$2"
+  local use_sudo="${3:-0}"
+  local dir stage
+  dir="$(dirname -- "$dst")"
+  stage="${dir}/.brain.new.$$"
+  if [ "$use_sudo" -eq 1 ]; then
+    if sudo cp "$src" "$stage" && sudo chmod 0755 "$stage" && sudo mv -f "$stage" "$dst"; then
+      return 0
+    fi
+    sudo rm -f "$stage" 2>/dev/null || true
+    return 1
+  else
+    if cp "$src" "$stage" && chmod 0755 "$stage" && mv -f "$stage" "$dst"; then
+      return 0
+    fi
+    rm -f "$stage" 2>/dev/null || true
+    return 1
+  fi
+}
+
 put_global() {
   ensure_global_dir
   if [ -w "$GLOBAL_BIN" ]; then
-    rm -f "$GLOBAL_BIN/brain${EXT}"
-    cp "$1" "$GLOBAL_BIN/brain${EXT}"
-    chmod 0755 "$GLOBAL_BIN/brain${EXT}"
+    install_atomic "$1" "$GLOBAL_BIN/brain${EXT}" 0
   elif command -v sudo >/dev/null 2>&1; then
-    sudo rm -f "$GLOBAL_BIN/brain${EXT}"
-    sudo cp "$1" "$GLOBAL_BIN/brain${EXT}"
-    sudo chmod 0755 "$GLOBAL_BIN/brain${EXT}"
+    install_atomic "$1" "$GLOBAL_BIN/brain${EXT}" 1
   else
     say_err "错误: ${GLOBAL_BIN} 不可写且系统无 sudo；设 BRAIN_GLOBAL_BIN=<可写目录>（如 ~/.local/bin）后重试" \
       "error: ${GLOBAL_BIN} is not writable and sudo is unavailable; retry with BRAIN_GLOBAL_BIN=<writable-dir> (e.g. ~/.local/bin)"
@@ -422,11 +697,10 @@ link_global() {
 case "$MODE" in
   local | link | both)
     mkdir -p "$LOCAL_DIR"
-    cp "$TMP/brain${EXT}" "$LOCAL_BIN"
-    chmod +x "$LOCAL_BIN"
+    install_atomic "$CAND_BIN" "$LOCAL_BIN" 0
     ;;
   global)
-    put_global "$TMP/brain${EXT}"
+    put_global "$CAND_BIN"
     ;;
 esac
 

@@ -26,6 +26,267 @@ priv fn show_topic(args: [str]) -> u8 needs { std.sys.Env, std.sys.Clock, std.sy
     EXIT_USAGE
 }
 
+priv fn dispatch_models(rest: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport
+} {
+    let specs: Vec<FlagSpec> = [
+        FlagSpec { long_name: "refresh", kind: FlagKind.Bool },
+        FlagSpec { long_name: "json", kind: FlagKind.Bool },
+    ]
+    let (items, help) = match scan_pflags(rest, 0u64, specs.view_of()) {
+        FlagScanResult.Err { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        FlagScanResult.Ok { items, help } => (items, help),
+    }
+    if help {
+        return show_topic(["models"])
+    }
+    let norm: Vec<str> = []
+    let pos: Vec<str> = []
+    for item in items {
+        match item {
+            FlagItem.Bool { name, val } => {
+                let s = if val { "true" } else { "false" }
+                norm.push("--$name=$s")
+            },
+            FlagItem.Value { name, val } => {
+                norm.push("--$name")
+                norm.push(val.clone())
+            },
+            FlagItem.Pos { val } => pos.push(val.clone()),
+        }
+    }
+    if pos.len() > 0u64 {
+        norm.push("--")
+        for p in pos {
+            norm.push(p.clone())
+        }
+    }
+    run_models_cmd(norm.view_of())
+}
+
+priv fn dispatch_ping(rest: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ChatTransport, RawTransport
+} {
+    let specs: Vec<FlagSpec> = [
+        FlagSpec { long_name: "model", short_byte: 109u8, kind: FlagKind.Value },
+        FlagSpec { long_name: "timeout", kind: FlagKind.Value },
+        FlagSpec { long_name: "json", kind: FlagKind.Bool },
+    ]
+    let (items, help) = match scan_pflags(rest, 0u64, specs.view_of()) {
+        FlagScanResult.Err { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        FlagScanResult.Ok { items, help } => (items, help),
+    }
+    let norm: Vec<str> = []
+    let pos: Vec<str> = []
+    for item in items {
+        match item {
+            FlagItem.Bool { name, val } => {
+                let s = if val { "true" } else { "false" }
+                norm.push("--$name=$s")
+            },
+            FlagItem.Value { name, val } => {
+                if name == "timeout" {
+                    if parse_i64_flag(val).is_none() {
+                        std.sys.Stdio.eprintln("brain: invalid argument \"$val\" for \"--timeout\" flag")
+                        return EXIT_USAGE
+                    }
+                }
+                norm.push("--$name")
+                norm.push(val.clone())
+            },
+            FlagItem.Pos { val } => pos.push(val.clone()),
+        }
+    }
+    if help {
+        return show_topic(["ping"])
+    }
+    if pos.len() > 0u64 {
+        norm.push("--")
+        for p in pos {
+            norm.push(p.clone())
+        }
+    }
+    run_ping_cmd(norm.view_of())
+}
+
+priv fn dispatch_init(rest: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport
+} {
+    let specs: Vec<FlagSpec> = [
+        FlagSpec { long_name: "base-url", kind: FlagKind.Value },
+        FlagSpec { long_name: "default-model", kind: FlagKind.Value },
+        FlagSpec { long_name: "force", kind: FlagKind.Bool },
+        FlagSpec { long_name: "api-key", kind: FlagKind.Value },
+    ]
+    let (items, help) = match scan_pflags(rest, 0u64, specs.view_of()) {
+        FlagScanResult.Err { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        FlagScanResult.Ok { items, help } => (items, help),
+    }
+    let force: bool = false
+    let norm: Vec<str> = []
+    let pos: Vec<str> = []
+    for item in items {
+        match item {
+            FlagItem.Bool { name, val } => {
+                if name == "force" {
+                    force = val
+                }
+            },
+            FlagItem.Value { name, val } => {
+                if name == "api-key" {
+                    std.sys.Stdio.eprintln("brain: --api-key flag is intentionally unsupported (type interactively or use BRAIN_API_KEY)")
+                    return EXIT_USAGE
+                }
+                norm.push("--$name")
+                norm.push(val.clone())
+            },
+            FlagItem.Pos { val } => pos.push(val.clone()),
+        }
+    }
+    if help {
+        return show_topic(["init"])
+    }
+    if force {
+        norm.push("--force")
+    }
+    for p in pos {
+        norm.push(p.clone())
+    }
+    run_init_cmd(norm.view_of())
+}
+
+priv fn dispatch_update(rest: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, RawTransport
+} {
+    let specs: Vec<FlagSpec> = [
+        FlagSpec { long_name: "check", kind: FlagKind.Bool },
+        FlagSpec { long_name: "skill-dir", kind: FlagKind.Value },
+    ]
+    let (items, help) = match scan_pflags(rest, 0u64, specs.view_of()) {
+        FlagScanResult.Err { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        FlagScanResult.Ok { items, help } => (items, help),
+    }
+    let check: bool = false
+    let norm: Vec<str> = []
+    let pos: Vec<str> = []
+    for item in items {
+        match item {
+            FlagItem.Bool { name, val } => {
+                if name == "check" {
+                    check = val
+                }
+            },
+            FlagItem.Value { name, val } => {
+                norm.push("--$name")
+                norm.push(val.clone())
+            },
+            FlagItem.Pos { val } => pos.push(val.clone()),
+        }
+    }
+    if help {
+        return show_topic(["update"])
+    }
+    if check {
+        norm.push("--check")
+    }
+    for p in pos {
+        norm.push(p.clone())
+    }
+    run_update_cmd(norm.view_of())
+}
+
+priv fn dispatch_config(rest: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process
+} {
+    if rest.len == 0u64 {
+        return show_topic(["config"])
+    }
+    let sub = rest[0u64]
+    if sub == "help" {
+        if rest.len >= 2u64 {
+            return show_topic(["config", rest[1u64].clone()])
+        }
+        return show_topic(["config"])
+    }
+    if sub == "path" || sub == "get" || sub == "set" || sub == "list" || sub == "edit" {
+        // 尊重 --；识别 -h/--help/--help=true/false/-h=true/false，同时保留 config set 的负数值参数。
+        let help: bool = false
+        let end_flags: bool = false
+        let filtered: Vec<str> = [sub.clone()]
+        let i: u64 = 1u64
+        while i < rest.len {
+            let a = rest[i]
+            if end_flags {
+                filtered.push(a.clone())
+                i += 1u64
+                continue
+            }
+            if a == "--" {
+                end_flags = true
+                filtered.push("--")
+                i += 1u64
+                continue
+            }
+            if a == "-h" || a == "--help" {
+                help = true
+                i += 1u64
+                continue
+            }
+            if a.starts_with("--help=") {
+                let raw = a[7u64..]
+                let .Some(b) = parse_pflag_bool(raw) else {
+                    std.sys.Stdio.eprintln("brain: invalid argument \"$raw\" for \"--help\" flag")
+                    return EXIT_USAGE
+                }
+                help = b
+                i += 1u64
+                continue
+            }
+            if a.starts_with("-h=") {
+                let raw = a[3u64..]
+                let .Some(b) = parse_pflag_bool(raw) else {
+                    std.sys.Stdio.eprintln("brain: invalid argument \"$raw\" for \"-h, --help\" flag")
+                    return EXIT_USAGE
+                }
+                help = b
+                i += 1u64
+                continue
+            }
+            filtered.push(a.clone())
+            i += 1u64
+        }
+        if help {
+            return show_topic(["config", sub.clone()])
+        }
+        return run_config_cmd(filtered.view_of())
+    }
+    if sub.starts_with("-") && sub != "-" {
+        if sub == "--" {
+            return show_topic(["config"])
+        }
+        match scan_pflags(rest, 0u64, []) {
+            FlagScanResult.Err { message } => {
+                std.sys.Stdio.eprintln("brain: $message")
+                return EXIT_USAGE
+            },
+            FlagScanResult.Ok { .. } => return show_topic(["config"]),
+        }
+    }
+    run_config_cmd(rest)
+}
+
 pub fn dispatch(args: [str]) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process,
     std.sys.Random, std.sys.Signals, std.tasks.Tasks, ChatTransport, RawTransport
@@ -33,24 +294,113 @@ pub fn dispatch(args: [str]) -> u8 needs {
     if args.len == 0u64 { return show_topic(args) }
     let cmd = args[0u64]
     let rest = args[1u64..]
-    if cmd == "-v" || cmd == "--version" {
-        return cli_write("brain $BRAIN_VERSION (blood)\n")
+    if cmd == "--" {
+        return show_topic(args[0u64..0u64])
     }
-    if cmd == "help" { return show_topic(rest) }
-    if cmd == "-h" || cmd == "--help" { return show_topic(args[0u64..0u64]) }
-    if cmd == "config" && rest.len == 0u64 { return show_topic(args) }
-    let i = 1u64
-    while i < args.len {
-        if args[i] == "--" { break }
-        if args[i] == "-h" || args[i] == "--help" { return show_topic(args[0u64..i]) }
-        i += 1u64
+    if cmd.starts_with("-") && cmd != "-" {
+        // 顶层只接受 bool 标志 -v/--version 与 -h/--help（扫描至首个非标志位置参数）。
+        let prefix_end: u64 = 0u64
+        while prefix_end < args.len && args[prefix_end].starts_with("-") && args[prefix_end] != "-" && args[prefix_end] != "--" {
+            prefix_end += 1u64
+        }
+        let root_specs: Vec<FlagSpec> = [
+            FlagSpec { long_name: "version", short_byte: 118u8, kind: FlagKind.Bool },
+        ]
+        let (items, help) = match scan_pflags(args[0u64..prefix_end], 0u64, root_specs.view_of()) {
+            FlagScanResult.Err { message } => {
+                std.sys.Stdio.eprintln("brain: $message")
+                return EXIT_USAGE
+            },
+            FlagScanResult.Ok { items, help } => (items, help),
+        }
+        if help {
+            return show_topic(args[0u64..0u64])
+        }
+        let show_ver: bool = false
+        for item in items {
+            if item is FlagItem.Bool { name: "version", val } {
+                show_ver = val
+            }
+        }
+        if show_ver {
+            return cli_write("brain $BRAIN_VERSION (blood$BRAIN_VARIANT)\n")
+        }
+        if prefix_end < args.len && args[prefix_end] != "--" {
+            return dispatch(args[prefix_end..])
+        }
+        return show_topic(args[0u64..0u64])
     }
-    if cmd == "models" { return run_models_cmd(rest) }
-    if cmd == "ping" { return run_ping_cmd(rest) }
-    if cmd == "draw" { return run_draw_cmd(rest) }
-    if cmd == "decide" { return run_decide_cmd(rest) }
-    if cmd == "init" { return run_init_cmd(rest) }
-    if cmd == "config" { return run_config_cmd(rest) }
-    if cmd == "update" { return run_update_cmd(rest) }
+    if cmd == "help" {
+        if rest.len > 0u64 && (rest[0u64] == "-h" || rest[0u64] == "--help") {
+            return show_topic(args[0u64..0u64])
+        }
+        return show_topic(rest)
+    }
+    if cmd == "models" { return dispatch_models(rest) }
+    if cmd == "ping" { return dispatch_ping(rest) }
+    if cmd == "draw" || cmd == "decide" { return dispatch_tool(cmd, rest) }
+    if cmd == "init" { return dispatch_init(rest) }
+    if cmd == "config" { return dispatch_config(rest) }
+    if cmd == "update" { return dispatch_update(rest) }
     run_cli(args)
+}
+
+// draw 与 decide 继续由各自的解析器校验业务参数，这里只展开组合短参和布尔值。
+priv fn dispatch_tool(cmd: str, args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport, std.tasks.Tasks
+} {
+    let specs: Vec<FlagSpec> = [
+        FlagSpec { long_name: "model", short_byte: 109u8, kind: FlagKind.Value },
+        FlagSpec { long_name: "extra-body", kind: FlagKind.Value },
+        FlagSpec { long_name: "extra-headers", kind: FlagKind.Value },
+        FlagSpec { long_name: "timeout", kind: FlagKind.Value },
+        FlagSpec { long_name: "max-input-bytes", kind: FlagKind.Value },
+        FlagSpec { long_name: "quiet", short_byte: 113u8, kind: FlagKind.Bool },
+        FlagSpec { long_name: "dry-run", kind: FlagKind.Bool },
+        FlagSpec { long_name: "json", kind: FlagKind.Bool },
+    ]
+    if cmd == "draw" {
+        specs.push(FlagSpec { long_name: "image", short_byte: 105u8, kind: FlagKind.Value })
+        specs.push(FlagSpec { long_name: "aspect", kind: FlagKind.Value })
+        specs.push(FlagSpec { long_name: "res", kind: FlagKind.Value })
+    } else {
+        specs.push(FlagSpec { long_name: "questions", short_byte: 81u8, kind: FlagKind.Value })
+        specs.push(FlagSpec { long_name: "file", short_byte: 102u8, kind: FlagKind.Value })
+        specs.push(FlagSpec { long_name: "noul", kind: FlagKind.Value })
+    }
+    let (items, help) = match scan_pflags(args, 0u64, specs.view_of()) {
+        FlagScanResult.Err { message } => {
+            std.sys.Stdio.eprintln("brain: $message")
+            return EXIT_USAGE
+        },
+        FlagScanResult.Ok { items, help } => (items, help),
+    }
+    if help { return show_topic([cmd.clone()]) }
+    let norm: Vec<str> = []
+    let quiet = false
+    let dry = false
+    let json_flag = false
+    for item in items {
+        match item {
+            FlagItem.Bool { name, val } => {
+                if name == "quiet" { quiet = val }
+                if name == "dry-run" { dry = val }
+                if name == "json" { json_flag = val }
+            },
+            FlagItem.Value { name, val } => {
+                norm.push("--$name")
+                norm.push(val.clone())
+            },
+            FlagItem.Pos { .. } => {},
+        }
+    }
+    if quiet { norm.push("--quiet") }
+    if dry { norm.push("--dry-run") }
+    if json_flag { norm.push("--json") }
+    norm.push("--")
+    for item in items {
+        if item is FlagItem.Pos { val } { norm.push(val.clone()) }
+    }
+    if cmd == "draw" { return run_draw_cmd(norm.view_of()) }
+    run_decide_cmd(norm.view_of())
 }

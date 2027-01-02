@@ -1,5 +1,7 @@
 namespace brain
 
+pub const BRAIN_VARIANT: str = ""
+
 // slim 构建入口：直接调用共享的 run_cli，接入系统 libcurl 或 WinHTTP，
 // 与默认 AWS-LC 构建零业务代码重复。
 pub fn main() -> u8 {

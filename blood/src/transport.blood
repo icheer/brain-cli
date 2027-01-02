@@ -80,28 +80,242 @@ pub struct HttpHeader {
     pub value: str,
 }
 
-// 解析 Retry-After 响应头（支持非负整数秒；非法或空串返回 0）。
-pub fn parse_retry_after_ms(raw: str) -> u64 {
+const MAX_RETRY_AFTER_SECS: u64 = 86400u64
+const MAX_RETRY_AFTER_MS: u64 = 86_400_000u64
+
+priv fn div_floor_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+priv fn parse_ascii_2digits(bs: [u8], pos: u64) -> Option<i64> {
+    if pos + 2u64 > bs.len {
+        return .None
+    }
+    let a = bs[pos]
+    let b = bs[pos + 1u64]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 {
+        return .None
+    }
+    .Some(((a - 48u8).to_i64()) * 10i64 + (b - 48u8).to_i64())
+}
+
+priv fn parse_ascii_4digits(bs: [u8], pos: u64) -> Option<i64> {
+    let hi = parse_ascii_2digits(bs, pos)?
+    let lo = parse_ascii_2digits(bs, pos + 2u64)?
+    .Some(hi * 100i64 + lo)
+}
+
+priv fn eq_bytes_exact(bs: [u8], pos: u64, lit: str) -> bool {
+    let pat: [u8] = lit
+    if pos + pat.len > bs.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len {
+        if bs[pos + i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_short_weekday(bs: [u8], pos: u64) -> bool {
+    eq_bytes_exact(bs, pos, "Mon")
+        || eq_bytes_exact(bs, pos, "Tue")
+        || eq_bytes_exact(bs, pos, "Wed")
+        || eq_bytes_exact(bs, pos, "Thu")
+        || eq_bytes_exact(bs, pos, "Fri")
+        || eq_bytes_exact(bs, pos, "Sat")
+        || eq_bytes_exact(bs, pos, "Sun")
+}
+
+priv fn match_long_weekday_len(bs: [u8]) -> Option<u64> {
+    if eq_bytes_exact(bs, 0u64, "Monday") { return .Some(6u64) }
+    if eq_bytes_exact(bs, 0u64, "Tuesday") { return .Some(7u64) }
+    if eq_bytes_exact(bs, 0u64, "Wednesday") { return .Some(9u64) }
+    if eq_bytes_exact(bs, 0u64, "Thursday") { return .Some(8u64) }
+    if eq_bytes_exact(bs, 0u64, "Friday") { return .Some(6u64) }
+    if eq_bytes_exact(bs, 0u64, "Saturday") { return .Some(8u64) }
+    if eq_bytes_exact(bs, 0u64, "Sunday") { return .Some(6u64) }
+    .None
+}
+
+priv fn parse_short_month(bs: [u8], pos: u64) -> Option<i64> {
+    if eq_bytes_exact(bs, pos, "Jan") { return .Some(1i64) }
+    if eq_bytes_exact(bs, pos, "Feb") { return .Some(2i64) }
+    if eq_bytes_exact(bs, pos, "Mar") { return .Some(3i64) }
+    if eq_bytes_exact(bs, pos, "Apr") { return .Some(4i64) }
+    if eq_bytes_exact(bs, pos, "May") { return .Some(5i64) }
+    if eq_bytes_exact(bs, pos, "Jun") { return .Some(6i64) }
+    if eq_bytes_exact(bs, pos, "Jul") { return .Some(7i64) }
+    if eq_bytes_exact(bs, pos, "Aug") { return .Some(8i64) }
+    if eq_bytes_exact(bs, pos, "Sep") { return .Some(9i64) }
+    if eq_bytes_exact(bs, pos, "Oct") { return .Some(10i64) }
+    if eq_bytes_exact(bs, pos, "Nov") { return .Some(11i64) }
+    if eq_bytes_exact(bs, pos, "Dec") { return .Some(12i64) }
+    .None
+}
+
+priv fn calendar_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2i64 {
+        let leap = (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+        if leap { 29i64 } else { 28i64 }
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+}
+
+priv fn civil_to_unix_secs(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if month < 1i64 || month > 12i64 {
+        return .None
+    }
+    let dim = calendar_days_in_month(year, month)
+    if day < 1i64 || day > dim {
+        return .None
+    }
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 {
+        return .None
+    }
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = div_floor_i64(y, 400i64)
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    .Some(days * 86400i64 + hour * 3600i64 + minute * 60i64 + second)
+}
+
+priv fn parse_hms_colon(bs: [u8], pos: u64) -> Option<(i64, i64, i64)> {
+    if pos + 8u64 > bs.len {
+        return .None
+    }
+    if bs[pos + 2u64] != 58u8 || bs[pos + 5u64] != 58u8 {
+        return .None
+    }
+    let hour = parse_ascii_2digits(bs, pos)?
+    let minute = parse_ascii_2digits(bs, pos + 3u64)?
+    let second = parse_ascii_2digits(bs, pos + 6u64)?
+    .Some((hour, minute, second))
+}
+
+// 解析 RFC 9110 / Go http.ParseTime 支持的三种 HTTP-date 格式（IMF-fixdate / RFC 850 / ANSIC）。
+priv fn parse_http_date_unix_secs(bs: [u8]) -> Option<i64> {
+    let n = bs.len
+    if n == 29u64 {
+        // IMF-fixdate: "Mon, 02 Jan 2006 15:04:05 GMT"
+        if !is_short_weekday(bs, 0u64) {
+            return .None
+        }
+        if bs[3u64] != 44u8 || bs[4u64] != 32u8 || bs[7u64] != 32u8 || bs[11u64] != 32u8 || bs[16u64] != 32u8 {
+            return .None
+        }
+        if !eq_bytes_exact(bs, 25u64, " GMT") {
+            return .None
+        }
+        let day = parse_ascii_2digits(bs, 5u64)?
+        let month = parse_short_month(bs, 8u64)?
+        let year = parse_ascii_4digits(bs, 12u64)?
+        let (hour, minute, second) = parse_hms_colon(bs, 17u64)?
+        return civil_to_unix_secs(year, month, day, hour, minute, second)
+    }
+    if n == 24u64 {
+        // ANSI C asctime(): "Mon Jan _2 15:04:05 2006"
+        if !is_short_weekday(bs, 0u64) {
+            return .None
+        }
+        if bs[3u64] != 32u8 || bs[7u64] != 32u8 || bs[10u64] != 32u8 || bs[19u64] != 32u8 {
+            return .None
+        }
+        let month = parse_short_month(bs, 4u64)?
+        let day: i64 = if bs[8u64] == 32u8 {
+            let d = bs[9u64]
+            if d < 48u8 || d > 57u8 {
+                return .None
+            }
+            (d - 48u8).to_i64()
+        } else {
+            parse_ascii_2digits(bs, 8u64)?
+        }
+        let (hour, minute, second) = parse_hms_colon(bs, 11u64)?
+        let year = parse_ascii_4digits(bs, 20u64)?
+        return civil_to_unix_secs(year, month, day, hour, minute, second)
+    }
+    if n >= 30u64 && n <= 33u64 {
+        // RFC 850: "Monday, 02-Jan-06 15:04:05 GMT"
+        let wlen = match_long_weekday_len(bs)?
+        if n - wlen != 24u64 {
+            return .None
+        }
+        if bs[wlen] != 44u8 || bs[wlen + 1u64] != 32u8 || bs[wlen + 4u64] != 45u8
+            || bs[wlen + 8u64] != 45u8 || bs[wlen + 11u64] != 32u8 {
+            return .None
+        }
+        if !eq_bytes_exact(bs, wlen + 20u64, " GMT") {
+            return .None
+        }
+        let day = parse_ascii_2digits(bs, wlen + 2u64)?
+        let month = parse_short_month(bs, wlen + 5u64)?
+        let yy = parse_ascii_2digits(bs, wlen + 9u64)?
+        let year = if yy >= 69i64 { 1900i64 + yy } else { 2000i64 + yy }
+        let (hour, minute, second) = parse_hms_colon(bs, wlen + 12u64)?
+        return civil_to_unix_secs(year, month, day, hour, minute, second)
+    }
+    .None
+}
+
+// 按指定当前 UTC 毫秒时间戳解析 Retry-After 响应头（支持非负整数秒与三种 HTTP-date 格式；过去/非法返回 0）。
+pub fn parse_retry_after_ms_at(raw: str, now_unix_ms: i64) -> u64 {
     let trimmed = raw.trim()
-    if trimmed.len() == 0u64 {
+    let bs: [u8] = trimmed
+    if bs.len == 0u64 {
         return 0u64
     }
-    let parsed: Option<i64> = try {
-        let secs = std.num.parse_i64(trimmed)?
-        .Some(secs)
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
+    if raw_is_ascii_digits(bs) {
+        let secs: u64 = 0u64
+        let i: u64 = 0u64
+        while i < bs.len {
+            if secs <= MAX_RETRY_AFTER_SECS {
+                secs = secs * 10u64 + (bs[i] - 48u8).to_u64()
+            }
+            i += 1u64
+        }
+        let clamped = std.num.min(secs, MAX_RETRY_AFTER_SECS)
+        return clamped * 1000u64
     }
-    let .Some(secs) = parsed else {
+    let .Some(target_secs) = parse_http_date_unix_secs(bs) else {
         return 0u64
     }
-    if secs <= 0i64 {
+    let target_ms = target_secs * 1000i64
+    if target_ms <= now_unix_ms {
         return 0u64
     }
-    // 上限钳制到 86400s，避免乘法溢出
-    let clamped = std.num.min(secs.to_u64(), 86400u64)
-    clamped * 1000u64
+    let diff_ms = (target_ms - now_unix_ms).to_u64()
+    std.num.min(diff_ms, MAX_RETRY_AFTER_MS)
+}
+
+// 解析 Retry-After 响应头（支持非负整数秒与 HTTP-date；仅非整数格式读取系统墙钟，非法/过去时间返回 0）。
+pub fn parse_retry_after_ms(raw: str) -> u64 needs { std.sys.Clock } {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    if bs.len == 0u64 {
+        return 0u64
+    }
+    if raw_is_ascii_digits(bs) {
+        return parse_retry_after_ms_at(trimmed, 0i64)
+    }
+    let now = std.sys.Clock.wall()
+    let now_ms = div_floor_i64(now.ns, 1_000_000i64)
+    parse_retry_after_ms_at(trimmed, now_ms)
 }
 
 // 将字节切片容错转为有效 UTF-8 字符串，用于错误体展示。
@@ -301,9 +515,50 @@ priv fn raw_find_authority_end(bs: [u8], start: u64) -> u64 {
     std.num.min(slash, qmark)
 }
 
+priv fn raw_starts_with_http_localhost_port(bs: [u8]) -> bool {
+    if bs.len <= 17u64 {
+        return false
+    }
+    let pat: [u8] = "http://localhost:"
+    let i: u64 = 0u64
+    while i < 7u64 {
+        if bs[i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    while i < 16u64 {
+        let b = bs[i]
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if bl != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    bs[16u64] == 58u8
+}
+
+/// 若明文 URL 为 `http://localhost:PORT[/...]`，规范化为 `http://127.0.0.1:PORT[/...]`；其余原样返回。
+pub fn normalize_loopback_http_url(raw: str) -> str {
+    let bs: [u8] = raw
+    if !raw_starts_with_http_localhost_port(bs) {
+        return raw.clone()
+    }
+    let p0: u64 = 17u64
+    let auth_end = raw_find_authority_end(bs, p0)
+    if raw_parse_port(bs[p0..auth_end]).is_none() {
+        return raw.clone()
+    }
+    let out = std.text.with_capacity(bs.len)
+    out.push("http://127.0.0.1:")
+    out.push(raw[p0..bs.len])
+    out
+}
+
 /// 校验 RawRequest URL：
 /// - 要求 HTTPS（`https://<有效主机>[:PORT][/path][?query]`），禁止 authority 中的 userinfo（`@`）；
-/// - 仅额外允许本机回环明文 `http://127.0.0.1:PORT[/path][?query]`；
+/// - 仅额外允许本机回环明文 `http://127.0.0.1:PORT[/path][?query]` 或 `http://localhost:PORT[/path][?query]`
+///   （`localhost:PORT` 规范化为 `127.0.0.1:PORT`，禁止扩大到其他明文地址）；
 /// - 允许路径与查询串（如 Gemini `?key=...`），禁止 fragment（`#`）、空白、控制字符与反斜杠；
 /// - 错误文案绝不回显原始 URL（防止泄露查询串凭据）。
 pub fn validate_raw_url(raw: str) -> RawUrlTarget fails { TransportError } {
@@ -324,24 +579,33 @@ pub fn validate_raw_url(raw: str) -> RawUrlTarget fails { TransportError } {
     }
 
     if raw.starts_with("http://") {
-        let prefix = "http://127.0.0.1:"
-        if !raw.starts_with(prefix) {
+        let is_ip_loopback = raw.starts_with("http://127.0.0.1:")
+        let is_localhost_loopback = !is_ip_loopback && raw_starts_with_http_localhost_port(bs)
+        if !is_ip_loopback && !is_localhost_loopback {
             fail TransportError.InvalidHeader {
-                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT; use https:// for other hosts",
+                detail: "plaintext http:// is only allowed for explicit http://127.0.0.1:PORT or http://localhost:PORT; use https:// for other hosts",
             }
         }
-        let p0: u64 = prefix.len()
+        let p0: u64 = 17u64
         let auth_end = raw_find_authority_end(bs, p0)
         let port_slice = bs[p0..auth_end]
         if raw_parse_port(port_slice).is_none() {
             fail TransportError.InvalidHeader {
-                detail: "URL must specify a valid port in http://127.0.0.1:PORT",
+                detail: "URL must specify a valid port in http://127.0.0.1:PORT or http://localhost:PORT",
             }
         }
         if auth_end < n && !raw_is_valid_path_query(bs[auth_end..n]) {
             fail TransportError.InvalidHeader { detail: "URL contains invalid path or query characters" }
         }
-        return RawUrlTarget { url: raw.clone(), is_https: false }
+        let canonical = if is_localhost_loopback {
+            let out = std.text.with_capacity(n)
+            out.push("http://127.0.0.1:")
+            out.push(raw[p0..n])
+            out
+        } else {
+            raw.clone()
+        }
+        return RawUrlTarget { url: canonical, is_https: false }
     }
 
     if raw.starts_with("https://") {
@@ -360,7 +624,7 @@ pub fn validate_raw_url(raw: str) -> RawUrlTarget fails { TransportError } {
     }
 
     fail TransportError.InvalidHeader {
-        detail: "URL must use https:// or local http://127.0.0.1:PORT",
+        detail: "URL must use https:// or local http://127.0.0.1:PORT / http://localhost:PORT",
     }
 }
 

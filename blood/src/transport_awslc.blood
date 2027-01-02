@@ -10,8 +10,9 @@ const RAW_READ_CHUNK_BYTES: u64 = 16384u64
 
 /// 按目标协议构造 http.Client.Reactor 配置：
 /// - HTTPS 目标强制 `allow_http: false`，杜绝任何明文连接或降级；
-/// - 仅显式 `http://127.0.0.1:PORT` 目标开启 `allow_http: true`；
-/// - 不挂载 http.Client.Redirects，确保绝不跟随重定向。
+/// - 仅显式 `http://127.0.0.1:PORT`（含由 `http://localhost:PORT` 规范化而来的目标）开启 `allow_http: true`；
+/// - 不挂载 http.Client.Redirects，确保绝不跟随重定向；
+/// - 注意：Blood 0.0.30 `http.Client.Reactor` 尚不支持 HTTP CONNECT / SOCKS 代理隧道。
 pub fn reactor_config_for_target(target: BaseUrlTarget) -> http.ClientReactorConfig {
     http.ClientReactorConfig {
         allow_http: !target.is_https,
@@ -93,8 +94,13 @@ priv fn write_thinking_stderr(reasoning: str) needs { std.sys.Stdio } {
 pub fn stream_chat_via_http_client(
     call: ChatCall,
     mut streamed_out: bool,
-) -> TransportResult needs { http.Client, std.sys.Stdio } {
-    let url = call.base_url.clone()
+) -> TransportResult needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let base_url = if call.allow_http {
+        normalize_loopback_http_url(call.base_url)
+    } else {
+        call.base_url.clone()
+    }
+    let url = base_url
     url.push("/chat/completions")
     let req_body = if call.request_body.len() > 0u64 {
         call.request_body.clone()
@@ -267,11 +273,11 @@ pub fn stream_chat_via_http_client(
 }
 
 // 经由已提供的 http.Client 执行通用二进制 GET/POST 请求：
-// - 校验 URL（HTTPS 或显式 http://127.0.0.1:PORT，允许路径查询）；
+// - 校验 URL（HTTPS 或显式 http://127.0.0.1:PORT / 规范化后的 http://localhost:PORT，允许路径查询）；
 // - 无重试、无重定向、保留上游任意 HTTP 状态码给调用者；
 // - 严格有界读取（超出 max_bytes 显式失败，绝不返回截断前缀）；
 // - 错误文案不泄漏凭据。
-pub fn raw_request_via_http_client(req: RawRequest) -> RawResult needs { http.Client } {
+pub fn raw_request_via_http_client(req: RawRequest) -> RawResult needs { http.Client, std.sys.Clock } {
     let target: RawUrlTarget = try {
         validate_raw_url(req.url)?
     } catch {
@@ -416,6 +422,7 @@ pub fn raw_request_via_http_client(req: RawRequest) -> RawResult needs { http.Cl
 }
 
 // 生产 AWS-LC 流式聊天传输层：每次调用按 allow_http 构造严格隔离的 http.Client.Reactor。
+// 注意：Blood 0.0.30 http.Client.Reactor 暂不支持 HTTP/HTTPS/SOCKS 代理。
 pub layer TransportAwsLc: ChatTransport needs {
     std.sys.Stdio,
     std.sys.Net,
@@ -465,7 +472,7 @@ pub layer RawAwsLc: RawTransport needs {
 }
 
 // 单测桥接层：将已提供的 http.Client（如 http.Client.Stub）适配为 ChatTransport。
-pub layer TransportHttpClient: ChatTransport needs { http.Client, std.sys.Stdio } {
+pub layer TransportHttpClient: ChatTransport needs { http.Client, std.sys.Stdio, std.sys.Clock } {
     fn cancel() {}
     fn stream_chat(call: ChatCall, mut streamed_out: bool) -> TransportResult {
         stream_chat_via_http_client(call, mut streamed_out)
@@ -473,7 +480,7 @@ pub layer TransportHttpClient: ChatTransport needs { http.Client, std.sys.Stdio 
 }
 
 // 单测桥接层：将已提供的 http.Client（如 http.Client.Stub）适配为 RawTransport。
-pub layer RawHttpClient: RawTransport needs { http.Client } {
+pub layer RawHttpClient: RawTransport needs { http.Client, std.sys.Clock } {
     fn request(req: RawRequest) -> RawResult {
         raw_request_via_http_client(req)
     }

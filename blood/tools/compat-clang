@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# 由 compat.sh 配置编译器前缀。AWS-LC 的上游 Linux 归档面向 GNU ABI。
+set -eu
+arm=false
+link=false
+for a do
+    case "$a" in
+        --target=aarch64-unknown-linux-gnu) arm=true ;;
+        @*.rsp) link=true ;;
+    esac
+done
+extra=()
+if "$arm"; then
+    sdk=$BRAIN_CROSS_SDK/arm
+    extra+=(--sysroot="$sdk" --gcc-install-dir="$sdk/usr/lib/gcc-cross/aarch64-linux-gnu/12" -isystem "$sdk/usr/aarch64-linux-gnu/include")
+    if "$link"; then
+        extra+=(-B"$BRAIN_ARM_LIB" -L"$BRAIN_ARM_LIB" -L"$sdk/usr/aarch64-linux-gnu/lib")
+    fi
+fi
+if "$link"; then extra+=(-static-pie); fi
+exec clang "${extra[@]}" "$@"

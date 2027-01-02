@@ -1,4 +1,6 @@
 """逐次记录模型、凭据和退出码，对照 Go 的 YAML、重试、故障转移语义。"""
+from email.utils import formatdate
+import time
 import json
 import subprocess
 import sys
@@ -94,6 +96,15 @@ aliases:
         self.check([OK], [NEXT], extra={"BRAIN_DEFAULT_MODEL": "only", "BRAIN_API_KEY": "override"}, key="override")
         self.check([OK], ["literal"], flags=("--json", "-m", "literal"), extra={"BRAIN_DEFAULT_MODEL": "only"})
         self.check([], [], 7, bad=True)
+
+    def test_localhost(self):
+        self.check([OK], [FIRST], extra={
+            "BRAIN_BASE_URL": f"http://localhost:{self.server.server_port}/gateway",
+            "HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",
+        })
+
+    def test_date_budget(self):
+        self.check([(429, "{}", formatdate(time.time() + 120, usegmt=True))], [FIRST], 4)
 
     def test_failover(self):
         self.check([(404, "{}"), OK], [FIRST, NEXT])

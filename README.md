@@ -72,7 +72,7 @@ Install the brain skill for me: https://github.com/icheer/brain-cli
 Steps for the agent:
 
 1. **Place the skill directory**: Copy or symlink `skills/brain/` into the host's skill directory — `~/.claude/skills/brain` (or `.claude/skills/brain` per project) for Claude Code, or usually `.agents/skills/brain` for other hosts.
-2. **Ready via thin shim (or optional global link)**: `skills/brain/bin/brain` (macOS/Linux/Git Bash) and `skills/brain/bin/brain.cmd` (Windows CMD/PowerShell) are included directly in the skill directory. The first invocation automatically downloads the SHA256-verified ~550–670 KB Blood slim archive for the current platform into `bin/.brain` and `exec`s it cleanly (`stderr` notice only, pure `stdout`). Optionally run `bash install.sh --link` to also symlink `brain` into `/usr/local/bin` for direct terminal use.
+2. **Ready via thin shim (or optional global link)**: `skills/brain/bin/brain` (macOS/Linux/Git Bash) and `skills/brain/bin/brain.cmd` (Windows CMD/PowerShell) are included directly in the skill directory. The first invocation automatically downloads the SHA256-verified ~600–750 KB Blood slim archive for the current platform into `bin/.brain` and `exec`s it cleanly (`stderr` notice only, pure `stdout`). Optionally run `bash install.sh --link` to also symlink `brain` into `/usr/local/bin` for direct terminal use.
 3. **Self-check & user-side key setup**: Run `brain ping`. If unconfigured, `ping` exits `7` with setup hints — ask the **user to run `brain init` themselves in their own terminal**. The API key is typed directly into a local `0600` config file and must never pass through agent chat transcripts; agents must never type, fill in, or request plaintext keys on the user's behalf.
 
 The binary works immediately in the current session; `SKILL.md` loads from the next agent session.
@@ -95,9 +95,10 @@ brain update
 bash skills/brain/install.sh --uninstall
 
 # Or download a release archive from https://github.com/icheer/brain-cli/releases
-# Or build from source (Go developers):
-go install github.com/icheer/brain-cli@latest
+# See blood/README.md for the Blood source build.
 ```
+
+**Linux installation** requires tar, gzip and one of curl, wget or Python 3. The launcher tries the system-libcurl build first. If it cannot start, the launcher verifies and installs the static build. For manual installation, choose the `_compat.tar.gz` archive. See [Linux compatibility](blood/docs/compat.md).
 
 ### Configure & run your first cross-check
 
@@ -279,7 +280,7 @@ A single `config.yaml` points top-level chat calls at one `base_url` (with optio
 
 ## Status
 
-Current release: **v0.14.0** (Blood slim native binaries ~1 MB for macOS, Linux, and Windows on `amd64` / `arm64`, plus thin skill shims with lazy download; the archived pure-Go implementation is preserved on the [`archive/golang`](https://github.com/icheer/brain-cli/tree/archive/golang) branch). Release notes and binaries are on [GitHub Releases](https://github.com/icheer/brain-cli/releases); architecture decisions (Section 0) and milestone history, M0–M13 (Section 7), are documented in [DESIGN.md](DESIGN.md) (in Chinese).
+Current release: **v0.14.1** (Blood slim native binaries ~1 MB for macOS, Linux, and Windows on `amd64` / `arm64`, plus thin skill shims with lazy download; the archived pure-Go implementation is preserved on the [`archive/golang`](https://github.com/icheer/brain-cli/tree/archive/golang) branch). Release notes and binaries are on [GitHub Releases](https://github.com/icheer/brain-cli/releases); architecture decisions (Section 0) and milestone history, M0–M13 (Section 7), are documented in [DESIGN.md](DESIGN.md) (in Chinese).
 
 ## Inspiration
 

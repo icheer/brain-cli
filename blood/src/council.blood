@@ -233,12 +233,13 @@ priv fn has_standalone_token(s: str, alias: str) -> bool {
 }
 
 // 检测在 -s 透镜表中误写别名而非真实席位名的静默陷阱并输出告警。
-pub fn warn_alias_in_council_system(
+pub fn warn_alias_in_council_system_lang(
     raw_names: [str],
     resolved_models: [str],
     seat_names: [str],
     aliases: Map<str, Alias>,
     sys: str,
+    zh: bool,
 ) needs { std.sys.Stdio } {
     if sys.trim().len() == 0u64 || aliases.len() == 0u64 {
         return
@@ -290,10 +291,24 @@ pub fn warn_alias_in_council_system(
     let seat_list = std.text.join(seat_vec, ", ")
     for a in used_aliases {
         if has_alias_assignment_key(sys, a) || (has_kw && has_standalone_token(sys, a)) {
-            std.sys.Stdio.eprintln("brain: warning: -s mentions alias \"$a\" without any actual seat ID ($seat_list) — seats only claim their resolved seat IDs, so alias lenses have no effect")
+            if zh {
+                std.sys.Stdio.eprintln("brain: 警告: -s 中出现了别名 \"$a\"，但未包含任何实际席位名（$seat_list）——席位只认领自己的席位名，别名透镜不会生效")
+            } else {
+                std.sys.Stdio.eprintln("brain: warning: -s mentions alias \"$a\" without any actual seat ID ($seat_list) — seats only claim their resolved seat IDs, so alias lenses have no effect")
+            }
             return
         }
     }
+}
+
+pub fn warn_alias_in_council_system(
+    raw_names: [str],
+    resolved_models: [str],
+    seat_names: [str],
+    aliases: Map<str, Alias>,
+    sys: str,
+) needs { std.sys.Stdio } {
+    warn_alias_in_council_system_lang(raw_names, resolved_models, seat_names, aliases, sys, false)
 }
 
 priv fn fail_council_full(json_out: bool, payload: CouncilJsonPayload, err: ErrorInfo) -> u8 needs { std.sys.Stdio } {
@@ -326,29 +341,38 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
     std.tasks.Tasks,
     ChatTransport,
 } {
+    let zh = cli_chinese()
     if opts.dry_run && opts.json_out {
         return fail_early(
             opts.json_out,
             EXIT_USAGE,
-            "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            cli_t(
+                zh,
+                "--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
+                "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            ),
         )
     }
     if opts.order.len() > 0u64 && opts.order != "snake" && opts.order != "rotate" && opts.order != "fixed" {
         return fail_early(
             opts.json_out,
             EXIT_USAGE,
-            "--order accepts only snake/rotate/fixed (got ${opts.order})",
+            if zh {
+                "--order 仅支持 snake/rotate/fixed（当前 ${opts.order}）"
+            } else {
+                "--order accepts only snake/rotate/fixed (got ${opts.order})"
+            },
         )
     }
 
     let extras: ParsedExtras = try {
-        parse_extra_flags(opts.extra_body.view_of(), opts.extra_headers.view_of())?
+        parse_extra_flags_lang(opts.extra_body.view_of(), opts.extra_headers.view_of(), zh)?
     } catch {
         ExtraError { message } => {
             return fail_early(opts.json_out, EXIT_USAGE, message)
         },
     }
-    apply_fast_lane_precedence(mut extras.body, opts.reasoning_effort, opts.max_output_tokens)
+    apply_fast_lane_precedence_lang(mut extras.body, opts.reasoning_effort, opts.max_output_tokens, zh)
 
     let empty_payload = CouncilJsonPayload {
         status: "",
@@ -365,28 +389,29 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
         load_config()?
     } catch {
         ConfigLoadError { message } => {
+            let msg = if zh { "$message（brain config edit 可修复）" } else { "$message (fix with: brain config edit)" }
             return fail_council_full(
                 opts.json_out,
                 empty_payload,
-                make_code_error(EXIT_CONFIG_MISSING, "$message (fix config.yaml)"),
+                make_code_error(EXIT_CONFIG_MISSING, msg),
             )
         },
     }
     for w in loaded.warnings {
-        std.sys.Stdio.eprintln("brain: warning: $w")
+        std.sys.Stdio.eprintln(if zh { "brain: 警告: $w" } else { "brain: warning: $w" })
     }
     let cfg = loaded.cfg
 
-    if check_int_range("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS) is .Some(msg) {
+    if check_int_range_lang("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS, zh) is .Some(msg) {
         return fail_council_full(opts.json_out, empty_payload, make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT) is .Some(msg) {
+    if check_int_range_lang("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT, zh) is .Some(msg) {
         return fail_council_full(opts.json_out, empty_payload, make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS) is .Some(msg) {
+    if check_int_range_lang("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS, zh) is .Some(msg) {
         return fail_council_full(opts.json_out, empty_payload, make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--rounds", opts.rounds, 1i64, MAX_ROUNDS) is .Some(msg) {
+    if check_int_range_lang("--rounds", opts.rounds, 1i64, MAX_ROUNDS, zh) is .Some(msg) {
         return fail_council_full(opts.json_out, empty_payload, make_code_error(EXIT_USAGE, msg))
     }
     if opts.timeout > 0i64 {
@@ -407,7 +432,14 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
             return fail_council_full(
                 opts.json_out,
                 empty_payload,
-                make_code_error(EXIT_CONFIG_MISSING, "missing base_url; set base_url in config.yaml or BRAIN_BASE_URL"),
+                make_code_error(
+                    EXIT_CONFIG_MISSING,
+                    cli_t(
+                        zh,
+                        "缺少 base_url，修复：brain config set base_url <https://your-gateway/v1>",
+                        "missing base_url; fix: brain config set base_url <https://your-gateway/v1>",
+                    ),
+                ),
             )
         },
         BaseUrlError.Disallowed { detail } => {
@@ -419,7 +451,14 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
         return fail_council_full(
             opts.json_out,
             empty_payload,
-            make_code_error(EXIT_CONFIG_MISSING, "missing api_key; set api_key in config.yaml or BRAIN_API_KEY"),
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                cli_t(
+                    zh,
+                    "缺少 api_key，修复：brain config set api_key <sk-...>（或设 BRAIN_API_KEY 环境变量）",
+                    "missing api_key; fix: brain config set api_key <sk-...> (or set BRAIN_API_KEY)",
+                ),
+            ),
         )
     }
 
@@ -432,7 +471,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                 empty_payload,
                 make_code_error(
                     EXIT_CONFIG_MISSING,
-                    "council needs >= 2 models: -m <alias-or-id> (repeatable / comma-separated), or a multi-model default_model",
+                    cli_t(
+                        zh,
+                        "council 需要 ≥2 个模型：-m <别名或模型ID>（可重复/逗号分隔），或多模型 default_model",
+                        "council needs >= 2 models: -m <alias-or-id> (repeatable / comma-separated), or a multi-model default_model",
+                    ),
                 ),
             )
         }
@@ -440,7 +483,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
     }
 
     let models: Vec<str> = try {
-        compare_models(raw_names.view_of(), cfg.aliases)?
+        compare_models_lang(raw_names.view_of(), cfg.aliases, zh)?
     } catch {
         AliasError { message } => {
             return fail_council_full(opts.json_out, empty_payload, make_code_error(EXIT_USAGE, message))
@@ -448,13 +491,15 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
     }
     if models.len() < 2u64 {
         let joined = std.text.join(models, ", ")
+        let msg = if zh {
+            "council 需要 ≥2 个席位，展开后只有 ${models.len()} 个（$joined）；-m 可重复或逗号分隔，别名会展开为整组"
+        } else {
+            "council needs >= 2 seats, but only ${models.len()} resolved ($joined); repeat -m or use commas; aliases expand to their whole group"
+        }
         return fail_council_full(
             opts.json_out,
             empty_payload,
-            make_code_error(
-                EXIT_USAGE,
-                "council needs >= 2 seats, but only ${models.len()} resolved ($joined); repeat -m or use commas; aliases expand to their whole group",
-            ),
+            make_code_error(EXIT_USAGE, msg),
         )
     }
 
@@ -475,17 +520,18 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
 
     // 固定上下文装配（council 自身议事规则已包含标签数据声明，-s 追加在议事规则之后）
     let assembled: AssembledInput = try {
-        assemble_messages(
+        assemble_messages_lang(
             opts.prompts.view_of(),
             opts.files.view_of(),
             opts.images.view_of(),
             [],
             max_input.to_u64(),
             false,
+            zh,
         )?
     } catch {
         TooLargeError { size, limit, capped } => {
-            let msg = too_large_message(TooLargeError { size, limit, capped })
+            let msg = too_large_message_lang(TooLargeError { size, limit, capped }, zh)
             return fail_council_full(opts.json_out, payload, make_code_error(EXIT_INPUT_TOO_LARGE, msg))
         },
         InputError { message } => {
@@ -503,7 +549,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
     }
 
     let sys_joined = std.text.join(opts.system, "\n\n")
-    warn_alias_in_council_system(raw_names.view_of(), models.view_of(), seat_names.view_of(), cfg.aliases, sys_joined)
+    warn_alias_in_council_system_lang(raw_names.view_of(), models.view_of(), seat_names.view_of(), cfg.aliases, sys_joined, zh)
 
     let is_zh = prompt_lang_is_zh(opts.prompts.view_of(), opts.system.view_of(), assembled.text_sample)
     let rules = council_rules(seat_names.view_of(), opts.rounds, sys_joined, is_zh)
@@ -520,7 +566,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
             r += 1i64
         }
         let first_msgs = build_council_messages(rules, ctx_parts.view_of(), seat_names[0u64], 1i64, opts.rounds, [], is_zh)
-        let redacted = redact_messages(first_msgs.view_of())
+        let redacted = redact_messages_lang(first_msgs.view_of(), zh)
         let out = encode_council_dry_run(
             seat_names.view_of(),
             opts.rounds,
@@ -538,7 +584,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
         )
         out.push("\n")
         if !write_stdout_checked(out) {
-            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            std.sys.Stdio.eprintln(cli_t(zh, "brain: dry-run 输出写入 stdout 失败", "brain: failed writing dry-run output to stdout"))
             return EXIT_USAGE
         }
         return EXIT_OK
@@ -546,7 +592,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
 
     if opts.blind {
         let pairs_str = std.text.join(blind_map.mapping_pairs, "  ")
-        std.sys.Stdio.eprintln("brain: blind mapping (--blind): $pairs_str")
+        std.sys.Stdio.eprintln(if zh {
+            "brain: 盲测映射（--blind）: $pairs_str"
+        } else {
+            "brain: blind mapping (--blind): $pairs_str"
+        })
     }
 
     let watcher = open_interrupt_watcher()
@@ -581,7 +631,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                     let secs = hb_timer.elapsed_ms() / 1000u64
                     let cr = cur_round_atom.load(std.sync.Ordering.Relaxed)
                     let ds = done_speeches.load(std.sync.Ordering.Relaxed)
-                    std.sys.Stdio.eprintln("brain: council waiting… ${secs}s | round $cr/$total_rounds_u | speeches done: $ds")
+                    if zh {
+                        std.sys.Stdio.eprintln("brain: council 等待中… ${secs}s | 第 $cr/$total_rounds_u 轮 | 已完成 $ds 次发言")
+                    } else {
+                        std.sys.Stdio.eprintln("brain: council waiting… ${secs}s | round $cr/$total_rounds_u | speeches done: $ds")
+                    }
                 }
             }
             .Some(move t)
@@ -632,6 +686,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                                 quiet: opts.quiet,
                                 suppress_stderr: opts.quiet || opts.blind,
                                 allow_incomplete: !cfg.require_finish_reason,
+                                zh,
                             }
                             let out = ask_with_engine(req, [real_m.clone()], mut streamed)
                             let lat = sp_timer.elapsed_ms()
@@ -689,13 +744,23 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                     if sp.ok {
                         any_ok = true
                         if sp.content.len() == 0u64 {
-                            let note = if sp.thinking.len() > 0u64 { "; got ~${human_count(sp.thinking.len())} chars of reasoning" } else { "" }
-                            std.sys.Stdio.eprintln("brain: warning: ${sp.model} returned empty content (finish_reason=${sp.finish_reason}$note)")
+                            if zh {
+                                let note = if sp.thinking.len() > 0u64 { "，收到思维链 ~${human_count(sp.thinking.len())} 字符" } else { "" }
+                                std.sys.Stdio.eprintln("brain: 警告: ${sp.model} 返回空内容（finish_reason=${sp.finish_reason}$note）")
+                            } else {
+                                let note = if sp.thinking.len() > 0u64 { "; got ~${human_count(sp.thinking.len())} chars of reasoning" } else { "" }
+                                std.sys.Stdio.eprintln("brain: warning: ${sp.model} returned empty content (finish_reason=${sp.finish_reason}$note)")
+                            }
                         }
                         if !opts.quiet {
-                            let tok_note = if sp.usage is .Some(u) { ", ${u.completion_tokens} tokens" } else { "" }
                             let secs = format_secs_tenths(sp.latency_ms)
-                            std.sys.Stdio.eprintln("brain: council: round ${sp.round}/${opts.rounds} ${sp.model} done (${secs}s$tok_note)")
+                            if zh {
+                                let tok_note = if sp.usage is .Some(u) { "，${u.completion_tokens} tokens" } else { "" }
+                                std.sys.Stdio.eprintln("brain: council: 第 ${sp.round}/${opts.rounds} 轮 ${sp.model} 完成（${secs}s$tok_note）")
+                            } else {
+                                let tok_note = if sp.usage is .Some(u) { ", ${u.completion_tokens} tokens" } else { "" }
+                                std.sys.Stdio.eprintln("brain: council: round ${sp.round}/${opts.rounds} ${sp.model} done (${secs}s$tok_note)")
+                            }
                         }
                     } else {
                         let _replaced: bool = try {
@@ -707,7 +772,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                         let te = sp.err ?? TransportError.Network { detail: "speech failed" }
                         let info = transport_error_to_info(te, [])
                         let fl = first_line(info.message)
-                        std.sys.Stdio.eprintln("brain: council: ${sp.model} failed in round ${sp.round} (code ${info.code}): $fl; seat drops out")
+                        if zh {
+                            std.sys.Stdio.eprintln("brain: council: ${sp.model} 第 ${sp.round} 轮发言失败（code ${info.code}）: $fl；该席位缺席退出")
+                        } else {
+                            std.sys.Stdio.eprintln("brain: council: ${sp.model} failed in round ${sp.round} (code ${info.code}): $fl; seat drops out")
+                        }
                     }
                     transcript.push(sp.clone())
                     ri += 1u64
@@ -743,6 +812,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                         quiet: opts.quiet,
                         suppress_stderr: opts.quiet || opts.blind,
                         allow_incomplete: !cfg.require_finish_reason,
+                        zh,
                     }
                     let sp_done = std.sync.WaitFlag.new()
                     defer std.sync.WaitFlag.close(move sp_done)
@@ -801,13 +871,23 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                     if sp.ok {
                         any_ok = true
                         if sp.content.len() == 0u64 {
-                            let note = if sp.thinking.len() > 0u64 { "; got ~${human_count(sp.thinking.len())} chars of reasoning" } else { "" }
-                            std.sys.Stdio.eprintln("brain: warning: ${sp.model} returned empty content (finish_reason=${sp.finish_reason}$note)")
+                            if zh {
+                                let note = if sp.thinking.len() > 0u64 { "，收到思维链 ~${human_count(sp.thinking.len())} 字符" } else { "" }
+                                std.sys.Stdio.eprintln("brain: 警告: ${sp.model} 返回空内容（finish_reason=${sp.finish_reason}$note）")
+                            } else {
+                                let note = if sp.thinking.len() > 0u64 { "; got ~${human_count(sp.thinking.len())} chars of reasoning" } else { "" }
+                                std.sys.Stdio.eprintln("brain: warning: ${sp.model} returned empty content (finish_reason=${sp.finish_reason}$note)")
+                            }
                         }
                         if !opts.quiet {
-                            let tok_note = if sp.usage is .Some(u) { ", ${u.completion_tokens} tokens" } else { "" }
                             let secs = format_secs_tenths(sp.latency_ms)
-                            std.sys.Stdio.eprintln("brain: council: round ${sp.round}/${opts.rounds} ${sp.model} done (${secs}s$tok_note)")
+                            if zh {
+                                let tok_note = if sp.usage is .Some(u) { "，${u.completion_tokens} tokens" } else { "" }
+                                std.sys.Stdio.eprintln("brain: council: 第 ${sp.round}/${opts.rounds} 轮 ${sp.model} 完成（${secs}s$tok_note）")
+                            } else {
+                                let tok_note = if sp.usage is .Some(u) { ", ${u.completion_tokens} tokens" } else { "" }
+                                std.sys.Stdio.eprintln("brain: council: round ${sp.round}/${opts.rounds} ${sp.model} done (${secs}s$tok_note)")
+                            }
                         }
                     } else {
                         let _replaced: bool = try {
@@ -819,7 +899,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                         let te = sp.err ?? TransportError.Network { detail: "speech failed" }
                         let info = transport_error_to_info(te, [])
                         let fl = first_line(info.message)
-                        std.sys.Stdio.eprintln("brain: council: ${sp.model} failed in round ${sp.round} (code ${info.code}): $fl; seat drops out")
+                        if zh {
+                            std.sys.Stdio.eprintln("brain: council: ${sp.model} 第 ${sp.round} 轮发言失败（code ${info.code}）: $fl；该席位缺席退出")
+                        } else {
+                            std.sys.Stdio.eprintln("brain: council: ${sp.model} failed in round ${sp.round} (code ${info.code}): $fl; seat drops out")
+                        }
                     }
                     transcript.push(move sp)
                     if poll_interrupt(watcher, mut interrupted) {
@@ -845,7 +929,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                 }
                 if live < 2u64 {
                     early_term = true
-                    std.sys.Stdio.eprintln("brain: council: fewer than 2 live seats (absences above); stopping early — accumulated speeches are still delivered")
+                    std.sys.Stdio.eprintln(cli_t(
+                        zh,
+                        "brain: council: 有效席位不足 2（缺席见上），提前结束——已积累发言照常输出",
+                        "brain: council: fewer than 2 live seats (absences above); stopping early — accumulated speeches are still delivered",
+                    ))
                     break
                 }
             }
@@ -928,10 +1016,15 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
     if !any_ok {
         if stopped || poll_interrupt(watcher, mut interrupted) {
             payload.status = "interrupted"
-            return fail_council_full(opts.json_out, payload, make_code_error(EXIT_INTERRUPT, "interrupted"))
+            return fail_council_full(opts.json_out, payload, make_code_error(EXIT_INTERRUPT, cli_t(zh, "被中断", "interrupted")))
         }
         payload.status = "failed"
         let worst = worst_err_code(err_codes.view_of())
+        let all_fail_msg = if zh {
+            "全部 ${transcript.len()} 次发言失败（各次错误见上）"
+        } else {
+            "all ${transcript.len()} speeches failed (errors above)"
+        }
         let rep_info: Option<ErrorInfo> = .None
         for sp in transcript {
             if !sp.ok {
@@ -941,7 +1034,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                     rep_info = .Some(ErrorInfo {
                         code: worst,
                         kind: cand.kind,
-                        message: "all ${transcript.len()} speeches failed (errors above)",
+                        message: all_fail_msg.clone(),
                         retryable: cand.retryable,
                         upstream_status: cand.upstream_status,
                         attempted_models: [],
@@ -950,7 +1043,7 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
                 }
             }
         }
-        let top_err = rep_info ?? make_code_error(worst, "all ${transcript.len()} speeches failed (errors above)")
+        let top_err = rep_info ?? make_code_error(worst, all_fail_msg)
         return fail_council_full(opts.json_out, payload, top_err)
     }
 
@@ -979,7 +1072,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
             }
         }
         if !write_stdout_checked(buf.to_str() ?? "") {
-            std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+            std.sys.Stdio.eprintln(cli_t(
+                zh,
+                "brain: 结果已生成但写入 stdout 失败，输出不完整",
+                "brain: result was produced but writing it to stdout failed; output is incomplete",
+            ))
             return EXIT_USAGE
         }
     }
@@ -990,7 +1087,11 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
             payload,
             make_code_error(
                 EXIT_INTERRUPT,
-                "interrupted — the $ok_count accumulated speeches are still delivered in full",
+                if zh {
+                    "被中断——已积累的 $ok_count 次发言仍完整输出"
+                } else {
+                    "interrupted — the $ok_count accumulated speeches are still delivered in full"
+                },
             ),
         )
     }
@@ -999,14 +1100,22 @@ pub fn run_council(opts: CouncilOpts) -> u8 needs {
         let out = encode_council_json(payload)
         out.push("\n")
         if !write_stdout_checked(out) {
-            std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+            std.sys.Stdio.eprintln(cli_t(
+                zh,
+                "brain: 结果已生成但写入 stdout 失败，输出不完整",
+                "brain: result was produced but writing it to stdout failed; output is incomplete",
+            ))
             return EXIT_USAGE
         }
     }
 
     if !opts.quiet {
         let secs = format_secs_tenths(start_all.elapsed_ms())
-        std.sys.Stdio.eprintln("brain: council ${secs}s | speeches $ok_count/${transcript.len()} ok | rounds $rounds_completed/${opts.rounds}")
+        if zh {
+            std.sys.Stdio.eprintln("brain: council ${secs}s | 发言 $ok_count/${transcript.len()} 成功 | 轮次 $rounds_completed/${opts.rounds}")
+        } else {
+            std.sys.Stdio.eprintln("brain: council ${secs}s | speeches $ok_count/${transcript.len()} ok | rounds $rounds_completed/${opts.rounds}")
+        }
     }
     EXIT_OK
 }

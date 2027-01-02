@@ -927,7 +927,7 @@ priv fn draw_type_label(draw_type: str) -> str {
 pub fn run_draw_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, RawTransport, std.tasks.Tasks } {
     let opts: DrawOpts = match draw_parse_args(args) {
         DrawCliAction.ShowHelp => {
-            if draw_write_stdout_checked(draw_help_text()) { return EXIT_OK } else { return EXIT_USAGE }
+            if draw_write_stdout_checked(cli_help("draw", cli_chinese()) ?? draw_help_text()) { return EXIT_OK } else { return EXIT_USAGE }
         },
         DrawCliAction.ParseError { message } => {
             std.sys.Stdio.eprintln("brain: $message")

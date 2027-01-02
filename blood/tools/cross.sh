@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 export BRAIN_CROSS_SDK=${BRAIN_CROSS_SDK:-${XDG_CACHE_HOME:-$HOME/.cache}/brain-blood/cross}
+export BLOOD_CPU=generic
 export BLOOD_JOBS=${BLOOD_JOBS:-3}
 out=$root/bin/matrix
 mkdir -p "$out"

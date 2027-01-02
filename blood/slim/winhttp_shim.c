@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
+#include <wchar.h>
 
 static volatile LONG cancelled;
 void brain_curl_cancel(void) {
@@ -83,7 +84,24 @@ static int url_matches_scheme_policy(const uint8_t *url_ptr, size_t url_len, uin
     if (allow_http) {
         const char *pfx = "http://127.0.0.1:";
         size_t plen = strlen(pfx);
-        return url_len > plen && memcmp(url_ptr, pfx, plen) == 0;
+        if (url_len <= plen || memcmp(url_ptr, pfx, plen) != 0) {
+            return 0;
+        }
+        size_t pos = plen;
+        size_t digits = 0;
+        unsigned long port = 0;
+        while (pos < url_len && url_ptr[pos] >= '0' && url_ptr[pos] <= '9') {
+            if (digits >= 5) {
+                return 0;
+            }
+            port = port * 10UL + (unsigned long)(url_ptr[pos] - '0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0 || port == 0 || port > 65535UL) {
+            return 0;
+        }
+        return pos == url_len || url_ptr[pos] == '/' || url_ptr[pos] == '?';
     }
     const char *pfx = "https://";
     size_t plen = strlen(pfx);
@@ -154,7 +172,165 @@ static wchar_t *utf8_to_wide(const uint8_t *src, size_t len, size_t *out_wlen) {
     return w;
 }
 
-// 解析非负整数秒格式的 Retry-After 宽字符头值。
+static int parse_2digits_a(const char *s, int *out) {
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9') {
+        return 0;
+    }
+    *out = (s[0] - '0') * 10 + (s[1] - '0');
+    return 1;
+}
+
+static int parse_4digits_a(const char *s, int *out) {
+    int hi = 0, lo = 0;
+    if (!parse_2digits_a(s, &hi) || !parse_2digits_a(s + 2, &lo)) {
+        return 0;
+    }
+    *out = hi * 100 + lo;
+    return 1;
+}
+
+static int is_short_weekday_a(const char *s) {
+    static const char *const kDays[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    for (int i = 0; i < 7; i++) {
+        if (memcmp(s, kDays[i], 3) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t match_long_weekday_len_a(const char *s, size_t len) {
+    static const char *const kDays[7] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+    };
+    for (int i = 0; i < 7; i++) {
+        size_t dl = strlen(kDays[i]);
+        if (len >= dl && memcmp(s, kDays[i], dl) == 0) {
+            return dl;
+        }
+    }
+    return 0;
+}
+
+static int parse_short_month_a(const char *s) {
+    static const char *const kMonths[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    for (int i = 0; i < 12; i++) {
+        if (memcmp(s, kMonths[i], 3) == 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+static int parse_hms_a(const char *s, int *hour, int *minute, int *second) {
+    if (s[2] != ':' || s[5] != ':') {
+        return 0;
+    }
+    if (!parse_2digits_a(s, hour) || !parse_2digits_a(s + 3, minute) || !parse_2digits_a(s + 6, second)) {
+        return 0;
+    }
+    return *hour >= 0 && *hour <= 23 && *minute >= 0 && *minute <= 59 && *second >= 0 && *second <= 59;
+}
+
+static int civil_to_unix_secs_a(int year, int month, int day, int hour, int minute, int second, int64_t *out_secs) {
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    static const int kDim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int dim = kDim[month - 1];
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) {
+        dim = 29;
+    }
+    if (day < 1 || day > dim) {
+        return 0;
+    }
+    int64_t y = (int64_t)year - (month <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t m_adj = (int64_t)month + (month > 2 ? -3 : 9);
+    int64_t doy = (153 * m_adj + 2) / 5 + (int64_t)day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    *out_secs = days * 86400LL + (int64_t)hour * 3600LL + (int64_t)minute * 60LL + (int64_t)second;
+    return 1;
+}
+
+static int parse_http_date_unix_secs_a(const char *s, size_t len, int64_t *out_secs) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (len == 29) {
+        if (!is_short_weekday_a(s) ||
+            s[3] != ',' || s[4] != ' ' || s[7] != ' ' || s[11] != ' ' || s[16] != ' ' ||
+            memcmp(s + 25, " GMT", 4) != 0) {
+            return 0;
+        }
+        month = parse_short_month_a(s + 8);
+        if (!month || !parse_2digits_a(s + 5, &day) || !parse_4digits_a(s + 12, &year) ||
+            !parse_hms_a(s + 17, &hour, &minute, &second)) {
+            return 0;
+        }
+        return civil_to_unix_secs_a(year, month, day, hour, minute, second, out_secs);
+    }
+    if (len == 24) {
+        if (!is_short_weekday_a(s) ||
+            s[3] != ' ' || s[7] != ' ' || s[10] != ' ' || s[19] != ' ') {
+            return 0;
+        }
+        month = parse_short_month_a(s + 4);
+        if (!month) {
+            return 0;
+        }
+        if (s[8] == ' ') {
+            if (s[9] < '0' || s[9] > '9') {
+                return 0;
+            }
+            day = s[9] - '0';
+        } else if (!parse_2digits_a(s + 8, &day)) {
+            return 0;
+        }
+        if (!parse_hms_a(s + 11, &hour, &minute, &second) || !parse_4digits_a(s + 20, &year)) {
+            return 0;
+        }
+        return civil_to_unix_secs_a(year, month, day, hour, minute, second, out_secs);
+    }
+    if (len >= 30 && len <= 33) {
+        size_t wlen = match_long_weekday_len_a(s, len);
+        if (wlen == 0 || len - wlen != 24) {
+            return 0;
+        }
+        const char *p = s + wlen;
+        if (p[0] != ',' || p[1] != ' ' || p[4] != '-' || p[8] != '-' || p[11] != ' ' ||
+            memcmp(p + 20, " GMT", 4) != 0) {
+            return 0;
+        }
+        int yy = 0;
+        month = parse_short_month_a(p + 5);
+        if (!month || !parse_2digits_a(p + 2, &day) || !parse_2digits_a(p + 9, &yy) ||
+            !parse_hms_a(p + 12, &hour, &minute, &second)) {
+            return 0;
+        }
+        year = (yy >= 69) ? (1900 + yy) : (2000 + yy);
+        return civil_to_unix_secs_a(year, month, day, hour, minute, second, out_secs);
+    }
+    return 0;
+}
+
+static int64_t win_now_unix_ms(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    const uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    if (uli.QuadPart <= kEpochDiff100ns) {
+        return 0;
+    }
+    return (int64_t)((uli.QuadPart - kEpochDiff100ns) / 10000ULL);
+}
+
+// 解析非负整数秒或 HTTP-date 格式的 Retry-After 宽字符头值（对齐 Go RetryAfter 语义）。
 static uint64_t parse_retry_after_wide_ms(const wchar_t *w, size_t len) {
     size_t i = 0;
     while (i < len && (w[i] == L' ' || w[i] == L'\t')) {
@@ -167,20 +343,607 @@ static uint64_t parse_retry_after_wide_ms(const wchar_t *w, size_t len) {
     if (i == len) {
         return 0;
     }
+    size_t n = len - i;
+    if (n >= 128u) {
+        return 0;
+    }
+    char ascii[128];
+    int all_digits = 1;
     uint64_t secs = 0;
-    for (; i < len; i++) {
-        wchar_t c = w[i];
-        if (c < L'0' || c > L'9') {
+    for (size_t k = 0; k < n; k++) {
+        wchar_t wc = w[i + k];
+        if (wc == 0 || wc >= 128) {
             return 0;
         }
-        if (secs <= B_MAX_RETRY_AFTER_SECS) {
-            secs = secs * 10ULL + (uint64_t)(c - L'0');
+        char c = (char)wc;
+        ascii[k] = c;
+        if (c < '0' || c > '9') {
+            all_digits = 0;
+        } else if (all_digits && secs <= B_MAX_RETRY_AFTER_SECS) {
+            secs = secs * 10ULL + (uint64_t)(c - '0');
         }
     }
-    if (secs > B_MAX_RETRY_AFTER_SECS) {
-        secs = B_MAX_RETRY_AFTER_SECS;
+    ascii[n] = '\0';
+    if (all_digits) {
+        if (secs > B_MAX_RETRY_AFTER_SECS) {
+            secs = B_MAX_RETRY_AFTER_SECS;
+        }
+        return secs * 1000ULL;
     }
-    return secs * 1000ULL;
+    int64_t target_secs = 0;
+    if (!parse_http_date_unix_secs_a(ascii, n, &target_secs)) {
+        return 0;
+    }
+    int64_t target_ms = target_secs * 1000LL;
+    int64_t now_ms = win_now_unix_ms();
+    if (target_ms <= now_ms) {
+        return 0;
+    }
+    uint64_t diff_ms = (uint64_t)(target_ms - now_ms);
+    uint64_t max_ms = B_MAX_RETRY_AFTER_SECS * 1000ULL;
+    return (diff_ms > max_ms) ? max_ms : diff_ms;
+}
+
+static wchar_t win_ascii_lower(wchar_t c) {
+    if (c >= L'A' && c <= L'Z') {
+        return (wchar_t)(c + 32);
+    }
+    return c;
+}
+
+static int win_eq_ci_n(const wchar_t *a, size_t len, const wchar_t *lit) {
+    size_t l = wcslen(lit);
+    if (len != l) {
+        return 0;
+    }
+    for (size_t i = 0; i < l; i++) {
+        if (win_ascii_lower(a[i]) != win_ascii_lower(lit[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int win_ends_with_ci_n(const wchar_t *a, size_t len, const wchar_t *suffix) {
+    size_t sl = wcslen(suffix);
+    if (len < sl) {
+        return 0;
+    }
+    return win_eq_ci_n(a + (len - sl), sl, suffix);
+}
+
+static int win_parse_ipv4_u32(const wchar_t *s, size_t len, uint32_t *out_ip) {
+    uint32_t acc = 0;
+    size_t pos = 0;
+    for (int part = 0; part < 4; part++) {
+        if (pos >= len) {
+            return 0;
+        }
+        unsigned int val = 0;
+        size_t digits = 0;
+        while (pos < len && s[pos] >= L'0' && s[pos] <= L'9') {
+            if (digits >= 3) {
+                return 0;
+            }
+            val = val * 10u + (unsigned int)(s[pos] - L'0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0 || val > 255u) {
+            return 0;
+        }
+        acc = (acc << 8) | (uint32_t)val;
+        if (part < 3) {
+            if (pos >= len || s[pos] != L'.') {
+                return 0;
+            }
+            pos++;
+        }
+    }
+    if (pos != len) {
+        return 0;
+    }
+    *out_ip = acc;
+    return 1;
+}
+
+static int win_is_ipv6_loopback(const wchar_t *s, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    uint16_t groups[8];
+    memset(groups, 0, sizeof(groups));
+    uint16_t right_groups[8];
+    int left_count = 0;
+    int right_count = 0;
+    int saw_double = 0;
+    size_t i = 0;
+
+    if (len >= 2 && s[0] == L':' && s[1] == L':') {
+        saw_double = 1;
+        i = 2;
+        if (i == len) {
+            return 0;
+        }
+    } else if (s[0] == L':') {
+        return 0;
+    }
+
+    while (i < len) {
+        if (s[i] == L':') {
+            if (saw_double) {
+                return 0;
+            }
+            saw_double = 1;
+            i++;
+            if (i == len) {
+                break;
+            }
+            continue;
+        }
+        unsigned int val = 0;
+        size_t digits = 0;
+        while (i < len) {
+            wchar_t c = s[i];
+            unsigned int d;
+            if (c >= L'0' && c <= L'9') {
+                d = (unsigned int)(c - L'0');
+            } else if (c >= L'a' && c <= L'f') {
+                d = (unsigned int)(c - L'a' + 10);
+            } else if (c >= L'A' && c <= L'F') {
+                d = (unsigned int)(c - L'A' + 10);
+            } else {
+                break;
+            }
+            if (digits >= 4) {
+                return 0;
+            }
+            val = (val << 4) | d;
+            digits++;
+            i++;
+        }
+        if (digits == 0) {
+            return 0;
+        }
+        if (!saw_double) {
+            if (left_count >= 8) {
+                return 0;
+            }
+            groups[left_count++] = (uint16_t)val;
+        } else {
+            if (right_count >= 8) {
+                return 0;
+            }
+            right_groups[right_count++] = (uint16_t)val;
+        }
+        if (i < len) {
+            if (s[i] != L':') {
+                return 0;
+            }
+            i++;
+            if (i == len) {
+                return 0;
+            }
+        }
+    }
+
+    if (saw_double) {
+        if (left_count + right_count >= 8) {
+            return 0;
+        }
+        int pad = 8 - left_count - right_count;
+        for (int k = 0; k < right_count; k++) {
+            groups[left_count + pad + k] = right_groups[k];
+        }
+    } else if (left_count != 8) {
+        return 0;
+    }
+
+    for (int k = 0; k < 7; k++) {
+        if (groups[k] != 0) {
+            return 0;
+        }
+    }
+    return groups[7] == 1;
+}
+
+static int win_is_loopback_host(const wchar_t *host) {
+    if (!host) {
+        return 0;
+    }
+    size_t len = wcslen(host);
+    if (len == 0) {
+        return 0;
+    }
+    if (len >= 2 && host[0] == L'[' && host[len - 1] == L']') {
+        host++;
+        len -= 2;
+    }
+    if (win_is_ipv6_loopback(host, len)) {
+        return 1;
+    }
+    if (win_eq_ci_n(host, len, L"localhost") ||
+        win_eq_ci_n(host, len, L"localhost.") ||
+        win_ends_with_ci_n(host, len, L".localhost") ||
+        win_ends_with_ci_n(host, len, L".localhost.")) {
+        return 1;
+    }
+    uint32_t ip4 = 0;
+    if (win_parse_ipv4_u32(host, len, &ip4)) {
+        return (ip4 >> 24) == 127u;
+    }
+    return 0;
+}
+
+static wchar_t *win_get_env_wide(const wchar_t *name) {
+    DWORD need = GetEnvironmentVariableW(name, NULL, 0);
+    if (need == 0 || need > 32768u) {
+        return NULL;
+    }
+    wchar_t *buf = (wchar_t *)calloc((size_t)need + 1u, sizeof(wchar_t));
+    if (!buf) {
+        return NULL;
+    }
+    DWORD got = GetEnvironmentVariableW(name, buf, need);
+    if (got == 0 || got >= need) {
+        secure_zero(buf, ((size_t)need + 1u) * sizeof(wchar_t));
+        free(buf);
+        return NULL;
+    }
+    buf[got] = L'\0';
+    return buf;
+}
+
+static int win_parse_port_w(const wchar_t *s, size_t len, unsigned int *out_port) {
+    if (len == 0 || len > 5) {
+        return 0;
+    }
+    unsigned int port = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < L'0' || s[i] > L'9') {
+            return 0;
+        }
+        port = port * 10u + (unsigned int)(s[i] - L'0');
+    }
+    if (port == 0 || port > 65535u) {
+        return 0;
+    }
+    *out_port = port;
+    return 1;
+}
+
+static int win_no_proxy_entry_matches(const wchar_t *entry, size_t elen,
+                                      const wchar_t *host, size_t hlen,
+                                      INTERNET_PORT port) {
+    while (elen > 0 && (*entry == L' ' || *entry == L'\t')) {
+        entry++;
+        elen--;
+    }
+    while (elen > 0 && (entry[elen - 1] == L' ' || entry[elen - 1] == L'\t')) {
+        elen--;
+    }
+    if (elen == 0) {
+        return 0;
+    }
+    if (elen == 1 && entry[0] == L'*') {
+        return 1;
+    }
+
+    // IPv4 CIDR（如 10.0.0.0/8）
+    const wchar_t *slash = wmemchr(entry, L'/', elen);
+    if (slash) {
+        uint32_t target_ip = 0, net_ip = 0;
+        size_t net_len = (size_t)(slash - entry);
+        size_t bits_len = elen - net_len - 1u;
+        if (!win_parse_ipv4_u32(host, hlen, &target_ip) ||
+            !win_parse_ipv4_u32(entry, net_len, &net_ip) ||
+            bits_len == 0 || bits_len > 2) {
+            return 0;
+        }
+        unsigned int bits = 0;
+        for (size_t k = 0; k < bits_len; k++) {
+            wchar_t c = slash[1u + k];
+            if (c < L'0' || c > L'9') {
+                return 0;
+            }
+            bits = bits * 10u + (unsigned int)(c - L'0');
+        }
+        if (bits > 32u) {
+            return 0;
+        }
+        if (bits == 0u) {
+            return 1;
+        }
+        uint32_t shift = 32u - bits;
+        return (target_ip >> shift) == (net_ip >> shift);
+    }
+
+    const wchar_t *pat = entry;
+    size_t plen = elen;
+    if (plen >= 2 && pat[0] == L'[') {
+        const wchar_t *close = wmemchr(pat, L']', plen);
+        if (close) {
+            size_t close_idx = (size_t)(close - pat);
+            if (close_idx + 1u < plen && pat[close_idx + 1u] == L':') {
+                unsigned int want_port = 0;
+                if (!win_parse_port_w(pat + close_idx + 2u, plen - close_idx - 2u, &want_port) ||
+                    want_port != (unsigned int)port) {
+                    return 0;
+                }
+            }
+            pat = pat + 1u;
+            plen = close_idx - 1u;
+        }
+    } else {
+        const wchar_t *colon = wmemchr(pat, L':', plen);
+        if (colon) {
+            size_t cidx = (size_t)(colon - pat);
+            if (!wmemchr(colon + 1u, L':', plen - cidx - 1u)) {
+                unsigned int want_port = 0;
+                if (!win_parse_port_w(colon + 1u, plen - cidx - 1u, &want_port) ||
+                    want_port != (unsigned int)port) {
+                    return 0;
+                }
+                plen = cidx;
+            }
+        }
+    }
+
+    if (plen >= 2 && pat[0] == L'*' && pat[1] == L'.') {
+        pat++;
+        plen--;
+    }
+    if (plen == 0) {
+        return 0;
+    }
+
+    if (pat[0] == L'.') {
+        if (hlen < plen) {
+            return 0;
+        }
+        for (size_t k = 0; k < plen; k++) {
+            if (win_ascii_lower(host[hlen - plen + k]) != win_ascii_lower(pat[k])) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    if (hlen == plen) {
+        for (size_t k = 0; k < plen; k++) {
+            if (win_ascii_lower(host[k]) != win_ascii_lower(pat[k])) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if (hlen > plen && host[hlen - plen - 1u] == L'.') {
+        for (size_t k = 0; k < plen; k++) {
+            if (win_ascii_lower(host[hlen - plen + k]) != win_ascii_lower(pat[k])) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int win_no_proxy_matches(const wchar_t *host, INTERNET_PORT port, const wchar_t *no_proxy) {
+    if (!host || !no_proxy) {
+        return 0;
+    }
+    size_t hlen = wcslen(host);
+    if (hlen >= 2 && host[0] == L'[' && host[hlen - 1] == L']') {
+        host++;
+        hlen -= 2;
+    }
+    const wchar_t *p = no_proxy;
+    while (*p != L'\0') {
+        const wchar_t *comma = wcschr(p, L',');
+        size_t elen = comma ? (size_t)(comma - p) : wcslen(p);
+        if (win_no_proxy_entry_matches(p, elen, host, hlen, port)) {
+            return 1;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int use_proxy;
+    wchar_t *proxy_server; // host:port 形式，供 WinHttpOpen
+    wchar_t *proxy_user;   // 可选代理用户名，用后需 secure_zero
+    wchar_t *proxy_pass;   // 可选代理密码，用后需 secure_zero
+} WinProxyConfig;
+
+static void free_win_proxy_config(WinProxyConfig *pc) {
+    if (!pc) {
+        return;
+    }
+    if (pc->proxy_server) {
+        secure_zero(pc->proxy_server, (wcslen(pc->proxy_server) + 1u) * sizeof(wchar_t));
+        free(pc->proxy_server);
+        pc->proxy_server = NULL;
+    }
+    if (pc->proxy_user) {
+        secure_zero(pc->proxy_user, (wcslen(pc->proxy_user) + 1u) * sizeof(wchar_t));
+        free(pc->proxy_user);
+        pc->proxy_user = NULL;
+    }
+    if (pc->proxy_pass) {
+        secure_zero(pc->proxy_pass, (wcslen(pc->proxy_pass) + 1u) * sizeof(wchar_t));
+        free(pc->proxy_pass);
+        pc->proxy_pass = NULL;
+    }
+    pc->use_proxy = 0;
+}
+
+// 从 HTTPS_PROXY / ALL_PROXY / NO_PROXY 解析 WinHTTP 代理配置：
+// - 回环目标（localhost / 127.0.0.0/8 / ::1）及命中 NO_PROXY 恒直连；
+// - 仅支持 http:// 或无 scheme 的 host[:port] 代理（WinHTTP NAMED_PROXY 通过 HTTP CONNECT 隧道承载 HTTPS）；
+// - 不支持的 scheme（如 socks5://、https://）显式报错且不回显代理凭据。
+static int resolve_winhttp_proxy(const wchar_t *target_host,
+                                 INTERNET_PORT target_port,
+                                 uint8_t allow_http,
+                                 WinProxyConfig *out_cfg,
+                                 uint8_t *err_out, size_t err_cap,
+                                 uint64_t *err_len_out) {
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    if (allow_http || win_is_loopback_host(target_host)) {
+        return B_ERR_OK;
+    }
+
+    wchar_t *no_proxy = win_get_env_wide(L"NO_PROXY");
+    if (no_proxy) {
+        int bypassed = win_no_proxy_matches(target_host, target_port, no_proxy);
+        secure_zero(no_proxy, (wcslen(no_proxy) + 1u) * sizeof(wchar_t));
+        free(no_proxy);
+        if (bypassed) {
+            return B_ERR_OK;
+        }
+    }
+
+    wchar_t *raw = win_get_env_wide(L"HTTPS_PROXY");
+    if (!raw) {
+        raw = win_get_env_wide(L"ALL_PROXY");
+    }
+    if (!raw) {
+        return B_ERR_OK;
+    }
+    size_t raw_cap = wcslen(raw) + 1u;
+    size_t start = 0;
+    size_t end = raw_cap - 1u;
+    while (start < end && (raw[start] == L' ' || raw[start] == L'\t')) {
+        start++;
+    }
+    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' ||
+                           raw[end - 1] == L'\r' || raw[end - 1] == L'\n')) {
+        end--;
+    }
+    if (start == end) {
+        secure_zero(raw, raw_cap * sizeof(wchar_t));
+        free(raw);
+        return B_ERR_OK;
+    }
+
+    const wchar_t *trimmed = raw + start;
+    size_t tlen = end - start;
+    for (size_t k = 0; k < tlen; k++) {
+        if (trimmed[k] <= 32 || trimmed[k] == 127) {
+            secure_zero(raw, raw_cap * sizeof(wchar_t));
+            free(raw);
+            copy_err(err_out, err_cap, err_len_out, "invalid proxy URL");
+            return B_ERR_NETWORK;
+        }
+    }
+
+    const wchar_t *scheme_sep = wcsstr(trimmed, L"://");
+    int has_scheme = (scheme_sep != NULL && (size_t)(scheme_sep - trimmed) < tlen);
+    if (has_scheme) {
+        size_t slen = (size_t)(scheme_sep - trimmed);
+        if (!win_eq_ci_n(trimmed, slen, L"http")) {
+            secure_zero(raw, raw_cap * sizeof(wchar_t));
+            free(raw);
+            copy_err(err_out, err_cap, err_len_out,
+                     "WinHTTP only supports http:// proxy (unsupported proxy scheme)");
+            return B_ERR_NETWORK;
+        }
+    }
+
+    size_t norm_len = has_scheme ? tlen : (7u + tlen);
+    wchar_t *norm_url = (wchar_t *)calloc(norm_len + 1u, sizeof(wchar_t));
+    if (!norm_url) {
+        secure_zero(raw, raw_cap * sizeof(wchar_t));
+        free(raw);
+        copy_err(err_out, err_cap, err_len_out, "out of memory");
+        return B_ERR_INTERNAL;
+    }
+    if (has_scheme) {
+        memcpy(norm_url, trimmed, tlen * sizeof(wchar_t));
+    } else {
+        memcpy(norm_url, L"http://", 7u * sizeof(wchar_t));
+        memcpy(norm_url + 7u, trimmed, tlen * sizeof(wchar_t));
+    }
+    norm_url[norm_len] = L'\0';
+    secure_zero(raw, raw_cap * sizeof(wchar_t));
+    free(raw);
+
+    size_t comp_cap = norm_len + 1u;
+    wchar_t *phost = (wchar_t *)calloc(comp_cap, sizeof(wchar_t));
+    wchar_t *puser = (wchar_t *)calloc(comp_cap, sizeof(wchar_t));
+    wchar_t *ppass = (wchar_t *)calloc(comp_cap, sizeof(wchar_t));
+    if (!phost || !puser || !ppass) {
+        secure_zero(norm_url, (norm_len + 1u) * sizeof(wchar_t));
+        free(norm_url);
+        free(phost);
+        free(puser);
+        free(ppass);
+        copy_err(err_out, err_cap, err_len_out, "out of memory");
+        return B_ERR_INTERNAL;
+    }
+
+    URL_COMPONENTSW puc;
+    memset(&puc, 0, sizeof(puc));
+    puc.dwStructSize = sizeof(puc);
+    puc.lpszHostName = phost;
+    puc.dwHostNameLength = (DWORD)comp_cap;
+    puc.lpszUserName = puser;
+    puc.dwUserNameLength = (DWORD)comp_cap;
+    puc.lpszPassword = ppass;
+    puc.dwPasswordLength = (DWORD)comp_cap;
+
+    BOOL ok = WinHttpCrackUrl(norm_url, (DWORD)norm_len, 0, &puc);
+    secure_zero(norm_url, (norm_len + 1u) * sizeof(wchar_t));
+    free(norm_url);
+
+    if (!ok || puc.dwHostNameLength == 0 || puc.nScheme != INTERNET_SCHEME_HTTP) {
+        secure_zero(phost, comp_cap * sizeof(wchar_t));
+        secure_zero(puser, comp_cap * sizeof(wchar_t));
+        secure_zero(ppass, comp_cap * sizeof(wchar_t));
+        free(phost);
+        free(puser);
+        free(ppass);
+        copy_err(err_out, err_cap, err_len_out, "invalid proxy URL");
+        return B_ERR_NETWORK;
+    }
+
+    INTERNET_PORT pport = (puc.nPort != 0) ? puc.nPort : INTERNET_DEFAULT_HTTP_PORT;
+    int need_brackets = (wcschr(phost, L':') != NULL && phost[0] != L'[');
+    size_t srv_cap = wcslen(phost) + 16u;
+    wchar_t *srv = (wchar_t *)calloc(srv_cap, sizeof(wchar_t));
+    if (!srv) {
+        secure_zero(phost, comp_cap * sizeof(wchar_t));
+        secure_zero(puser, comp_cap * sizeof(wchar_t));
+        secure_zero(ppass, comp_cap * sizeof(wchar_t));
+        free(phost);
+        free(puser);
+        free(ppass);
+        copy_err(err_out, err_cap, err_len_out, "out of memory");
+        return B_ERR_INTERNAL;
+    }
+    if (need_brackets) {
+        _snwprintf(srv, srv_cap - 1u, L"[%ls]:%u", phost, (unsigned int)pport);
+    } else {
+        _snwprintf(srv, srv_cap - 1u, L"%ls:%u", phost, (unsigned int)pport);
+    }
+    secure_zero(phost, comp_cap * sizeof(wchar_t));
+    free(phost);
+
+    out_cfg->use_proxy = 1;
+    out_cfg->proxy_server = srv;
+    if (puc.dwUserNameLength > 0) {
+        out_cfg->proxy_user = puser;
+        out_cfg->proxy_pass = ppass;
+    } else {
+        secure_zero(puser, comp_cap * sizeof(wchar_t));
+        secure_zero(ppass, comp_cap * sizeof(wchar_t));
+        free(puser);
+        free(ppass);
+    }
+    return B_ERR_OK;
 }
 
 static void free_stream(BrainWinHttpStream *s) {
@@ -490,15 +1253,36 @@ static int32_t open_winhttp_internal(int is_post,
     }
     s->deadline_ms = deadline_ms;
 
-    // 显式关闭代理（WINHTTP_ACCESS_TYPE_NO_PROXY），与 curl_shim.c 行为保持一致。
-    s->hSession = WinHttpOpen(wua,
-                              WINHTTP_ACCESS_TYPE_NO_PROXY,
-                              WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS,
-                              0);
+    // 环境代理策略：本机回环与命中 NO_PROXY 恒直连；非回环 HTTPS 按 HTTPS_PROXY/ALL_PROXY 走 NAMED_PROXY（HTTP CONNECT 隧道）。
+    WinProxyConfig proxy_cfg;
+    int prc = resolve_winhttp_proxy(host_buf, uc.nPort, allow_http, &proxy_cfg,
+                                    err_out, err_cap, err_len_out);
+    if (prc != B_ERR_OK) {
+        free(wua);
+        secure_zero(full_path, full_path_cap * sizeof(wchar_t));
+        free(full_path);
+        free(host_buf);
+        free_stream(s);
+        return prc;
+    }
+
+    if (proxy_cfg.use_proxy) {
+        s->hSession = WinHttpOpen(wua,
+                                  WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                  proxy_cfg.proxy_server,
+                                  L"localhost;127.0.0.1;[::1]",
+                                  0);
+    } else {
+        s->hSession = WinHttpOpen(wua,
+                                  WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                  WINHTTP_NO_PROXY_NAME,
+                                  WINHTTP_NO_PROXY_BYPASS,
+                                  0);
+    }
     free(wua);
     if (!s->hSession) {
         DWORD gle = GetLastError();
+        free_win_proxy_config(&proxy_cfg);
         secure_zero(full_path, full_path_cap * sizeof(wchar_t));
         free(full_path);
         free(host_buf);
@@ -514,6 +1298,7 @@ static int32_t open_winhttp_internal(int is_post,
     free(host_buf);
     if (!s->hConnect) {
         DWORD gle = GetLastError();
+        free_win_proxy_config(&proxy_cfg);
         secure_zero(full_path, full_path_cap * sizeof(wchar_t));
         free(full_path);
         free_stream(s);
@@ -532,9 +1317,24 @@ static int32_t open_winhttp_internal(int is_post,
     free(full_path);
     if (!s->hRequest) {
         DWORD gle = GetLastError();
+        free_win_proxy_config(&proxy_cfg);
         free_stream(s);
         return classify_winhttp_error(gle, deadline_ms, err_out, err_cap, err_len_out, "open_request");
     }
+
+    if (proxy_cfg.use_proxy && proxy_cfg.proxy_user && proxy_cfg.proxy_user[0] != L'\0') {
+#ifdef WINHTTP_OPTION_PROXY_USERNAME
+        WinHttpSetOption(s->hRequest, WINHTTP_OPTION_PROXY_USERNAME,
+                         proxy_cfg.proxy_user, (DWORD)wcslen(proxy_cfg.proxy_user));
+#endif
+#ifdef WINHTTP_OPTION_PROXY_PASSWORD
+        if (proxy_cfg.proxy_pass) {
+            WinHttpSetOption(s->hRequest, WINHTTP_OPTION_PROXY_PASSWORD,
+                             proxy_cfg.proxy_pass, (DWORD)wcslen(proxy_cfg.proxy_pass));
+        }
+#endif
+    }
+    free_win_proxy_config(&proxy_cfg);
 
     // 严格安全基线：
     // 1. 不设置任何 SECURITY_FLAG_IGNORE_*，保持 WinHTTP 默认证书链与域名校验；
@@ -612,7 +1412,7 @@ static int32_t open_winhttp_internal(int is_post,
         return classify_winhttp_error(gle, deadline_ms, err_out, err_cap, err_len_out, "query_status");
     }
 
-    wchar_t ra_buf[64];
+    wchar_t ra_buf[128];
     DWORD ra_bytes = sizeof(ra_buf);
     if (WinHttpQueryHeaders(s->hRequest,
                             WINHTTP_QUERY_RETRY_AFTER,
@@ -621,8 +1421,8 @@ static int32_t open_winhttp_internal(int is_post,
                             &ra_bytes,
                             WINHTTP_NO_HEADER_INDEX)) {
         size_t ra_chars = ra_bytes / sizeof(wchar_t);
-        if (ra_chars > 64u) {
-            ra_chars = 64u;
+        if (ra_chars > 128u) {
+            ra_chars = 128u;
         }
         *out_retry_after_ms = parse_retry_after_wide_ms(ra_buf, ra_chars);
     }

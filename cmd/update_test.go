@@ -374,7 +374,7 @@ func TestInstallShSHA256FailClosedAndOldLayout(t *testing.T) {
 	sum := sha256.Sum256(rawTar)
 	goodHash := hex.EncodeToString(sum[:])
 
-	// fake curl：支持 -o / -H / -w 参数，模拟 API JSON、403 限流后的 302 Location 重定向及归档下载
+	// fake curl：支持 -o / -K - / -w 参数，模拟 API JSON、403 限流后的 302 Location 重定向及归档下载
 	sumsFile := filepath.Join(srvDir, "SHA256SUMS")
 	authLog := filepath.Join(srvDir, "auth.log")
 	fakeCurl := fmt.Sprintf(`#!/bin/bash
@@ -386,7 +386,8 @@ auth=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    -H) auth="$2"; shift 2 ;;
+    -K) [ "$2" = - ]; auth="$(cat)"; shift 2 ;;
+    -H) exit 31 ;; # 不允许令牌进入 argv
     -w) fmt="$2"; shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
@@ -423,6 +424,7 @@ esac
 		cmd.Env = append(os.Environ(),
 			"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 			"BRAIN_GLOBAL_BIN="+globalDir,
+			"BRAIN_VERSION=", "BRAIN_RELEASE_BASE=", "GITHUB_TOKEN=", "GH_TOKEN=",
 		)
 		cmd.Env = append(cmd.Env, extraEnv...)
 		out, err := cmd.CombinedOutput()

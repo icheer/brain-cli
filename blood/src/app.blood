@@ -13,55 +13,69 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
     std.tasks.Tasks,
     ChatTransport,
 } {
+    let zh = cli_chinese()
     if opts.stream && opts.json_out {
-        return fail_early(opts.json_out, EXIT_USAGE, "--stream and --json are mutually exclusive")
+        return fail_early(
+            opts.json_out,
+            EXIT_USAGE,
+            cli_t(zh, "--stream 与 --json 互斥", "--stream and --json are mutually exclusive"),
+        )
     }
     if opts.dry_run && opts.stream {
-        return fail_early(opts.json_out, EXIT_USAGE, "--dry-run and --stream are mutually exclusive")
+        return fail_early(
+            opts.json_out,
+            EXIT_USAGE,
+            cli_t(zh, "--dry-run 与 --stream 互斥", "--dry-run and --stream are mutually exclusive"),
+        )
     }
     if opts.dry_run && opts.json_out {
         return fail_early(
             opts.json_out,
             EXIT_USAGE,
-            "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            cli_t(
+                zh,
+                "--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
+                "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            ),
         )
     }
 
     let extras: ParsedExtras = try {
-        parse_extra_flags(opts.extra_body.view_of(), opts.extra_headers.view_of())?
+        parse_extra_flags_lang(opts.extra_body.view_of(), opts.extra_headers.view_of(), zh)?
     } catch {
         ExtraError { message } => {
             return fail_early(opts.json_out, EXIT_USAGE, message)
         },
     }
-    apply_fast_lane_precedence(mut extras.body, opts.reasoning_effort, opts.max_output_tokens)
+    apply_fast_lane_precedence_lang(mut extras.body, opts.reasoning_effort, opts.max_output_tokens, zh)
 
     // 加载 config.yaml + 环境变量覆盖（配置损坏或不可读按 exit 7 报告，对齐 Go 版）。
     let loaded: LoadedConfig = try {
         load_config()?
     } catch {
         ConfigLoadError { message } => {
+            let msg = if zh { "$message（brain config edit 可修复）" } else { "$message (fix with: brain config edit)" }
             return fail_full(
                 opts.json_out,
                 "",
                 0u64,
-                make_code_error(EXIT_CONFIG_MISSING, "$message (fix config.yaml)"),
+                make_code_error(EXIT_CONFIG_MISSING, msg),
             )
         },
     }
     for w in loaded.warnings {
-        std.sys.Stdio.eprintln("brain: warning: $w")
+        std.sys.Stdio.eprintln(if zh { "brain: 警告: $w" } else { "brain: warning: $w" })
     }
     let cfg = loaded.cfg
 
     // 数值型 flag 范围校验（越界 exit 1，--json 同样输出完整单对象）。
-    if check_int_range("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS) is .Some(msg) {
+    if check_int_range_lang("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS, zh) is .Some(msg) {
         return fail_full(opts.json_out, "", 0u64, make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT) is .Some(msg) {
+    if check_int_range_lang("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT, zh) is .Some(msg) {
         return fail_full(opts.json_out, "", 0u64, make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS) is .Some(msg) {
+    if check_int_range_lang("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS, zh) is .Some(msg) {
         return fail_full(opts.json_out, "", 0u64, make_code_error(EXIT_USAGE, msg))
     }
     if opts.timeout > 0i64 {
@@ -85,7 +99,11 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
                 0u64,
                 make_code_error(
                     EXIT_CONFIG_MISSING,
-                    "missing base_url; set base_url in config.yaml or BRAIN_BASE_URL",
+                    cli_t(
+                        zh,
+                        "缺少 base_url，修复：brain config set base_url <https://your-gateway/v1>",
+                        "missing base_url; fix: brain config set base_url <https://your-gateway/v1>",
+                    ),
                 ),
             )
         },
@@ -99,7 +117,14 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
             opts.json_out,
             "",
             0u64,
-            make_code_error(EXIT_CONFIG_MISSING, "missing api_key; set api_key in config.yaml or BRAIN_API_KEY"),
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                cli_t(
+                    zh,
+                    "缺少 api_key，修复：brain config set api_key <sk-...>（或设 BRAIN_API_KEY 环境变量）",
+                    "missing api_key; fix: brain config set api_key <sk-...> (or set BRAIN_API_KEY)",
+                ),
+            ),
         )
     }
 
@@ -109,7 +134,14 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
             opts.json_out,
             "",
             0u64,
-            make_code_error(EXIT_CONFIG_MISSING, "no model specified; pass -m <model> or set default_model"),
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                cli_t(
+                    zh,
+                    "未指定模型，修复：-m <别名或模型ID> 或 brain config set default_model <别名>",
+                    "no model specified; fix: -m <alias-or-model-id> or brain config set default_model <alias>",
+                ),
+            ),
         )
     }
 
@@ -122,17 +154,18 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
     }
 
     let assembled: AssembledInput = try {
-        assemble_messages(
+        assemble_messages_lang(
             opts.prompts.view_of(),
             opts.files.view_of(),
             opts.images.view_of(),
             opts.system.view_of(),
             max_input.to_u64(),
             true,
+            zh,
         )?
     } catch {
         TooLargeError { size, limit, capped } => {
-            let msg = too_large_message(TooLargeError { size, limit, capped })
+            let msg = too_large_message_lang(TooLargeError { size, limit, capped }, zh)
             return fail_full(opts.json_out, requested, 0u64, make_code_error(EXIT_INPUT_TOO_LARGE, msg))
         },
         InputError { message } => {
@@ -142,7 +175,7 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
 
     // --dry-run 零网络请求，输出展开后的完整别名链、extras 与脱敏 messages。
     if opts.dry_run {
-        let redacted = redact_messages(assembled.messages.view_of())
+        let redacted = redact_messages_lang(assembled.messages.view_of(), zh)
         let out = encode_ask_dry_run(
             requested,
             chain.view_of(),
@@ -157,7 +190,7 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
         )
         out.push("\n")
         if !write_stdout_checked(out) {
-            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            std.sys.Stdio.eprintln(cli_t(zh, "brain: dry-run 输出写入 stdout 失败", "brain: failed writing dry-run output to stdout"))
             return EXIT_USAGE
         }
         return EXIT_OK
@@ -192,6 +225,7 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
         quiet: opts.quiet,
         suppress_stderr: opts.quiet,
         allow_incomplete: !cfg.require_finish_reason,
+        zh,
     }
 
     let hb_flag = std.sync.WaitFlag.new()
@@ -258,7 +292,7 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
         },
         EngineOutcome.Err { err, attempted } => {
             let info = if poll_interrupt(watcher, mut interrupted) {
-                make_code_error(EXIT_INTERRUPT, "interrupted")
+                make_code_error(EXIT_INTERRUPT, cli_t(zh, "被中断", "interrupted"))
             } else {
                 transport_error_to_info(err, move attempted)
             }
@@ -280,12 +314,21 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
         },
         EngineOutcome.Ok { result, used_model, attempted: _ } => {
             if result.content.len() == 0u64 {
-                let note = if result.thinking.len() > 0u64 {
-                    "; got ~${human_count(result.thinking.len())} chars of reasoning (readable as thinking via --json)"
+                if zh {
+                    let note = if result.thinking.len() > 0u64 {
+                        "，收到思维链 ~${human_count(result.thinking.len())} 字符（--json 可读取 thinking）"
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("brain: 警告: 模型返回空内容（finish_reason=${result.finish_reason}$note）")
                 } else {
-                    ""
+                    let note = if result.thinking.len() > 0u64 {
+                        "; got ~${human_count(result.thinking.len())} chars of reasoning (readable as thinking via --json)"
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("brain: warning: model returned empty content (finish_reason=${result.finish_reason}$note)")
                 }
-                std.sys.Stdio.eprintln("brain: warning: model returned empty content (finish_reason=${result.finish_reason}$note)")
             }
             let write_ok: bool = true
             if opts.stream {
@@ -310,24 +353,41 @@ priv fn run_ask(opts: AskOpts) -> u8 needs {
             } else {
                 if opts.show_thinking && result.thinking.len() > 0u64 {
                     let chars_str = human_count(result.thinking.len())
-                    std.sys.Stdio.eprintln("brain: -- reasoning (~$chars_str chars) --\n${result.thinking}")
+                    if zh {
+                        std.sys.Stdio.eprintln("brain: —— 思维链（~$chars_str 字符）——\n${result.thinking}")
+                    } else {
+                        std.sys.Stdio.eprintln("brain: -- reasoning (~$chars_str chars) --\n${result.thinking}")
+                    }
                 }
                 if result.content.len() > 0u64 {
                     write_ok = write_stdout_checked(ensure_single_newline(result.content))
                 }
             }
             if !write_ok {
-                std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+                std.sys.Stdio.eprintln(cli_t(
+                    zh,
+                    "brain: 结果已生成但写入 stdout 失败，输出不完整",
+                    "brain: result was produced but writing it to stdout failed; output is incomplete",
+                ))
                 return EXIT_USAGE
             }
             if !opts.quiet {
-                let failover_note = if chain.len() > 0u64 && used_model != chain[0u64] {
-                    " (failed over)"
-                } else {
-                    ""
-                }
                 let secs = format_secs_tenths(latency_ms)
-                std.sys.Stdio.eprintln("brain: ${secs}s | model $used_model$failover_note")
+                if zh {
+                    let failover_note = if chain.len() > 0u64 && used_model != chain[0u64] {
+                        "（已故障转移）"
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("brain: ${secs}s | 模型 $used_model$failover_note")
+                } else {
+                    let failover_note = if chain.len() > 0u64 && used_model != chain[0u64] {
+                        " (failed over)"
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("brain: ${secs}s | model $used_model$failover_note")
+                }
             }
             EXIT_OK
         },
@@ -346,16 +406,20 @@ pub fn run_cli(args: [str]) -> u8 needs {
 } {
     match parse_cli(args) {
         CliAction.ShowRootHelp => {
-            if write_stdout_checked(root_help_text()) { EXIT_OK } else { EXIT_USAGE }
+            let txt = cli_help("", cli_chinese()) ?? root_help_text()
+            if write_stdout_checked(txt) { EXIT_OK } else { EXIT_USAGE }
         },
         CliAction.ShowAskHelp => {
-            if write_stdout_checked(ask_help_text()) { EXIT_OK } else { EXIT_USAGE }
+            let txt = cli_help("ask", cli_chinese()) ?? ask_help_text()
+            if write_stdout_checked(txt) { EXIT_OK } else { EXIT_USAGE }
         },
         CliAction.ShowCompareHelp => {
-            if write_stdout_checked(compare_help_text()) { EXIT_OK } else { EXIT_USAGE }
+            let txt = cli_help("compare", cli_chinese()) ?? compare_help_text()
+            if write_stdout_checked(txt) { EXIT_OK } else { EXIT_USAGE }
         },
         CliAction.ShowCouncilHelp => {
-            if write_stdout_checked(council_help_text()) { EXIT_OK } else { EXIT_USAGE }
+            let txt = cli_help("council", cli_chinese()) ?? council_help_text()
+            if write_stdout_checked(txt) { EXIT_OK } else { EXIT_USAGE }
         },
         CliAction.ParseError { message } => {
             std.sys.Stdio.eprintln("brain: $message")

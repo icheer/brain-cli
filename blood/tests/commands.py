@@ -180,6 +180,14 @@ draw:
         self.paired("ask", "prompt", "--dry-run", stdin="pipe text\n")
         self.assertFalse(self.s.calls)
 
+    def test_cobra(self):
+        for args in [("--json=false",), ("-qmvendor/test",), ("-s", "--help"), ("-s", "-h")]:
+            self.paired("ask", *args, "--dry-run", "hello")
+        self.paired("ask", "--dry-run", "--", "--help")
+        self.paired("draw", "-qmillustrator", "--json=false", "--dry-run", "sunset")
+        self.paired("decide", "-qmdecider", "--noul", "x=y", "--dry-run", "test")
+        self.assertFalse(self.s.calls)
+
     def test_extra_wire(self):
         self.paired("ask", "-q", "-e", "high", "--max-output-tokens", "91", "-f", "data.txt",
                     "--extra-headers", '{"X-Test":"ok"}', "--extra-body", '{"max_tokens":2,"temperature":0.2}',

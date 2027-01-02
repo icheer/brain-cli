@@ -43,46 +43,52 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
     std.tasks.Tasks,
     ChatTransport,
 } {
+    let zh = cli_chinese()
     if opts.dry_run && opts.json_out {
         return fail_early(
             opts.json_out,
             EXIT_USAGE,
-            "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            cli_t(
+                zh,
+                "--dry-run 与 --json 互斥（--dry-run 自身输出单行 JSON）",
+                "--dry-run and --json are mutually exclusive (--dry-run itself prints single-line JSON)",
+            ),
         )
     }
 
     let extras: ParsedExtras = try {
-        parse_extra_flags(opts.extra_body.view_of(), opts.extra_headers.view_of())?
+        parse_extra_flags_lang(opts.extra_body.view_of(), opts.extra_headers.view_of(), zh)?
     } catch {
         ExtraError { message } => {
             return fail_early(opts.json_out, EXIT_USAGE, message)
         },
     }
-    apply_fast_lane_precedence(mut extras.body, opts.reasoning_effort, opts.max_output_tokens)
+    apply_fast_lane_precedence_lang(mut extras.body, opts.reasoning_effort, opts.max_output_tokens, zh)
 
     let loaded: LoadedConfig = try {
         load_config()?
     } catch {
         ConfigLoadError { message } => {
+            let msg = if zh { "$message（brain config edit 可修复）" } else { "$message (fix with: brain config edit)" }
             return fail_compare_full(
                 opts.json_out,
                 [],
-                make_code_error(EXIT_CONFIG_MISSING, "$message (fix config.yaml)"),
+                make_code_error(EXIT_CONFIG_MISSING, msg),
             )
         },
     }
     for w in loaded.warnings {
-        std.sys.Stdio.eprintln("brain: warning: $w")
+        std.sys.Stdio.eprintln(if zh { "brain: 警告: $w" } else { "brain: warning: $w" })
     }
     let cfg = loaded.cfg
 
-    if check_int_range("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS) is .Some(msg) {
+    if check_int_range_lang("--timeout", opts.timeout, 0i64, MAX_TIMEOUT_SECS, zh) is .Some(msg) {
         return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT) is .Some(msg) {
+    if check_int_range_lang("--max-input-bytes", opts.max_input_bytes, 0i64, MAX_INPUT_BYTES_LIMIT, zh) is .Some(msg) {
         return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, msg))
     }
-    if check_int_range("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS) is .Some(msg) {
+    if check_int_range_lang("--max-output-tokens", opts.max_output_tokens, 0i64, MAX_OUTPUT_TOKENS, zh) is .Some(msg) {
         return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, msg))
     }
     if opts.timeout > 0i64 {
@@ -103,7 +109,14 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
             return fail_compare_full(
                 opts.json_out,
                 [],
-                make_code_error(EXIT_CONFIG_MISSING, "missing base_url; set base_url in config.yaml or BRAIN_BASE_URL"),
+                make_code_error(
+                    EXIT_CONFIG_MISSING,
+                    cli_t(
+                        zh,
+                        "缺少 base_url，修复：brain config set base_url <https://your-gateway/v1>",
+                        "missing base_url; fix: brain config set base_url <https://your-gateway/v1>",
+                    ),
+                ),
             )
         },
         BaseUrlError.Disallowed { detail } => {
@@ -115,7 +128,14 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
         return fail_compare_full(
             opts.json_out,
             [],
-            make_code_error(EXIT_CONFIG_MISSING, "missing api_key; set api_key in config.yaml or BRAIN_API_KEY"),
+            make_code_error(
+                EXIT_CONFIG_MISSING,
+                cli_t(
+                    zh,
+                    "缺少 api_key，修复：brain config set api_key <sk-...>（或设 BRAIN_API_KEY 环境变量）",
+                    "missing api_key; fix: brain config set api_key <sk-...> (or set BRAIN_API_KEY)",
+                ),
+            ),
         )
     }
 
@@ -128,7 +148,11 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
                 [],
                 make_code_error(
                     EXIT_CONFIG_MISSING,
-                    "compare needs >= 2 models: -m <alias-or-id> (repeatable / comma-separated), or a multi-model default_model",
+                    cli_t(
+                        zh,
+                        "compare 需要 ≥2 个模型：-m <别名或模型ID>（可重复/逗号分隔），或多模型 default_model",
+                        "compare needs >= 2 models: -m <alias-or-id> (repeatable / comma-separated), or a multi-model default_model",
+                    ),
                 ),
             )
         }
@@ -136,7 +160,7 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
     }
 
     let models: Vec<str> = try {
-        compare_models(raw_names.view_of(), cfg.aliases)?
+        compare_models_lang(raw_names.view_of(), cfg.aliases, zh)?
     } catch {
         AliasError { message } => {
             return fail_compare_full(opts.json_out, [], make_code_error(EXIT_USAGE, message))
@@ -144,28 +168,31 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
     }
     if models.len() < 2u64 {
         let joined = std.text.join(models, ", ")
+        let msg = if zh {
+            "compare 需要并行采样 ≥2 个模型，展开后只有 ${models.len()} 个（$joined）；-m 可重复或逗号分隔，别名会展开为整组"
+        } else {
+            "compare needs >= 2 models to sample in parallel, but only ${models.len()} resolved ($joined); repeat -m or use commas; aliases expand to their whole group"
+        }
         return fail_compare_full(
             opts.json_out,
             [],
-            make_code_error(
-                EXIT_USAGE,
-                "compare needs >= 2 models to sample in parallel, but only ${models.len()} resolved ($joined); repeat -m or use commas; aliases expand to their whole group",
-            ),
+            make_code_error(EXIT_USAGE, msg),
         )
     }
 
     let assembled: AssembledInput = try {
-        assemble_messages(
+        assemble_messages_lang(
             opts.prompts.view_of(),
             opts.files.view_of(),
             opts.images.view_of(),
             opts.system.view_of(),
             max_input.to_u64(),
             true,
+            zh,
         )?
     } catch {
         TooLargeError { size, limit, capped } => {
-            let msg = too_large_message(TooLargeError { size, limit, capped })
+            let msg = too_large_message_lang(TooLargeError { size, limit, capped }, zh)
             return fail_compare_full(opts.json_out, [], make_code_error(EXIT_INPUT_TOO_LARGE, msg))
         },
         InputError { message } => {
@@ -174,7 +201,7 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
     }
 
     if opts.dry_run {
-        let redacted = redact_messages(assembled.messages.view_of())
+        let redacted = redact_messages_lang(assembled.messages.view_of(), zh)
         let out = encode_compare_dry_run(
             models.view_of(),
             DryRunOptions {
@@ -188,7 +215,7 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
         )
         out.push("\n")
         if !write_stdout_checked(out) {
-            std.sys.Stdio.eprintln("brain: failed writing dry-run output to stdout")
+            std.sys.Stdio.eprintln(cli_t(zh, "brain: dry-run 输出写入 stdout 失败", "brain: failed writing dry-run output to stdout"))
             return EXIT_USAGE
         }
         return EXIT_OK
@@ -197,7 +224,11 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
     let blind_map = build_blind_map(models.view_of(), opts.blind)
     if opts.blind {
         let pairs_str = std.text.join(blind_map.mapping_pairs, "  ")
-        std.sys.Stdio.eprintln("brain: blind mapping (--blind): $pairs_str")
+        std.sys.Stdio.eprintln(if zh {
+            "brain: 盲测映射（--blind）: $pairs_str"
+        } else {
+            "brain: blind mapping (--blind): $pairs_str"
+        })
     }
 
     let watcher = open_interrupt_watcher()
@@ -228,6 +259,7 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
         quiet: opts.quiet,
         suppress_stderr: opts.quiet || opts.blind,
         allow_incomplete: !cfg.require_finish_reason,
+        zh,
     }
 
     let start_all = std.time.Timer.start()
@@ -245,7 +277,11 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
                 while !hb_flag.wait_timeout(interval_ns) {
                     let secs = hb_timer.elapsed_ms() / 1000u64
                     let done_now = done_count.load(std.sync.Ordering.Relaxed)
-                    std.sys.Stdio.eprintln("brain: compare waiting… ${secs}s | $done_now/$total_legs done")
+                    if zh {
+                        std.sys.Stdio.eprintln("brain: compare 等待中… ${secs}s | $done_now/$total_legs 完成")
+                    } else {
+                        std.sys.Stdio.eprintln("brain: compare waiting… ${secs}s | $done_now/$total_legs done")
+                    }
                 }
             }
             .Some(move t)
@@ -334,12 +370,21 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
             any_ok = true
             ok_count += 1u64
             if l.content.len() == 0u64 {
-                let note = if l.thinking.len() > 0u64 {
-                    "; got ~${human_count(l.thinking.len())} chars of reasoning"
+                if zh {
+                    let note = if l.thinking.len() > 0u64 {
+                        "，收到思维链 ~${human_count(l.thinking.len())} 字符"
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("brain: 警告: $disp 返回空内容（finish_reason=${l.finish_reason}$note）")
                 } else {
-                    ""
+                    let note = if l.thinking.len() > 0u64 {
+                        "; got ~${human_count(l.thinking.len())} chars of reasoning"
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("brain: warning: $disp returned empty content (finish_reason=${l.finish_reason}$note)")
                 }
-                std.sys.Stdio.eprintln("brain: warning: $disp returned empty content (finish_reason=${l.finish_reason}$note)")
             }
             if opts.json_out {
                 json_legs.push(CompareJsonLeg {
@@ -358,7 +403,11 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
             let info = transport_error_to_info(te, [])
             err_codes.push(info.code)
             let fl = first_line(info.message)
-            std.sys.Stdio.eprintln("brain: compare: $disp leg failed (code ${info.code}): $fl")
+            if zh {
+                std.sys.Stdio.eprintln("brain: compare: $disp 腿失败（code ${info.code}）: $fl")
+            } else {
+                std.sys.Stdio.eprintln("brain: compare: $disp leg failed (code ${info.code}): $fl")
+            }
             if opts.json_out {
                 let scrubbed = scrub_blind(fl, blind_map.labels)
                 let leg_err = ErrorInfo {
@@ -386,10 +435,15 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
             return fail_compare_full(
                 opts.json_out,
                 json_legs.view_of(),
-                make_code_error(EXIT_INTERRUPT, "interrupted"),
+                make_code_error(EXIT_INTERRUPT, cli_t(zh, "被中断", "interrupted")),
             )
         }
         let worst = worst_err_code(err_codes.view_of())
+        let all_fail_msg = if zh {
+            "全部 ${models.len()} 条腿失败（各腿错误见上）"
+        } else {
+            "all ${models.len()} legs failed (per-leg errors above)"
+        }
         let rep_info: Option<ErrorInfo> = .None
         for l in legs {
             if !l.ok {
@@ -399,7 +453,7 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
                     rep_info = .Some(ErrorInfo {
                         code: worst,
                         kind: cand.kind,
-                        message: "all ${models.len()} legs failed (per-leg errors above)",
+                        message: all_fail_msg.clone(),
                         retryable: cand.retryable,
                         upstream_status: cand.upstream_status,
                         attempted_models: models.clone(),
@@ -408,7 +462,7 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
                 }
             }
         }
-        let top_err = rep_info ?? make_code_error(worst, "all ${models.len()} legs failed (per-leg errors above)")
+        let top_err = rep_info ?? make_code_error(worst, all_fail_msg)
         return fail_compare_full(opts.json_out, json_legs.view_of(), top_err)
     }
 
@@ -439,12 +493,20 @@ pub fn run_compare(opts: CompareOpts) -> u8 needs {
         write_ok = write_stdout_checked(buf.to_str() ?? "")
     }
     if !write_ok {
-        std.sys.Stdio.eprintln("brain: result was produced but writing it to stdout failed; output is incomplete")
+        std.sys.Stdio.eprintln(cli_t(
+            zh,
+            "brain: 结果已生成但写入 stdout 失败，输出不完整",
+            "brain: result was produced but writing it to stdout failed; output is incomplete",
+        ))
         return EXIT_USAGE
     }
     if !opts.quiet {
         let secs = format_secs_tenths(start_all.elapsed_ms())
-        std.sys.Stdio.eprintln("brain: compare ${secs}s | $ok_count/${models.len()} ok")
+        if zh {
+            std.sys.Stdio.eprintln("brain: compare ${secs}s | $ok_count/${models.len()} 成功")
+        } else {
+            std.sys.Stdio.eprintln("brain: compare ${secs}s | $ok_count/${models.len()} ok")
+        }
     }
     EXIT_OK
 }
