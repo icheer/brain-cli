@@ -30,6 +30,7 @@
 在仓库根目录执行以下命令。
 
 ```sh
+(cd blood && ./bloodw pkg fetch)
 ./blood/verify.sh
 # 同时验证 Linux amd64 精简版，需 libcurl 开发头文件和运行库
 BRAIN_TEST_SLIM=1 ./blood/verify.sh
